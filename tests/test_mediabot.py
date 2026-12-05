@@ -410,8 +410,70 @@ class GuidedDownloadTests(Harness):
         row = {"title": "The X-Files S01 1080p H.264 MKV", "protocol": "torrent"}
         self.assertEqual(evidence(row | {"description": "Аудио #1: AAC, 2 ch, (Russian) - Дубляж ТВ-3"}),
                          ("по метаданным", "MKV / H.264", "1080p"))
+        self.assertEqual(evidence(row | {"description": "Aудио#1: Russian: 48 kHz, AC3"}),
+                         ("по метаданным", "MKV / H.264", "1080p"))
         self.assertIsNone(evidence(row | {"description": "General\nFormat : MKV\nAudio #1\nLanguage : English\n"
                                                         "Text #1\nLanguage : Russian"}))
+
+    async def test_unseeded_1080p_is_selectable_but_excluded_from_automatic_picks(self):
+        ops, actor = await self.set_up_download()
+        sonarr = ops.arr["series"]
+        series = {"id": 71, "tvdbId": 77398, "title": "The X-Files", "year": 1993, "path": "/tv/The X-Files",
+                  "qualityProfileId": 7, "seasons": [{"seasonNumber": 11}]}
+        sonarr.collection = AsyncMock(return_value=[series])
+        sonarr.lookup = AsyncMock(return_value=[series])
+        sonarr.roots = AsyncMock(return_value=[{"id": 7, "path": "/tv", "freeSpace": 10**12}])
+        sonarr.profiles = AsyncMock(return_value=[{"id": 7, "name": "Custom"}])
+        sonarr.get = AsyncMock(return_value=[])
+        common = {"indexer": "Tracker", "indexerId": 8, "size": 1_000_000_000, "protocol": "torrent",
+                  "description": "Aудио#1: Russian: 48 kHz, AC3"}
+        active = common | {"title": "The X-Files S11 720p H.264 MKV", "guid": "active", "seeders": 1}
+        inactive = common | {"title": "The X-Files S11 1080p H.264 MKV", "guid": "inactive", "seeders": 0}
+        ops.prowlarr.search = AsyncMock(return_value=[active, inactive])
+        ops.prowlarr.torrent_client_available = AsyncMock(return_value=True)
+        ops.prowlarr.grab = AsyncMock()
+        msg = SimpleNamespace(message_id=55)
+
+        await self.tg.process_text(msg, actor, "Секретные материалы")
+        await self.tg.process_text(msg, actor, "11 сезон")
+        draft = self.tg.guides[actor.key]
+        self.assertIn("720p", draft.offer)
+        original = draft.proposal
+        await self.tg.process_text(msg, actor, "Покажи релизы")
+        text, markup = self.tg.display.await_args.args[1:]
+        self.assertIn("Сидов нет. Загрузка может не начаться.", text)
+        await self.tg.handle_callback(msg, actor, markup.inline_keyboard[0][1].callback_data)
+        self.assertIn("1080p", draft.offer)
+        self.assertIn("Сидов нет.", draft.offer)
+        self.assertNotEqual(draft.proposal, original)
+        ops.prowlarr.grab.assert_not_awaited()
+        await ops.approve(actor, draft.proposal)
+        ops.prowlarr.grab.assert_awaited_once_with(8, "inactive")
+
+        exact = replace(request_from_text("скачай сериал Секретные материалы"), season=11, quality="1080p")
+        results = await ops.acquisition.preview_seasons(actor, exact, series, (11,))
+        self.assertIsNone(results[0][1])
+        manual_only = await ops.acquisition.preview(actor, exact, "series", series)
+        self.assertIsNone(manual_only.preferred)
+        self.assertTrue(any(release.offer for release in manual_only.releases))
+
+        ops.prowlarr.search.return_value = [active, inactive | {"seeders": 1}]
+        general = await ops.acquisition.preview(actor, replace(exact, quality=""), "series", series)
+        self.assertEqual(general.preferred.plan.release_guid, "inactive")
+
+    async def test_seed_only_rejection_in_arr_is_overridden_only_after_manual_selection(self):
+        ops, actor = await self.set_up_download(existing=True)
+        self.release.update(seeders=0, approved=False, rejected=True,
+                            rejections=["Not enough seeders: 0. Minimum seeders: 1"])
+        await self.tg.process_text(None, actor, "Царевна лягушка 1954")
+        draft = self.tg.guides[actor.key]
+        self.assertIsNone(draft.proposal)
+        await self.tg.process_text(None, actor, "Покажи релизы")
+        selection = self.tg.display.await_args.args[2].inline_keyboard[0][0]
+        await self.tg.handle_callback(None, actor, selection.callback_data)
+        self.assertEqual(self.writes, [])
+        await ops.approve(actor, draft.proposal)
+        self.assertEqual(self.writes, [("release", {"indexerId": 8, "guid": "arr-guid", "movieId": 40})])
 
     async def test_manual_grab_when_only_quality_is_unknown(self):
         ops, actor = await self.set_up_download(existing=True)

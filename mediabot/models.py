@@ -105,6 +105,7 @@ class AcquisitionPlan(Model):
     release_title: Annotated[str, Field(min_length=1, max_length=1024)]
     size: Annotated[int, Field(gt=0)]
     manual_quality: bool = False
+    manual_seeds: bool = False
     release_topic: Annotated[str, Field(max_length=400)] | None = None
     prowlarr_indexer_id: Positive | None = None
     prowlarr_query: Query | None = None

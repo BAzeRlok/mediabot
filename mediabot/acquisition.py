@@ -44,7 +44,7 @@ FORMAT = {
     "MPEG-2": r"(?<!\w)mpeg[ ._-]?2(?!\w)",
 }
 RU = r"(?<!\w)(?:rus|russian|рус(?:ский|ская|ское)?)(?!\w)"
-AUDIO_LINE = re.compile(r"(?:^|\n)\s*(?:аудио(?:дорожк[аи])?(?:\s*#?\s*\d+)?|audio(?:\s*#?\s*\d+)?|звук|озвучка|перевод|язык)"
+AUDIO_LINE = re.compile(r"(?:^|\n)\s*(?:[аa]удио(?:дорожк[аи])?(?:\s*#?\s*\d+)?|audio(?:\s*#?\s*\d+)?|звук|озвучка|перевод|язык)"
                         r"\s*[:–—-]\s*([^\n]{1,250})", re.I)
 MEDIA_SECTION = re.compile(r"^[ \t]*(General|Общее|Video|Видео|Audio|Аудио|Text|Текст|Menu|Меню)"
                            r"(?:[ \t]*#?[ \t]*\d+)?[ \t]*$", re.I | re.M)
@@ -56,6 +56,7 @@ EPISODE = re.compile(r"\bs\d{1,2}[ ._-]*e\d{1,3}\b|\b\d{1,2}x\d{2,3}\b|\b(?:се
 MULTISEASON = re.compile(r"(?:сезон\w*|seasons?|(?<!\w)s)\s*\d{1,2}\s*[-–—+]\s*s?\d{1,2}", re.I)
 COLLECTION = re.compile(r"\b(?:сборник|коллекция|collection)\b|(?<!\d)(?:19|20)\d{2}\s*[-–—]\s*(?:19|20)\d{2}", re.I)
 UNKNOWN_QUALITY = "Unknown is not wanted in profile"
+MINIMUM_SEEDERS = re.compile(r"Not enough seeders: \d+\. Minimum seeders: (\d+)", re.I)
 
 
 @dataclass(frozen=True)
@@ -376,10 +377,19 @@ def profile_quality_rejection(row):
     return ""
 
 
-def release_detail(row, proof, excluded, chosen, service, offer=None):
+def seed_rejection_minimum(row):
+    reasons = row.get("rejections") or []
+    if rejected(row) and len(reasons) == 1 and (match := MINIMUM_SEEDERS.fullmatch(reasons[0])):
+        return int(match[1])
+    return 0
+
+
+def release_detail(row, proof, excluded, chosen, service, offer=None, seed_warning=""):
     audio, video, quality = proof
     reasons = row.get("rejections") or []
-    if offer and rejected(row):
+    if offer and seed_warning:
+        status = "Ручной выбор · " + seed_warning
+    elif offer and rejected(row):
         status = "Доступна ручная загрузка" + (" · выбран" if chosen else "")
     elif chosen:
         status = "Выбран для загрузки"
@@ -565,32 +575,44 @@ class Acquisition:
             enriched = {id(row): text for (row, _), text in zip(missing, descriptions) if text}
             eligible = [row | {"description": enriched[id(row)]} if id(row) in enriched else row for row in eligible]
         checked = []
+        folder = existing["path"] if existing else root["path"]
+        free = root.get("freeSpace")
         for row in eligible:
             proof = release_metadata(row)
+            seeders = row.get("seeders")
+            seed_limit = max(minimum, seed_rejection_minimum(row))
+            seed_warning = ""
+            if seeders is None:
+                seed_warning = "Число сидов неизвестно. Загрузка может не начаться."
+            elif seeders == 0:
+                seed_warning = "Сидов нет. Загрузка может не начаться."
+            elif seeders < seed_limit:
+                seed_warning = f"Сидов {seeders}, минимум для автоподбора — {seed_limit}."
             if not fallback_client:
                 excluded = "В Prowlarr не настроен клиент для торрентов"
             elif disc_or_archive(row):
                 excluded = "Архив или образ диска"
-            elif (row.get("seeders") or 0) < minimum:
-                excluded = f"Нужно не меньше {minimum} сидов"
+            elif isinstance(free, int) and row["size"] > free:
+                excluded = "На диске недостаточно места"
             elif maximum and row["size"] > maximum * 1024**3:
                 excluded = "Превышено ограничение размера"
             elif request.quality and proof[2] != request.quality:
                 excluded = f"Требуется {request.quality}"
             else:
                 excluded = "" if all(proof[:2]) else "Не хватает сведений об озвучке или формате видео"
-            checked.append((row, proof, excluded))
-        verified = [(row, proof) for row, proof, excluded in checked if not excluded]
-        approved = [(row, proof) for row, proof in verified if not rejected(row)]
-        manual = [(row, proof) for row, proof in verified
-                  if proof[0] == "по метаданным" and profile_quality_rejection(row)]
-        picks = approved or manual
-        if not picks:
-            source = "Prowlarr" if fallback_query else service.kind
-            details = tuple(release_detail(row, proof, excluded, False, source) for row, proof, excluded in checked)
+            checked.append((row, proof, excluded, seed_warning))
+        verified = [(row, proof, warning) for row, proof, excluded, warning in checked if not excluded]
+        approved = [(row, proof, warning) for row, proof, warning in verified if not rejected(row)]
+        manual = [(row, proof, warning) for row, proof, warning in verified
+                  if (warning and seed_rejection_minimum(row))
+                  or (proof[0] == "по метаданным" and profile_quality_rejection(row))]
+        candidates = approved + manual
+        source = "Prowlarr" if fallback_query else service.kind
+        if not candidates:
+            details = tuple(release_detail(row, proof, excluded, False, source) for row, proof, excluded, _ in checked)
             if verified and existing:
                 profile = self.profile(request, profiles, existing, "")
-                row, (_, video, quality) = verified[0]
+                row, (_, video, quality), _ = verified[0]
                 reason = ("качество распознано как неизвестное" if profile_quality_rejection(row) == UNKNOWN_QUALITY
                           else "раздача отклонена правилами сервиса")
                 return SearchResult(f"«{series_label(media)}» · {quality} · {video} · русская озвучка.\n"
@@ -601,19 +623,12 @@ class Acquisition:
             if fallback_query:
                 note = ("\nДополнительно проверил Prowlarr." if fallback_client else
                         "\nВ Prowlarr не настроен клиент для торрентов.")
-            return SearchResult(f"«{series_label(media)}»{season}\nНет подходящей раздачи{reach} с русской озвучкой "
-                                f"и форматом для Jellyfin.{note}", details)
-        quality_rank = {"1080p": 5, "720p": 4, "2160p": 3, "576p": 2, "480p": 2, "SD": 1}
-        preferences = [term.casefold() for term in prefs.get("preferred") or []]
-        best, best_proof = max(picks, key=lambda pick: (
-            sum(term in " ".join((pick[0]["title"], *pick[1][1:])).casefold() for term in preferences),
-            quality_rank.get(pick[1][2], 0), pick[1][0] == "по метаданным", pick[0]["seeders"]))
-        folder = existing["path"] if existing else root["path"]
-        free = root.get("freeSpace")
+            message = f"Нет подходящей раздачи{reach}."
+            if details:
+                message += " Причины указаны в «Релизах»."
+            return SearchResult(f"«{series_label(media)}»{season}\n{message}{note}", details)
 
-        def make_offer(row, proof):
-            if isinstance(free, int) and row["size"] > free:
-                raise ServiceError("Каталог", "на диске недостаточно места")
+        def make_offer(row, proof, seed_warning):
             audio, video, quality = proof
             profile = self.profile(request, profiles, existing, quality)
             size = row["size"] / 1000**3
@@ -629,27 +644,47 @@ class Acquisition:
                 note += "Если автоимпорт отклонит файл, потребуется ручной импорт.\n"
             title = (f"«{series_label(media)}»{season}\n{quality or 'качество не указано'} · {video} · {size_text}\n"
                      f"Русская озвучка — {audio}\nИмпорт в {folder} · профиль {profile['name']}\n"
-                     f"Релиз {row['title'][:210]}\n{note}\nСкачать?")
+                     f"Релиз {row['title'][:210]}\n{note}"
+                     + (seed_warning + "\n" if seed_warning else "") + "\nСкачать?")
             plan = m.AcquisitionPlan(kind=kind, external_id=external, root_id=root["id"], root_path=root["path"],
                                      profile_id=profile["id"], season=request.season, item_id=existing["id"] if existing else None,
                                      release_guid=row["guid"], indexer=row["indexer"], release_title=row["title"], size=row["size"],
                                      manual_quality=manual_quality, release_topic=public_topic(row) if manual_quality else None,
+                                     manual_seeds=bool(seed_warning),
                                      prowlarr_indexer_id=row.get("indexerId") if fallback_query else None,
                                      prowlarr_query=fallback_query)
             return ReleaseOffer(title, plan)
 
-        preferred = make_offer(best, best_proof)
-        offers = {id(best): preferred}
-        for row, proof in approved + manual:
-            if row is not best:
-                try:
-                    offers[id(row)] = make_offer(row, proof)
-                except ServiceError:
-                    continue
-        source = "Prowlarr" if fallback_query else service.kind
-        details = tuple(release_detail(row, proof, excluded, row is best, source, offers.get(id(row)))
-                        for row, proof, excluded in sorted(checked, key=lambda item: item[0] is not best))
-        return SearchResult(preferred.text, details, preferred=preferred)
+        offers = {}
+        blocked = {}
+        for row, proof, warning in candidates:
+            try:
+                offers[id(row)] = make_offer(row, proof, warning)
+            except ServiceError as exc:
+                blocked[id(row)] = str(exc)
+
+        quality_rank = {"1080p": 5, "720p": 4, "2160p": 3, "576p": 2, "480p": 2, "SD": 1}
+        preferences = [term.casefold() for term in prefs.get("preferred") or []]
+
+        def rank(pick):
+            row, (audio, video, quality), _ = pick
+            metadata = f"{row['title']} {video} {quality}".casefold()
+            return (sum(term in metadata for term in preferences), quality_rank.get(quality, 0),
+                    audio == "по метаданным", row["seeders"])
+
+        picks = [pick for pick in candidates if not pick[2] and id(pick[0]) in offers]
+        best_row = max(picks, default=(None, None, ""), key=lambda pick: (not rejected(pick[0]), rank(pick)))[0]
+        preferred = offers.get(id(best_row))
+        details = tuple(release_detail(row, proof, excluded or blocked.get(id(row), ""), row is best_row,
+                                       source, offers.get(id(row)), warning)
+                        for row, proof, excluded, warning in
+                        sorted(checked, key=lambda item: (item[0] is not best_row, id(item[0]) not in offers)))
+        if preferred:
+            text = preferred.text
+        else:
+            note = "Откройте «Релизы» для ручного выбора." if offers else "Причины отказа указаны в «Релизах»."
+            text = f"«{series_label(media)}»\n{note}"
+        return SearchResult(text, details, preferred=preferred)
 
     async def preview_seasons(self, actor, request, media, seasons):
         slots = asyncio.Semaphore(2)
@@ -732,7 +767,7 @@ class Acquisition:
             matches = [r for r in rows if r.get("title") == plan.release_title and r.get("size") == plan.size
                        and same_indexer(r.get("indexer") or "") == same_indexer(plan.indexer)
                        and r.get("guid") and r.get("indexerId") and r.get("protocol") == "torrent"
-                       and (not (plan.manual_quality and plan.item_id) or r["guid"] == plan.release_guid)
+                       and (not ((plan.manual_quality or plan.manual_seeds) and plan.item_id) or r["guid"] == plan.release_guid)
                        and not disc_or_archive(r)
                        and (plan.season is None or r.get("fullSeason") is not False)]
             exact = [r for r in matches if r["guid"] == plan.release_guid]
@@ -740,9 +775,11 @@ class Acquisition:
             if len(matches) != 1:
                 raise ServiceError(service.kind, added + "Подтверждённый релиз недоступен или отклонён профилем")
             row = matches[0]
-            manual = rejected(row) and plan.manual_quality and profile_quality_rejection(row) and (
+            manual_quality = plan.manual_quality and profile_quality_rejection(row) and (
                 row["guid"] == plan.release_guid or plan.item_id is None and plan.release_topic
                 and public_topic(row) == plan.release_topic)
+            manual_seeds = plan.manual_seeds and row["guid"] == plan.release_guid and seed_rejection_minimum(row)
+            manual = rejected(row) and (manual_quality or manual_seeds)
             if rejected(row) and not manual:
                 raise ServiceError(service.kind, added + "Подтверждённый релиз недоступен или отклонён профилем")
             payload = {"indexerId": row["indexerId"], "guid": row["guid"]}
@@ -764,7 +801,8 @@ class Acquisition:
                    and same_indexer(row.get("indexer") or "") == same_indexer(plan.indexer)
                    and row.get("title") == plan.release_title and row.get("size") == plan.size
                    and row.get("protocol") == "torrent" and not rejected(row) and not disc_or_archive(row)
-                   and (row.get("seeders") or 0) > 0 and matching_release(row, series, "series", plan.season)
+                   and (plan.manual_seeds or (row.get("seeders") or 0) > 0)
+                   and matching_release(row, series, "series", plan.season)
                    for row in rows):
             raise ServiceError("Prowlarr", "подтверждённая раздача изменилась или недоступна")
         await service.grab(plan.prowlarr_indexer_id, plan.release_guid)
