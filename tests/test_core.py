@@ -1,0 +1,518 @@
+import asyncio
+import json
+import shutil
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import httpx
+from pydantic import ValidationError
+
+from agentarr_bot import files, models as m
+from agentarr_bot.assistant import Assistant, Redactor
+from agentarr_bot.clients.http import API, ServiceError
+from agentarr_bot.clients.prowlarr import filter_releases
+from agentarr_bot.config import Endpoint, Settings
+from agentarr_bot.db import Database
+from agentarr_bot.home import create_app
+from agentarr_bot.notifications import Notifications, quiet
+from agentarr_bot.operations import Actor, Operations
+from agentarr_bot.security import RateLimit, magnet_link, torrent_file
+from agentarr_bot.telegram_ui import disk_overview, disk_size, history_preview, render
+from agentarr_bot.tracking import update_tracking
+from agentarr_bot.views import arr_view
+from agentarr_bot.voice import ffmpeg, read_event, transcribe, write_event
+
+
+class Harness(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.db = await self.enterAsyncContext(Database(self.root / "bot.sqlite3"))
+        self.config = Settings(data=self.root, allowed=frozenset({1, 2}), admins=frozenset({1}),
+                               ai=Endpoint("https://deepseek.invalid", "provider-key"),
+                               ha_token="h" * 36)
+
+    async def client(self, handler):
+        return await self.enterAsyncContext(httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                                              follow_redirects=False))
+
+    async def ops(self, handler=None, settings=None):
+        client = await self.client(handler or (lambda req: httpx.Response(200, json={})))
+        return Operations(client, client, settings or self.config, self.db)
+
+
+class ConfirmationTests(Harness):
+    async def test_roles(self):
+        ops = await self.ops()
+        self.assertIsNone(ops.actor(42))
+        for actor in (ops.actor(2), Actor("ha:1", 1, True)):
+            with self.assertRaises(ServiceError):
+                await ops.call(actor, "scan_library", {}, can_propose=True)
+        with self.assertRaises(ServiceError):
+            await ops.call(ops.actor(1), "scan_library", {})
+
+    async def test_concurrent_confirmation_and_owner(self):
+        ops = await self.ops()
+        actor = ops.actor(1)
+        ops.execute = AsyncMock(return_value="accepted")
+        proposal = await ops.call(actor, "scan_library", {}, can_propose=True)
+        token = proposal["подтверждение"]
+        with self.assertRaises(ServiceError):
+            await ops.approve(Actor("tg:500", 500, True, True), token)
+        with self.assertRaises(ServiceError):
+            await ops.approve(actor, token, second=True)
+        results = await asyncio.gather(*(ops.approve(actor, token) for _ in range(7)), return_exceptions=True)
+        self.assertEqual(sum(isinstance(r, dict) for r in results), 1)
+        ops.execute.assert_awaited_once()
+        saved = (await self.db.rows("SELECT phase,args,result FROM proposals"))[0]
+        self.assertEqual(tuple(saved), (3, None, "accepted"))
+
+    async def test_physical_deletion_requires_second_step(self):
+        ops = await self.ops()
+        actor = ops.actor(1)
+        ops.execute = AsyncMock(return_value="ok")
+        proposal = await ops.propose(actor, "torrent_action", {"delete_files": True}, "Удалить", True)
+        token = proposal["подтверждение"]
+        self.assertEqual((await ops.approve(actor, token))["повторить"], token)
+        ops.execute.assert_not_awaited()
+        with self.assertRaises(ServiceError):
+            await ops.approve(actor, token)
+        await ops.approve(actor, token, second=True)
+        ops.execute.assert_awaited_once()
+
+    async def test_reset_and_expiry(self):
+        ops = await self.ops()
+        actor = ops.actor(1)
+        proposal = await ops.propose(actor, "torrent_action", {"delete_files": True}, "Удалить", True)
+        await ops.approve(actor, proposal["подтверждение"])
+        await self.db.reset(actor.key)
+        with self.assertRaises(ServiceError):
+            await ops.approve(actor, proposal["подтверждение"], second=True)
+        token = await self.db.propose(actor.key, "scan_library", {}, "Сканирование", -1)
+        with self.assertRaises(ServiceError):
+            await ops.approve(actor, token)
+
+    async def test_result_reference_actor_and_intent(self):
+        ops = await self.ops()
+        one, two = ops.actor(1), ops.actor(2)
+        token = ops.store(one, "release", "v")
+        self.assertEqual(ops.resolve(one, "release", token), "v")
+        for actor, usage in ((two, "release"), (one, "ui")):
+            with self.assertRaises(ServiceError):
+                ops.resolve(actor, usage, token)
+
+
+class ClientTests(Harness):
+    async def test_qb_login_rotation_204_and_csrf(self):
+        logins = 0
+
+        def handler(req):
+            nonlocal logins
+            self.assertEqual(req.headers["origin"], "http://qb:8080")
+            if req.url.path.endswith("/auth/login"):
+                logins += 1
+                self.assertIn(b"p%26ss", req.content)
+                return httpx.Response(204, headers={"set-cookie": f"QBT_SID_8080=s{logins}; Path=/"})
+            if req.headers.get("cookie") == "QBT_SID_8080=s1":
+                return httpx.Response(403)
+            self.assertEqual(req.headers.get("cookie"), "QBT_SID_8080=s2")
+            if req.url.path.endswith("/app/version"):
+                return httpx.Response(200, text="v5.3.1")
+            if req.url.path.endswith("/torrents/stop"):
+                self.assertEqual(req.method, "POST")
+                return httpx.Response(204)
+            return httpx.Response(404)
+
+        ops = await self.ops(handler, replace(self.config, qb_url="http://qb:8080", qb_username="u", qb_password="p&ss"))
+        self.assertEqual(await ops.qb.status(), "v5.3.1")
+        self.assertEqual(ops.qb.last_login, {"http": 204, "cookie_names": ["QBT_SID_8080"]})
+        await ops.qb.act("pause", "a" * 40)
+        self.assertEqual(logins, 2)
+
+    async def test_qb_legacy_and_login_failure(self):
+        cookie = "SID=session; Path=/"
+
+        async def handler(req):
+            if req.url.path.endswith("/login"):
+                return httpx.Response(200, text="Ok." if cookie else "Fails.",
+                                      headers={"set-cookie": cookie} if cookie else {})
+            self.assertEqual(req.headers.get("cookie"), "SID=session")
+            return httpx.Response(200, text="v4.6.1")
+
+        settings = replace(self.config, qb_url="http://qb:8080", qb_username="u", qb_password="password")
+        ops = await self.ops(handler, settings)
+        self.assertEqual(await ops.qb.status(), "v4.6.1")
+        cookie = ""
+        ops = await self.ops(handler, settings)
+        with self.assertRaises(ServiceError):
+            await ops.qb.status()
+
+    async def test_arr_and_jelly_base_paths(self):
+        requests = []
+
+        def handler(req):
+            requests.append(req)
+            if req.url.host == "jelly":
+                return httpx.Response(200, json={"Items": [{"Id": "a" * 32, "Name": "Матрица"}]})
+            if req.url.path.endswith("/lookup"):
+                return httpx.Response(200, json=[{"title": "Интерстеллар", "tmdbId": 157336, "year": 2014}])
+            return httpx.Response(200, json={"version": "1.0"})
+
+        settings = replace(self.config, radarr=Endpoint("http://radarr/radarr", "rk"),
+                           sonarr=Endpoint("http://sonarr/sonarr", "sk"),
+                           prowlarr=Endpoint("http://prowlarr/prowlarr", "pk"),
+                           jellyfin=Endpoint("http://jelly", "jk"), jellyfin_users={1: "a" * 32})
+        ops = await self.ops(handler, settings)
+        self.assertEqual((await ops.search(ops.actor(1), m.Search(kind="movie", query="Интерстеллар")))[0]["tmdbId"],
+                         157336)
+        await ops.arr["series"].get("system/status")
+        await ops.prowlarr.get("system/status")
+        await ops.library(ops.actor(1), m.Library(mode="history"))
+        self.assertEqual(requests[0].url.path, "/radarr/api/v3/movie/lookup")
+        self.assertEqual(requests[1].url.path, "/sonarr/api/v3/system/status")
+        self.assertEqual(requests[2].url.path, "/prowlarr/api/v1/system/status")
+        self.assertEqual(requests[3].url.params["userId"], "a" * 32)
+        self.assertEqual(requests[3].headers["Authorization"], 'MediaBrowser Token="jk"')
+        with self.assertRaises(ServiceError):
+            await ops.library(ops.actor(2), m.Library(mode="history"))
+        self.assertEqual(len(requests), 4)
+
+    async def test_jellyfin_history_includes_latest_episode_and_local_time(self):
+        rows = [
+            {"Id": "a" * 32, "Name": "Фильм", "Type": "Movie", "UserData": {
+                "LastPlayedDate": "2026-12-03T00:15:00+05:00", "Played": True,
+            }},
+            {"Id": "b" * 32, "Name": "Эпизод", "Type": "Episode", "SeriesName": "Сериал",
+             "ParentIndexNumber": 2, "IndexNumber": 4, "UserData": {
+                "LastPlayedDate": "2026-12-02T20:20:00.1234567Z", "Played": False,
+             }},
+            {"Id": "c" * 32, "Name": "Без просмотра", "Type": "Movie"},
+        ]
+
+        def handler(req):
+            self.assertEqual(req.url.path, "/Items")
+            self.assertEqual(req.url.params["userId"], "d" * 32)
+            self.assertEqual(req.url.params["includeItemTypes"], "Movie,Episode")
+            self.assertEqual(req.url.params["sortBy"], "DatePlayed")
+            self.assertEqual(req.url.params["sortOrder"], "Descending")
+            self.assertEqual(req.url.params["enableUserData"], "true")
+            self.assertNotIn("filters", req.url.params)
+            return httpx.Response(200, json={"Items": rows})
+
+        ops = await self.ops(handler, replace(self.config, jellyfin=Endpoint("http://jelly"),
+                                              jellyfin_users={1: "d" * 32}, timezone="Europe/Moscow"))
+        history = await ops.library(ops.actor(1), m.Library(mode="history"))
+        self.assertEqual([r["Type"] for r in history], ["Episode", "Movie"])
+        self.assertEqual(history[0]["просмотр"]["LastPlayedDate"], "2026-12-02T23:20:00+03:00")
+        self.assertEqual(history_preview(history[0], 1),
+                         "1. Сериал · S02E04 · Эпизод\n   02.12.2026 23:20 · не досмотрено")
+
+    async def test_arr_poster_public_hosts_and_credential_boundaries(self):
+        requests = []
+
+        def handler(req):
+            requests.append(req)
+            self.assertEqual(req.url.host, "image.tmdb.org")
+            self.assertNotIn("X-Api-Key", req.headers)
+            return httpx.Response(200, headers={"Content-Type": "image/jpeg"}, content=b"poster")
+
+        ops = await self.ops(handler, replace(self.config, radarr=Endpoint("http://radarr", "private")))
+        service = ops.arr["movie"]
+        with self.assertRaises(ServiceError):
+            await service.poster({"remotePoster": "https://image.tmdb.org@127.0.0.1/poster"})
+        for _ in range(2):
+            self.assertEqual(await service.poster({"remotePoster": "https://image.tmdb.org/t/p/w500/test.jpg"}),
+                             b"poster")
+        self.assertEqual(len(requests), 1)
+
+    async def test_retry_and_http_error_sanitization(self):
+        requests = []
+
+        def handler(req):
+            requests.append(req)
+            if req.method == "POST":
+                raise httpx.ReadTimeout("private URL")
+            return httpx.Response(503, text="private key") if len(requests) == 1 else httpx.Response(200, json={})
+
+        api = API(await self.client(handler), "Sonarr", Endpoint("http://sonarr"))
+        self.assertEqual(await api.request("GET", "/safe"), {})
+        with self.assertRaisesRegex(ServiceError, "вовремя"):
+            await api.request("POST", "/modify")
+        self.assertEqual(len(requests), 3)
+
+
+
+class AssistantTests(Harness):
+    async def test_downloaded_seasons_answer_uses_local_files_without_ai(self):
+        seasons = [{"seasonNumber": number, "monitored": False, "statistics": {
+            "totalEpisodeCount": 24, "episodeFileCount": 24 if number <= 6 else 0,
+        }} for number in range(12)]
+        show = {"id": 17, "title": "The X-Files", "year": 1993, "tvdbId": 77398,
+                "alternateTitles": [{"title": "Секретные материалы"}], "seasons": seasons}
+        requests = []
+
+        def handler(req):
+            requests.append(req.url.path)
+            self.assertEqual(req.url.path, "/sonarr/api/v3/series")
+            return httpx.Response(200, json=[show, {"title": "The X-Files: The Aftershow"}])
+
+        ops = await self.ops(handler, replace(self.config, sonarr=Endpoint("http://sonarr/sonarr"), ai=Endpoint()))
+        ai = Assistant(ops, await self.client(handler))
+        progress = AsyncMock()
+        reply = await ai.ask(ops.actor(1), "Сколько скачано сезонов сериала x-files?", progress)
+        self.assertIn("The X-Files (1993)", reply.text)
+        self.assertIn("6 из 11 сезонов", reply.text)
+        self.assertIn("сезоны 1, 2, 3, 4, 5, 6", reply.text)
+        self.assertEqual(requests, ["/sonarr/api/v3/series"])
+        progress.assert_awaited_once()
+        self.assertIn("6 из 11", (await self.db.history("tg:1"))[0]["answer"])
+        self.assertEqual(arr_view(show)["seasons"][1]["episodeFileCount"], 24)
+
+    async def test_season_counts_fall_back_to_all_episodes(self):
+        show = {"id": 17, "title": "The X-Files", "year": 1993, "tvdbId": 77398,
+                "alternateTitles": [{"title": "Секретные материалы"}],
+                "seasons": [{"seasonNumber": 1}, {"seasonNumber": 2}]}
+
+        def handler(req):
+            if req.url.path.endswith("/episode"):
+                self.assertEqual(req.url.params["seriesId"], "17")
+                episodes = [{"seasonNumber": 1, "hasFile": True}] * 55
+                episodes += [{"seasonNumber": 2, "episodeFileId": 6}, {"seasonNumber": 2, "hasFile": False}]
+                return httpx.Response(200, json=episodes)
+            return httpx.Response(200, json=[show])
+
+        ops = await self.ops(handler, replace(self.config, sonarr=Endpoint("http://sonarr")))
+        result = await ops.call(ops.actor(1), "series_downloads", {"query": "Секретные материалы"})
+        self.assertEqual(result["complete"], [1])
+        self.assertEqual(result["without_files"], [])
+        self.assertEqual(result["seasons"], [
+            {"number": 1, "episodes_with_file": 55, "total_episodes": 55},
+            {"number": 2, "episodes_with_file": 1, "total_episodes": 2},
+        ])
+
+    async def test_downloaded_season_question_can_disambiguate_by_year(self):
+        shows = [{"id": i, "title": "Lost", "year": year, "seasons": [{"seasonNumber": 1,
+                  "statistics": {"episodeFileCount": i, "totalEpisodeCount": 2}}]}
+                 for i, year in enumerate((1993, 2004), 1)]
+        transport = lambda req: httpx.Response(200, json=shows)
+        ops = await self.ops(transport, replace(self.config, sonarr=Endpoint("http://sonarr")))
+        ai = Assistant(ops, await self.client(transport))
+        ambiguous = await ai.ask(ops.actor(1), "Какие сезоны Lost скачаны?")
+        self.assertIn("Укажите нужное название и год", ambiguous.text)
+        self.assertIn("Lost (1993)", ambiguous.text)
+        reply = await ai.ask(ops.actor(1), "Сколько сезонов сериала Lost (2004) уже скачано?")
+        self.assertIn("Lost (2004)", reply.text)
+        self.assertIn("1 из 1", reply.text)
+
+    async def test_calling_grounding_safety_and_memory(self):
+        sent = []
+
+        async def handler(req):
+            payload = json.loads(req.content)
+            sent.append(payload)
+            self.assertEqual(payload["model"], "deepseek-flash")
+            self.assertEqual(payload["thinking"], {"type": "disabled"})
+            self.assertNotIn("provider-key", req.content.decode())
+            if len(sent) == 1:
+                return httpx.Response(200, json={"choices": [{"message": {"tool_calls": [
+                    {"id": "tool1", "type": "function", "function": {"name": "search_media",
+                         "arguments": json.dumps({"kind": "movie", "query": "Интерстеллар"})}},
+                    {"id": "tool2", "type": "function", "function": {"name": "scan_library", "arguments": "{}"}}
+                ]}}]})
+            messages = payload["messages"]
+            self.assertIn("Интерстеллар", messages[-2]["content"])
+            self.assertIn("недоступен", messages[-1]["content"])
+            return httpx.Response(200, json={"choices": [{"message": {"content": "Интерстеллар (2014)"}}]})
+
+        ops = await self.ops()
+        ops.search = AsyncMock(return_value=[{"title": "Интерстеллар", "year": 2014, "overview": "provider-key"}])
+        assistant = Assistant(ops, await self.client(handler))
+        out = await assistant.ask(ops.actor(1), "Найди фильм Интерстеллар provider-key")
+        self.assertEqual(out.text, "Интерстеллар (2014)")
+        self.assertEqual(out.proposals, [])
+        self.assertNotIn("scan_library", {row["function"]["name"] for row in sent[0]["tools"]})
+        self.assertEqual(await self.db.history("tg:2"), [])
+        self.assertIn("Интерстеллар", (await self.db.history("tg:1"))[-1]["answer"])
+
+    async def test_call_budget_and_validated_arguments(self):
+        calls = [{"id": f"call{i}", "type": "function",
+                  "function": {"name": "downloads", "arguments": '{"target":"all","url":"https://external"}'}}
+                 for i in range(6)]
+        ops = await self.ops()
+        ops.downloads = AsyncMock()
+        assistant = Assistant(ops, await self.client(lambda req: httpx.Response(
+            200, json={"choices": [{"message": {"tool_calls": calls}}]})))
+        answer = await assistant.ask(ops.actor(1), "Что качается?")
+        self.assertIn("уточнение", answer.text)
+        ops.downloads.assert_not_called()
+        with self.assertRaises(ValidationError):
+            await ops.call(ops.actor(1), "downloads", {"target": "all"})
+
+    async def test_ha_authorization_and_read_only_tools(self):
+        ops = await self.ops()
+        assistant = Assistant(ops, await self.client(lambda req: httpx.Response(
+            200, json={"choices": [{"message": {"content": "Ответ"}}]})))
+        app = create_app(ops, assistant, {"ready": True, "telegram": "disabled"})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local") as http:
+            self.assertEqual((await http.get("/health")).json()["status"], "ok")
+            self.assertEqual((await http.get("/v1/disk")).status_code, 401)
+            headers = {"Authorization": "Bearer " + self.config.ha_token}
+            self.assertEqual((await http.get("/v1/disk", headers=headers)).json(), {"disks": []})
+            answer = await http.post("/v1/ask", headers=headers, json={"text": "Обнови медиатеку"})
+            self.assertEqual(answer.json(), {"text": "Ответ"})
+        self.assertEqual(await self.db.rows("SELECT id FROM proposals"), [])
+
+
+class PersistenceTests(Harness):
+    async def test_notification_dedup_quiet_restart(self):
+        ops = await self.ops()
+        bot = AsyncMock()
+        await self.db.update_preferences("tg:1", {"notifications": ["downloads"], "quiet_from": 23, "quiet_to": 8})
+        notifier = Notifications(ops, bot, Redactor(()))
+        make = lambda name, new, old: f"{name}: {new}"
+        await notifier.changes("test", {"name": "идёт"}, "downloads", make)
+        await notifier.changes("test", {"name": "готов"}, "downloads", make)
+        await notifier.deliver(2)
+        bot.send_message.assert_not_called()
+        async with Database(self.db.path) as restarted:
+            ops.db = restarted
+            changed = Notifications(ops, bot, Redactor(()))
+            await changed.changes("test", {"name": "готов"}, "downloads", make)
+            await changed.deliver(11)
+            await changed.deliver(11)
+        bot.send_message.assert_awaited_once_with(1, "name: готов")
+        self.assertEqual((await self.db.rows("PRAGMA journal_mode"))[0][0], "wal")
+
+    async def test_tracking_edits_same_message_after_import(self):
+        ops = await self.ops()
+        bot = AsyncMock()
+        await self.db.track("tg:1", 50, {"kind": "movie", "target": 10, "name": "Матрица",
+                                         "external": 603, "library_title": "The Matrix", "initial": 0})
+        movie = ops.arr["movie"]
+        movie.item = AsyncMock(return_value={})
+        movie.queue = AsyncMock(return_value={"records": [
+            {"movieId": 10, "size": 20, "sizeleft": 10, "trackedDownloadState": "downloading"}
+        ]})
+        ops.arr["series"].queue = AsyncMock(return_value={"records": []})
+        ops.jelly.provider_item = AsyncMock(return_value={"Id": "a" * 32})
+        await update_tracking(ops, bot, Redactor(()))
+        await update_tracking(ops, bot, Redactor(()))
+        bot.edit_message_text.assert_awaited_once_with(chat_id=1, message_id=50, text="Матрица\n\nЗагрузка · 50%")
+        movie.item.return_value = {"movieFile": {"id": 120}}
+        await update_tracking(ops, bot, Redactor(()))
+        self.assertEqual(bot.edit_message_text.await_args.kwargs["message_id"], 50)
+        self.assertIn("Доступно в Jellyfin", bot.edit_message_text.await_args.kwargs["text"])
+        self.assertEqual(await self.db.rows("SELECT * FROM tracking"), [])
+
+    async def test_disk_inventory_ignores_symlinks(self):
+        movies = self.root / "movies"
+        movies.mkdir()
+        (movies / "inside.mkv").write_bytes(b"sample")
+        (movies / "outside.mkv").symlink_to("/etc/passwd")
+        (movies / "escape").symlink_to(Path("/etc"))
+        (self.root / "tv").symlink_to(Path("/etc"))
+        report = files.inventory(self.root)
+        self.assertEqual(report["movies"]["файлов"], 1)
+        self.assertNotIn("tv", report)
+        self.assertEqual(len(files.disk(self.root)), 1)
+
+    async def test_disk_summary_groups_roots_and_attributes_hardlinks_once(self):
+        for folder in files.CATEGORIES:
+            (self.root / folder).mkdir()
+        movie = self.root / "movies" / "film.mkv"
+        movie.write_bytes(b"data" * 1024)
+        (self.root / "downloads" / "same-file.mkv").hardlink_to(movie)
+        download = self.root / "downloads" / "other.mkv"
+        download.write_bytes(b"another file" * 1024)
+        ops = await self.ops(settings=replace(self.config, mount_root=self.root))
+        report = await ops.server(ops.actor(1), m.Server(view="disk_summary"))
+        self.assertEqual(len(report["disks"]), 1)
+        self.assertTrue(report["shared_files"])
+        categories = {item["name"]: item["bytes"] for item in report["disks"][0]["categories"]}
+        self.assertEqual(categories["Фильмы"], movie.stat().st_blocks * 512)
+        self.assertEqual(categories["Загрузки"], download.stat().st_blocks * 512)
+        self.assertIn("Мультфильмы", categories)
+        self.assertIn("Музыка", categories)
+        self.assertEqual({row["раздел"] for row in files.disk(self.root)}, set(files.ROOTS.values()))
+
+
+class VoiceTests(Harness):
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg required")
+    async def test_voice_wire_and_russian_text(self):
+        async def wyoming(reader, writer):
+            data = []
+            while True:
+                event, fields, payload = await read_event(reader)
+                data.append((event, fields, payload))
+                if event == "audio-stop":
+                    break
+            self.assertEqual(data[0][1]["language"], "ru")
+            self.assertTrue(any(event == "audio-chunk" and payload for event, _, payload in data))
+            await write_event(writer, "transcript", {"text": "Сколько осталось места?"})
+            writer.close()
+
+        server = await asyncio.start_server(wyoming, "127.0.0.1", 0)
+        async with server:
+            output = await ffmpeg(b"\0" * 3200, ("-f", "s16le", "-ar", "16000", "-ac", "1"),
+                                  ("-c:a", "libopus", "-f", "ogg"))
+            settings = replace(self.config, stt_host="127.0.0.1", stt_port=server.sockets[0].getsockname()[1])
+            self.assertEqual(await transcribe(settings, output), "Сколько осталось места?")
+
+
+class Utilities(unittest.TestCase):
+    def test_disk_capacity_chooses_compact_gigabytes_and_terabytes(self):
+        gb = 1000**3
+        self.assertEqual(disk_size(256 * gb), "256 ГБ")
+        self.assertEqual(disk_size(1200 * gb), "1.2 ТБ")
+        report = {"shared_files": False, "disks": [
+            {"total_bytes": 1456 * gb, "free_bytes": 256 * gb, "used_bytes": 1200 * gb, "categories": [
+                {"name": "Фильмы", "bytes": 512 * gb, "partial": False},
+                {"name": "Сериалы", "bytes": 256 * gb, "partial": True},
+            ]},
+        ]}
+        result = disk_overview(report)
+        self.assertTrue(result.startswith("Свободно - 256 ГБ из 1.5 ТБ\nФильмы 512 ГБ\nСериалы 256 ГБ *"))
+        self.assertIn("доступной части каталога", result)
+        report["disks"].append({"total_bytes": 512 * gb, "free_bytes": 300 * gb, "categories": [
+            {"name": "Музыка", "bytes": 20 * gb, "partial": False},
+        ]})
+        self.assertTrue(disk_overview(report).startswith("Диск 1\nСвободно - 256 ГБ из 1.5 ТБ"))
+        self.assertIn("\n\nДиск 2\nСвободно - 300 ГБ из 512 ГБ\nМузыка 20 ГБ", disk_overview(report))
+
+    def test_release_evidence_and_preferences(self):
+        rows = [{"title": "Name.1080p.WEB-DL.RUS.HEVC", "size": 2 * 1024**3, "seeders": 21},
+                {"title": "Name.1080p.H264", "size": 2 * 1024**3, "seeders": 2}]
+        result = filter_releases(rows, m.Releases(kind="indexers", resolution="1080p", language="русский"),
+                                 {"min_seeds": 3})
+        self.assertEqual(len(result), 1)
+        self.assertNotIn("озвучка_по_названию", result[0][1])
+        self.assertIn("1080p", render(result[0][1]))
+
+    def test_magnet_and_path_traversal(self):
+        link = "magnet:?xt=urn:btih:" + "a" * 40 + "&tr=udp%3A%2F%2Ftracker.example%3A1234"
+        allowed = {"tracker.example"}
+        self.assertEqual(magnet_link(link, allowed), link)
+        for value in (link + "&ws=https://invalid", link.replace("tracker.example", "127.0.0.1")):
+            with self.assertRaises(ServiceError):
+                magnet_link(value, allowed)
+        uri = b"https://tracker.example/a"
+        data = b"d8:announce" + str(len(uri)).encode() + b":" + uri + b"4:infod4:name5:a.mkvee"
+        self.assertEqual(torrent_file(data, allowed), "a.mkv")
+        with self.assertRaises(ServiceError):
+            torrent_file(data.replace(b"5:a.mkv", b"6:../bad"), allowed)
+
+    def test_rate_limit_and_quiet_hours(self):
+        limit = RateLimit()
+        self.assertTrue(limit.allow(1, 1, 20))
+        self.assertFalse(limit.allow(1, 1, 20))
+        self.assertTrue(limit.allow(2, 1, 20))
+        self.assertTrue(quiet({}, 7))
+        self.assertFalse(quiet({}, 8))
+
+
+if __name__ == "__main__":
+    unittest.main()

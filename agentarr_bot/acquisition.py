@@ -1,0 +1,629 @@
+import asyncio
+import html
+import re
+from dataclasses import dataclass, replace
+from pathlib import PurePosixPath
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
+
+from . import models as m
+from .clients.http import ServiceError
+from .clients.prowlarr import describe_release
+from .series import series_label, title_key
+
+PREFIX = re.compile(r"^(?:пожалуйста[, ]+)?(?:найди и скачай|нужно скачать|надо скачать|хочу скачать|"
+                    r"скачай|докачай|загрузи|поставь на загрузку|найди)(?: мне)?\s+", re.I)
+KIND = re.compile(r"^(?:(?:советский|российский)\s+)?(мультфильм|сериал|фильм)\s+", re.I)
+ROOT = re.compile(r"(?:\s+и\s+(?:положи|сохрани|помести|закинь)(?:\s+(?:его|её|их))?)?"
+                  r"\s+в\s+(?:(?:каталог|папку|директорию)\s+)?(?P<root>/[\w/ .-]+|мультфильмы|мультики|фильмы|сериалы)\s*$", re.I)
+NAMED_ROOT = re.compile(r"\s+в\s+(?:каталог|папку|директорию)\s+(.+)$", re.I)
+YEAR = re.compile(r"(?:\s+|\s*\()((?:19|20)\d{2})\)?\s*$")
+ANIMATED_SUFFIX = re.compile(r"\s+(?:советский\s+)?мультфильм\s*$", re.I)
+YEAR_REPLY = re.compile(r"((?:18|19|20)\d{2}|\d{2})(?:\s*(г(?:од(?:а|у|е)?)?\.?))?", re.I)
+DOWNLOAD_REPLY = re.compile(r"(?:(?:нужно|надо|хочу|давай|попробуй)\s+)?(?:скачай|скачать|скачаем|загрузи|загрузить)"
+                            r"(?:\s+(?:его|е[её]|их|это|этот фильм|этот мультфильм))?", re.I)
+SEASON = re.compile(r"\b(?:сезон\s+(\d{1,2})|(\d{1,2})\s+сезон)\b", re.I)
+MISSING_SEASONS = re.compile(r"(?:все\s+)?(?:остальные|оставшиеся|недостающие|пропущенные)\s+сезоны"
+                             r"(?:\s+(?:сериала\s+)?(.+))?", re.I)
+RESOLUTION = re.compile(r"\b(2160|1080|720|576|480)p?\b", re.I)
+FORMAT = {
+    "MKV": r"(?<!\w)(?:mkv|matroska)(?!\w)", "MP4": r"(?<!\w)(?:mp4|m4v|mov)(?!\w)",
+    "AVI": r"(?<!\w)avi(?!\w)", "WebM": r"(?<!\w)webm(?!\w)", "MPEG-TS": r"(?<!\w)(?:m2ts|mpeg-ts)(?!\w)",
+    "H.264": r"(?<!\w)(?:[hx][. _-]?264|avc)(?!\w)", "HEVC": r"(?<!\w)(?:[hx][. _-]?265|hevc)(?!\w)",
+    "AV1": r"(?<!\w)av1(?!\w)", "VP9": r"(?<!\w)vp9(?!\w)", "MPEG-4": r"(?<!\w)(?:xvid|divx)(?!\w)",
+    "MPEG-2": r"(?<!\w)mpeg[ ._-]?2(?!\w)",
+}
+RU = r"(?<!\w)(?:rus|russian|рус(?:ский|ская|ское)?)(?!\w)"
+AUDIO_LINE = re.compile(r"(?:^|\n)\s*(?:аудио(?:дорожк[аи])?(?:\s*\d+)?|audio(?:\s*\d+)?|звук|озвучка|перевод|язык)"
+                        r"\s*[:–—-]\s*([^\n]{1,250})", re.I)
+SUBTITLES = r"(?:субтитр\w*|subtitles?|subs?)(?:\s*[:=–—-]?\s*)"
+ARCHIVE = re.compile(r"(?<!\w)(?:bdmv|video_ts|dvd[59]|iso|rar)(?!\w)", re.I)
+PACK = re.compile(r"(?:\bs(\d{1,2})\b|\b(?:сезон|season)\s*(\d{1,2})\b|\b(\d{1,2})\s+сезон\b)", re.I)
+EPISODE = re.compile(r"\bs\d{1,2}[ ._-]*e\d{1,3}\b|\b\d{1,2}x\d{2,3}\b|\b(?:серии|эпизоды)\s*[:№]?\s*\d", re.I)
+MULTISEASON = re.compile(r"(?:сезон\w*|seasons?|(?<!\w)s)\s*\d{1,2}\s*[-–—+]\s*s?\d{1,2}", re.I)
+COLLECTION = re.compile(r"\b(?:сборник|коллекция|collection)\b|(?<!\d)(?:19|20)\d{2}\s*[-–—]\s*(?:19|20)\d{2}", re.I)
+UNKNOWN_QUALITY = "Unknown is not wanted in profile"
+
+
+@dataclass(frozen=True)
+class Request:
+    title: str
+    kind: str | None = None
+    year: int | None = None
+    season: int | None = None
+    root: str = ""
+    profile: str = ""
+    quality: str = ""
+    animated: bool = False
+    soviet: bool = False
+    missing_seasons: bool = False
+
+
+@dataclass(frozen=True)
+class ReleaseOffer:
+    text: str
+    plan: m.AcquisitionPlan
+
+
+@dataclass(frozen=True)
+class ReleaseDetail:
+    title: str
+    indexer: str
+    size: int
+    seeds: int | None
+    audio: str
+    video: str
+    quality: str
+    status: str
+    offer: ReleaseOffer | None = None
+
+
+@dataclass(frozen=True)
+class SearchResult:
+    text: str
+    releases: tuple[ReleaseDetail, ...] = ()
+    proposal: str | None = None
+
+
+def request_from_text(text, force=False):
+    text = " ".join(text.strip().split()).strip(" ?.!")
+    if DOWNLOAD_REPLY.fullmatch(text):
+        return None
+    prefix = PREFIX.match(text)
+    if prefix:
+        text = text[prefix.end():]
+    elif not force:
+        # Bare titles are accepted in the search menu and for names with no question or command.
+        if (not re.fullmatch(r"[\w«»'’ .:\-–—()]{2,100}", text) or len(text.split()) > 7
+                or re.match(r"^(?:что|сколько|где|покажи|какие|как|когда|почему|посмотри|проверь|"
+                            r"это|да|нет|привет|спасибо|давай|добавь|запусти|обнови|отмена|профиль|сезон)\b", text, re.I)
+                or text.isdecimal()):
+            return None
+    root_match = ROOT.search(text) or NAMED_ROOT.search(text)
+    root = root_match[1].strip(" «»\"'") if root_match else ""
+    if root_match:
+        text = re.sub(r"\s+и\s+(?:положи|сохрани|помести|закинь)(?:\s+(?:его|её|их))?\s*$",
+                      "", text[:root_match.start()], flags=re.I)
+    missing = MISSING_SEASONS.fullmatch(text)
+    if missing:
+        text = missing[1] or ""
+        if re.fullmatch(r"(?:этого|того|данного)\s+сериала", text, re.I):
+            text = ""
+    animated = bool(re.search(r"\bмультфильм\b", text, re.I) or title_key(root.split("/")[-1]) in
+                    {"mult", "мультфильмы", "мультики"})
+    soviet = bool(re.search(r"\bсоветск\w*\b", text, re.I))
+    kind_match = KIND.match(text)
+    kind = ("series" if kind_match[1].casefold() == "сериал" else "movie") if kind_match else (
+        "movie" if animated else None)
+    if kind_match:
+        text = text[kind_match.end():]
+    if missing:
+        kind = "series"
+    text = ANIMATED_SUFFIX.sub("", text)
+    text = re.sub(r"\s+(?:с\s+русск\w*\s+(?:озвучкой|дорожкой|звуком)|на\s+русском(?:\s+языке)?)\b",
+                  "", text, flags=re.I)
+    quality = RESOLUTION.search(text)
+    if quality:
+        text = re.sub(r"\s+(?:в\s+)?" + re.escape(quality[0]) + r"\b", "", text, flags=re.I)
+    season = SEASON.search(text)
+    if season:
+        kind = "series"
+        text = text[:season.start()] + text[season.end():]
+    year = YEAR.search(text)
+    if year:
+        text = ANIMATED_SUFFIX.sub("", text[:year.start()])
+    title = text.strip(" ,.!«»\"'")
+    if (not title and not missing) or len(title) > 180:
+        return None
+    return Request(title, kind, int(year[1]) if year else None,
+                   int(season[1] or season[2]) if season else None, root,
+                   quality=f"{quality[1]}p" if quality else "", animated=animated, soviet=soviet,
+                   missing_seasons=bool(missing))
+
+
+def refine(request, text, years=()):
+    text = text.strip(" ?.!")
+    kind = re.fullmatch(r"(?:это\s+)?(сериал|фильм|мультфильм)", text, re.I)
+    if kind:
+        name = kind[1].casefold()
+        return replace(request, kind="series" if name == "сериал" else "movie", year=None,
+                       season=None, animated=name == "мультфильм")
+    year = YEAR_REPLY.fullmatch(text)
+    if year and len(year[1]) == 4:
+        return replace(request, year=int(year[1]))
+    if year and (year[2] or request.kind != "series"):
+        short = int(year[1])
+        matched = {candidate for candidate in (*years, request.year) if candidate and candidate % 100 == short}
+        if len(matched) == 1:
+            return replace(request, year=matched.pop())
+        if not matched and request.soviet and 22 <= short <= 91:
+            return replace(request, year=1900 + short)
+    season = SEASON.fullmatch(text)
+    if season:
+        return replace(request, season=int(season[1] or season[2]))
+    if request.kind == "series" and re.fullmatch(r"[1-9]\d?", text):
+        return replace(request, season=int(text))
+    profile = re.search(r"\bпрофиль\s+(?:используй\s+)?([\w .+/-]{1,40})$", text, re.I)
+    if profile:
+        value = profile[1].strip()
+        quality = RESOLUTION.fullmatch(value)
+        return replace(request, profile=f"HD-{quality[1]}p" if quality else value,
+                       quality=f"{quality[1]}p" if quality else "")
+    if quality := RESOLUTION.fullmatch(text):
+        return replace(request, quality=f"{quality[1]}p")
+    root = ROOT.search(" " + text) or NAMED_ROOT.search(" " + text)
+    if root:
+        return replace(request, root=root[1].strip())
+    return None
+
+
+def names(row):
+    return [v for v in (row.get("title"), row.get("originalTitle"),
+                         *(a.get("title") for a in row.get("alternateTitles") or [])) if isinstance(v, str) and v]
+
+
+def words(value):
+    return " ".join(re.findall(r"[^\W_]+", value.casefold().replace("ё", "е")))
+
+
+def same_title(query, title):
+    if title_key(query) == title_key(title):
+        return True
+    entered, actual = words(query).split(), words(title).split()
+    endings = {"у": "а", "ю": "я"}
+    return bool(entered) and len(entered) == len(actual) and all(
+        left == right or len(left) >= 4 and right == left[:-1] + endings.get(left[-1], left[-1])
+        for left, right in zip(entered, actual))
+
+
+def nominative_query(query):
+    endings = {"у": "а", "ю": "я"}
+    return " ".join(word[:-1] + endings[word[-1]] if len(word) >= 4 and word[-1] in endings else word
+                    for word in words(query).split())
+
+
+def same_indexer(value):
+    return title_key(re.sub(r"\s*\(Prowlarr\)\s*$", "", value, flags=re.I))
+
+
+def season_pack(title, season):
+    found = {int(next(group for group in match.groups() if group)) for match in PACK.finditer(title)}
+    return found == {season} and not EPISODE.search(title) and not MULTISEASON.search(title)
+
+
+def matching_release(row, media, kind, season):
+    title = row.get("title") or ""
+    if kind == "movie" and (COLLECTION.search(title) or not re.search(
+            rf"(?<!\d){media.get('year')}(?!\d)", title) and media.get("year")):
+        return False
+    if kind == "series" and not season_pack(title, season):
+        return False
+    padded = f" {words(title)} "
+    for name in names(media):
+        key = words(name)
+        if key and (f" {key} " in padded or key.startswith("the ") and f" {key[4:]} " in padded):
+            return True
+    return False
+
+
+def public_topic(row):
+    raw = row.get("infoUrl") or ""
+    if not isinstance(raw, str) or len(raw) > 400:
+        return None
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return None
+    if parsed.scheme != "https" or parsed.fragment:
+        return None
+    indexer = same_indexer(row.get("indexer") or "")
+    if (indexer == "rutor" and parsed.netloc == "rutor.info" and not parsed.query
+            and re.fullmatch(r"/torrent/\d{1,12}(?:/[A-Za-z0-9._%~-]+)?/?", parsed.path)):
+        return "https://rutor.info" + parsed.path
+    if indexer == "rutracker" and parsed.netloc == "rutracker.net" and parsed.path == "/forum/viewtopic.php":
+        params = parse_qs(parsed.query)
+        if set(params) == {"t"} and len(params["t"]) == 1 and re.fullmatch(r"\d{1,12}", params["t"][0]):
+            return "https://rutracker.net/forum/viewtopic.php?t=" + params["t"][0]
+    return None
+
+
+async def topic_description(http, address):
+    try:
+        async with http.stream("GET", address, headers={"Accept": "text/html"}) as response:
+            if response.status_code != 200 or "text/html" not in response.headers.get("content-type", ""):
+                return ""
+            data = bytearray()
+            async for chunk in response.aiter_bytes(16384):
+                data.extend(chunk)
+                if len(data) >= 384_000:
+                    break
+            contents = data.decode(response.encoding or "utf-8", errors="replace")
+    except (httpx.RequestError, LookupError):
+        return ""
+    if address.startswith("https://rutor.info/"):
+        section = re.search(r'<(?:div|table)[^>]+id=["\']?details\b[^>]*>', contents, re.I)
+    else:
+        section = re.search(r'<div[^>]+class=["\'][^"\']*\bpost_body\b[^"\']*["\'][^>]*>', contents, re.I)
+    return contents[section.end():section.end() + 12000] if section else ""
+
+
+def release_metadata(row):
+    title = row.get("title") or ""
+    description = str(row.get("description") or "")[:12000]
+    description = html.unescape(re.sub(r"<br\s*/?>|</(?:p|li|div|tr)>", "\n", description, flags=re.I))
+    description = re.sub(r"<[^>]*>", "", description)
+    release_notes = re.split(r"\n\s*(?:General|Общее|Текст\s*(?:#\d+)?|Text\s*(?:#\d+)?)\s*\n",
+                             description, maxsplit=1, flags=re.I)[0]
+    tags = row.get("audioLanguages") or row.get("languages") or []
+    if isinstance(tags, str):
+        tags = [tags]
+    languages = [tag.get("name", "") if isinstance(tag, dict) else str(tag) for tag in tags]
+    labelled = [re.split(SUBTITLES, line, maxsplit=1, flags=re.I)[0] for line in AUDIO_LINE.findall(release_notes)]
+    if any(value.casefold() in {"ru", "rus", "ru-ru"} or re.search(RU, value, re.I)
+           for value in [*languages, *labelled]):
+        audio = "по метаданным"
+    else:
+        audio_title = re.sub(RU + r"\s+" + SUBTITLES, "", title, flags=re.I)
+        audio_title = re.sub(SUBTITLES + r"[^|\]\[;]*", "", audio_title, flags=re.I)
+        audio = "по названию релиза" if re.search(RU, audio_title, re.I) else ""
+    format_text = " ".join([title, *(str(row.get(k) or "") for k in ("container", "videoCodec")),
+                            *re.findall(r"(?:^|\n)\s*(?:формат|видео|video|format)\s*[:–—-]\s*([^\n]{1,180})",
+                                        description, re.I)])
+    video = [name for name, regex in FORMAT.items() if re.search(regex, format_text, re.I)]
+    view = describe_release(row)
+    quality = next(iter(view.get("разрешение_по_названию", [])), "")
+    if not quality and (q := re.search(r"(?<!\d)(2160|1080|720|576|480)p", str(view.get("качество") or ""), re.I)):
+        quality = q[0].lower()
+    if not quality and (frame := re.search(r"(?<!\d)\d{3,4}\s*[xх×]\s*(\d{3,4})(?!\d)", format_text, re.I)):
+        quality = frame[1] + "p"
+    if not quality and re.search(r"(?<!\w)dvd[ ._-]?rip", title, re.I):
+        quality = "SD"
+    if not quality:
+        quality = next(iter(view.get("источник_по_названию", [])), "")
+    return audio, " / ".join(video), quality
+
+
+def arr_quality_name(row):
+    quality = row.get("quality") or {}
+    quality = quality.get("quality") or {} if isinstance(quality, dict) else {}
+    return quality.get("name") if isinstance(quality, dict) else None
+
+
+def disc_or_archive(row):
+    return (arr_quality_name(row) == "DVD-R" or
+            bool(ARCHIVE.search(" ".join(str(row.get(key) or "") for key in ("title", "container")))))
+
+
+def evidence(row):
+    if row.get("protocol") != "torrent" or disc_or_archive(row):
+        return None
+    proof = release_metadata(row)
+    return proof if proof[0] and proof[1] else None
+
+
+def rejected(row):
+    return bool(row.get("rejected") or row.get("approved") is False)
+
+
+def profile_quality_rejection(row):
+    name = arr_quality_name(row)
+    reasons = row.get("rejections")
+    if rejected(row) and (reasons == [UNKNOWN_QUALITY] or name and reasons == [f"{name} is not wanted in profile"]):
+        return reasons[0]
+    return ""
+
+
+def release_detail(row, proof, excluded, chosen, service, offer=None):
+    audio, video, quality = proof
+    reasons = row.get("rejections") or []
+    if offer and rejected(row):
+        status = "Доступна ручная загрузка" + (" · выбран" if chosen else "")
+    elif chosen:
+        status = "Выбран для загрузки"
+    elif rejected(row):
+        reason = " · ".join(reasons)[:180]
+        status = f"{service} отклонил" + (f" · {reason}" if reason else "")
+        if excluded:
+            status += f"\n{excluded}"
+    else:
+        status = excluded or "Вариант для загрузки"
+    return ReleaseDetail(row["title"], row["indexer"], row["size"], row.get("seeders"), audio, video, quality, status, offer)
+
+
+class Acquisition:
+    def __init__(self, ops):
+        self.ops = ops
+        self.lock = asyncio.Lock()
+
+    async def lookup(self, request):
+        kinds = [request.kind] if request.kind else ["series", "movie"]
+        alternative = nominative_query(request.title)
+
+        async def catalogue(kind):
+            service = self.ops.arr[kind]
+            rows = await service.lookup(request.title)
+            if alternative == words(request.title) or any(
+                    same_title(request.title, title) for row in rows
+                    if (not request.year or row.get("year") == request.year)
+                    and (not request.soviet or 1922 <= (row.get("year") or 0) <= 1991)
+                    for title in names(row)):
+                return rows
+            extra = await service.lookup(alternative)
+            seen = {row.get(service.external) for row in rows}
+            return rows + [row for row in extra if row.get(service.external) not in seen]
+
+        results = await asyncio.gather(*(catalogue(k) for k in kinds), return_exceptions=True)
+        if all(isinstance(rows, BaseException) for rows in results):
+            raise results[0]
+        exact, similar = [], []
+        for kind, rows in zip(kinds, results):
+            if isinstance(rows, BaseException):
+                continue
+            for row in rows:
+                if not row.get(self.ops.arr[kind].external):
+                    continue
+                year = row.get("year") or 0
+                genres = row.get("genres") or []
+                if request.year and request.year != year or request.soviet and not 1922 <= year <= 1991:
+                    continue
+                if request.animated and genres and "animation" not in {str(g).casefold() for g in genres}:
+                    continue
+                bucket = exact if any(same_title(request.title, name) for name in names(row)) else similar
+                bucket.append((kind, row))
+        return exact[:4], similar[:3]
+
+    @staticmethod
+    def destination(request, kind, media, roots, existing):
+        roots = [r for r in roots if r.get("accessible") is not False]
+        aliases = {"мультфильмы": "mult", "мультики": "mult", "фильмы": "movies", "сериалы": "tv"}
+        wanted = request.root.casefold().rstrip("/")
+        if wanted:
+            matches = [r for r in roots if r["path"].casefold().rstrip("/") == wanted
+                       or PurePosixPath(r["path"]).name.casefold() == aliases.get(wanted, wanted)]
+        elif existing:
+            path = PurePosixPath(existing.get("path") or "/")
+            matches = sorted((r for r in roots if path.is_relative_to(r["path"])),
+                             key=lambda r: len(r["path"]), reverse=True)[:1]
+        else:
+            animated = request.animated or "Animation" in (media.get("genres") or [])
+            preferred = ("mult", "movies") if kind == "movie" and animated else ("movies",) if kind == "movie" else ("tv",)
+            priority = {name: index for index, name in enumerate(preferred)}
+            matches = sorted((r for r in roots if PurePosixPath(r["path"]).name.casefold() in priority),
+                             key=lambda r: priority[PurePosixPath(r["path"]).name.casefold()])[:1]
+            if not matches and len(roots) == 1:
+                matches = roots
+        if len(matches) != 1:
+            available = ", ".join(r["path"] for r in roots[:5]) or "нет доступных каталогов"
+            raise ServiceError("Каталог", f"укажите папку импорта. Доступно: {available}")
+        root = matches[0]
+        if existing and not PurePosixPath(existing.get("path") or "/").is_relative_to(root["path"]):
+            raise ServiceError("Каталог", f"позиция уже использует папку {existing.get('path') or 'в текущем разделе'}")
+        return root
+
+    @staticmethod
+    def profile(request, profiles, existing, quality):
+        if request.profile:
+            profile = next((p for p in profiles if title_key(p["name"]) == title_key(request.profile)), None)
+            if profile is None:
+                raise ServiceError("Профиль", f"«{request.profile}» не найден")
+            if existing and existing["qualityProfileId"] != profile["id"]:
+                raise ServiceError("Профиль", "позиция уже использует другой профиль качества")
+            return profile
+        if existing:
+            profile = next((p for p in profiles if p["id"] == existing.get("qualityProfileId")), None)
+        else:
+            prefer = {"2160p": "ultrahd", "1080p": "hd1080p", "720p": "hd720p",
+                      "576p": "sd", "480p": "sd", "SD": "sd"}.get(quality, "any")
+            profile = next((p for p in profiles if title_key(p["name"]) == prefer), None)
+            if profile is None:
+                profile = next((p for p in profiles if title_key(p["name"]) == "any"), None)
+            if profile is None and len(profiles) == 1:
+                profile = profiles[0]
+        if profile is None:
+            raise ServiceError("Профиль", "укажите профиль качества")
+        return profile
+
+    async def propose(self, actor, request, kind, media):
+        if not (actor.telegram and actor.admin):
+            raise ServiceError("Бот", "подтверждать загрузки может администратор")
+        service = self.ops.arr[kind]
+        external = media[service.external]
+        collection, roots, profiles, indexers = await asyncio.gather(
+            service.collection(), service.roots(), service.profiles(), service.get("indexer"))
+        existing = next((r for r in collection if r.get(service.external) == external), None)
+        root = self.destination(request, kind, media, roots, existing)
+        if existing:
+            if kind == "movie" and existing.get("hasFile"):
+                return SearchResult(f"«{series_label(media)}» уже есть в {existing['path']}.")
+            if kind == "series":
+                stats = next((s.get("statistics") or {} for s in existing.get("seasons") or []
+                              if s["seasonNumber"] == request.season), {})
+                if stats.get("totalEpisodeCount") and stats.get("episodeFileCount") == stats["totalEpisodeCount"]:
+                    return SearchResult(f"Сезон {request.season} «{series_label(media)}» уже скачан.")
+        available = {same_indexer(r["name"]) for r in indexers if r.get("enableInteractiveSearch") is True
+                     and r.get("protocol") == "torrent"}
+        if not available:
+            raise ServiceError(service.kind, "нет торрентовых индексаторов для ручного поиска")
+        if existing:
+            rows = await service.acquisition_releases(existing["id"], request.season)
+        else:
+            # Search configured indexers before creating anything in Radarr or Sonarr.
+            search_title = media["title"]
+            term = search_title
+            if kind == "movie" and media.get("year"):
+                term += f" {media['year']}"
+            elif kind == "series":
+                term += f" S{request.season:02d}"
+            rows = await self.ops.prowlarr.search(term)
+            if not rows and term != search_title:
+                rows = await self.ops.prowlarr.search(search_title)
+        eligible = []
+        prefs = await self.ops.db.preferences(actor.key)
+        minimum = max(1, prefs.get("min_seeds") or 0)
+        maximum = prefs.get("max_movie_gib") if kind == "movie" else None
+        for row in rows:
+            if (not row.get("indexer") or same_indexer(row["indexer"]) not in available
+                    or not row.get("guid") or not row.get("size") or row.get("protocol") != "torrent"
+                    or not matching_release(row, media, kind, request.season)):
+                continue
+            eligible.append(row)
+        missing = [(row, address) for row in eligible if not disc_or_archive(row)
+                   and not all(release_metadata(row)[:2]) and (address := public_topic(row))][:6]
+        if missing:
+            async with httpx.AsyncClient(timeout=6, follow_redirects=False, trust_env=False) as http:
+                descriptions = await asyncio.gather(*(topic_description(http, address) for _, address in missing))
+            enriched = {id(row): text for (row, _), text in zip(missing, descriptions) if text}
+            eligible = [row | {"description": enriched[id(row)]} if id(row) in enriched else row for row in eligible]
+        checked = []
+        for row in eligible:
+            proof = release_metadata(row)
+            if disc_or_archive(row):
+                excluded = "Архив или образ диска"
+            elif (row.get("seeders") or 0) < minimum:
+                excluded = f"Нужно не меньше {minimum} сидов"
+            elif maximum and row["size"] > maximum * 1024**3:
+                excluded = "Превышено ограничение размера"
+            elif request.quality and proof[2] != request.quality:
+                excluded = f"Требуется {request.quality}"
+            else:
+                excluded = "" if all(proof[:2]) else "Не хватает сведений об озвучке или формате видео"
+            checked.append((row, proof, excluded))
+        verified = [(row, proof) for row, proof, excluded in checked if not excluded]
+        approved = [(row, proof) for row, proof in verified if not rejected(row)]
+        manual = [(row, proof) for row, proof in verified
+                  if proof[0] == "по метаданным" and profile_quality_rejection(row)]
+        picks = approved or manual
+        if not picks:
+            details = tuple(release_detail(row, proof, excluded, False, service.kind) for row, proof, excluded in checked)
+            if verified and existing:
+                profile = self.profile(request, profiles, existing, "")
+                row, (_, video, quality) = verified[0]
+                reason = ("качество распознано как неизвестное" if profile_quality_rejection(row) == UNKNOWN_QUALITY
+                          else "раздача отклонена правилами сервиса")
+                return SearchResult(f"«{series_label(media)}» · {quality} · {video} · русская озвучка.\n"
+                                    f"{service.kind} отклонил релиз в профиле {profile['name']}: {reason}.", details)
+            reach = f" в {request.quality}" if request.quality else ""
+            return SearchResult(f"Для «{series_label(media)}»{reach} нет подходящей раздачи с русской озвучкой "
+                                "и форматом для Jellyfin.", details)
+        quality_rank = {"1080p": 5, "720p": 4, "2160p": 3, "576p": 2, "480p": 2, "SD": 1}
+        preferences = [term.casefold() for term in prefs.get("preferred") or []]
+        best, best_proof = max(picks, key=lambda pick: (
+            sum(term in " ".join((pick[0]["title"], *pick[1][1:])).casefold() for term in preferences),
+            quality_rank.get(pick[1][2], 0), pick[1][0] == "по метаданным", pick[0]["seeders"]))
+        folder = existing["path"] if existing else root["path"]
+        free = root.get("freeSpace")
+
+        def make_offer(row, proof):
+            if isinstance(free, int) and row["size"] > free:
+                raise ServiceError("Каталог", "на диске недостаточно места")
+            audio, video, quality = proof
+            profile = self.profile(request, profiles, existing, quality)
+            size = row["size"] / 1000**3
+            size_text = f"{size:.1f} ГБ" if size >= 1 else f"{row['size'] / 1000**2:.0f} МБ"
+            season = f" · сезон {request.season}" if request.season is not None else ""
+            manual_quality = bool(profile_quality_rejection(row)) or (not existing and audio == "по метаданным")
+            note = ""
+            if manual_quality:
+                note = (f"Ручная загрузка · {service.kind} отклонил качество в профиле.\n" if existing else
+                        f"Ручная загрузка возможна, если {service.kind} отклонит только качество.\n")
+                note += "Если автоимпорт отклонит файл, потребуется ручной импорт.\n"
+            title = (f"«{series_label(media)}»{season}\n{quality or 'качество не указано'} · {video} · {size_text}\n"
+                     f"Русская озвучка — {audio}\nИмпорт в {folder} · профиль {profile['name']}\n"
+                     f"Релиз {row['title'][:210]}\n{note}\nСкачать?")
+            plan = m.AcquisitionPlan(kind=kind, external_id=external, root_id=root["id"], root_path=root["path"],
+                                     profile_id=profile["id"], season=request.season, item_id=existing["id"] if existing else None,
+                                     release_guid=row["guid"], indexer=row["indexer"], release_title=row["title"], size=row["size"],
+                                     manual_quality=manual_quality, release_topic=public_topic(row) if manual_quality else None)
+            return ReleaseOffer(title, plan)
+
+        preferred = make_offer(best, best_proof)
+        offers = {id(best): preferred}
+        for row, proof in approved + manual:
+            if row is not best:
+                try:
+                    offers[id(row)] = make_offer(row, proof)
+                except ServiceError:
+                    continue
+        details = tuple(release_detail(row, proof, excluded, row is best, service.kind, offers.get(id(row)))
+                        for row, proof, excluded in sorted(checked, key=lambda item: item[0] is not best))
+        return SearchResult(preferred.text, details, await self.confirm(actor, preferred))
+
+    async def confirm(self, actor, offer):
+        result = await self.ops.propose(actor, "guided_download", offer.plan.model_dump(), offer.text)
+        return result["подтверждение"]
+
+    async def execute(self, plan):
+        async with self.lock:
+            service = self.ops.arr[plan.kind]
+            collection, roots, profiles = await asyncio.gather(service.collection(), service.roots(), service.profiles())
+            existing = next((r for r in collection if r.get(service.external) == plan.external_id), None)
+            root = next((r for r in roots if r["id"] == plan.root_id and r["path"] == plan.root_path
+                         and r.get("accessible") is not False), None)
+            if not root or not any(p["id"] == plan.profile_id for p in profiles):
+                raise ServiceError(service.kind, "каталог, место или профиль изменились. Повторите поиск")
+            free = root.get("freeSpace")
+            if isinstance(free, int) and free < plan.size:
+                raise ServiceError(service.kind, "на диске недостаточно места")
+            if (existing["id"] if existing else None) != plan.item_id:
+                raise ServiceError(service.kind, "состояние каталога изменилось. Повторите поиск")
+            if existing and plan.kind == "movie" and existing.get("hasFile"):
+                raise ServiceError(service.kind, "файл уже импортирован")
+            if existing and (existing.get("qualityProfileId") != plan.profile_id or
+                             not PurePosixPath(existing.get("path") or "/").is_relative_to(plan.root_path)):
+                raise ServiceError(service.kind, "расположение или профиль изменились. Повторите поиск")
+            if not existing:
+                existing = await service.add(plan.external_id, plan.profile_id, plan.root_id,
+                                             monitored=False, season=plan.season)
+            if not PurePosixPath(existing.get("path") or "/").is_relative_to(plan.root_path):
+                raise ServiceError(service.kind, "путь записи отличается от согласованной папки")
+            added = "Позиция добавлена без автопоиска. " if plan.item_id is None else ""
+            try:
+                rows = await service.acquisition_releases(existing["id"], plan.season)
+            except ServiceError as exc:
+                raise ServiceError(service.kind, added + "Не удалось повторно найти подтверждённый релиз", exc.status) from None
+            matches = [r for r in rows if r.get("title") == plan.release_title and r.get("size") == plan.size
+                       and same_indexer(r.get("indexer") or "") == same_indexer(plan.indexer)
+                       and r.get("guid") and r.get("indexerId") and r.get("protocol") == "torrent"
+                       and (not (plan.manual_quality and plan.item_id) or r["guid"] == plan.release_guid)
+                       and not disc_or_archive(r)
+                       and (plan.season is None or r.get("fullSeason") is not False)]
+            exact = [r for r in matches if r["guid"] == plan.release_guid]
+            matches = exact or matches
+            if len(matches) != 1:
+                raise ServiceError(service.kind, added + "Подтверждённый релиз недоступен или отклонён профилем")
+            row = matches[0]
+            manual = rejected(row) and plan.manual_quality and profile_quality_rejection(row) and (
+                row["guid"] == plan.release_guid or plan.item_id is None and plan.release_topic
+                and public_topic(row) == plan.release_topic)
+            if rejected(row) and not manual:
+                raise ServiceError(service.kind, added + "Подтверждённый релиз недоступен или отклонён профилем")
+            payload = {"indexerId": row["indexerId"], "guid": row["guid"]}
+            if manual:
+                payload["movieId" if plan.kind == "movie" else "seriesId"] = existing["id"]
+            try:
+                await service.write("POST", "release", json=payload)
+            except ServiceError as exc:
+                raise ServiceError(service.kind, added + "Отправка релиза не подтверждена сервисом. Проверьте очередь",
+                                   exc.status) from None
+            return f"Релиз отправлен в очередь. Импорт в {existing.get('path') or plan.root_path}."

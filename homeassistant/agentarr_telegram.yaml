@@ -1,0 +1,119 @@
+# Пример пакета Home Assistant. Имя секрета приведено в secrets.example.yaml.
+rest:
+  - resource: http://127.0.0.1:8077/v1/downloads
+    scan_interval: 120
+    timeout: 10
+    headers:
+      Authorization: !secret agentarr_authorization
+    sensor:
+      - name: Agentarr Active Downloads
+        unique_id: agentarr_active_downloads
+        value_template: "{{ value_json.active }}"
+      - name: Agentarr Download Speed
+        unique_id: agentarr_download_speed
+        unit_of_measurement: B/s
+        value_template: "{{ value_json.download_bytes_per_second }}"
+  - resource: http://127.0.0.1:8077/v1/disk
+    scan_interval: 600
+    timeout: 10
+    headers:
+      Authorization: !secret agentarr_authorization
+    sensor:
+      - name: Agentarr Media Free
+        unique_id: agentarr_media_free
+        unit_of_measurement: GiB
+        value_template: >-
+          {{ value_json.disks | map(attribute='свободно_ГиБ') | min if value_json.disks else none }}
+
+rest_command:
+  agentarr_summary:
+    url: http://127.0.0.1:8077/v1/summary
+    headers:
+      Authorization: !secret agentarr_authorization
+    timeout: 12
+  agentarr_recent:
+    url: http://127.0.0.1:8077/v1/recent?days=7
+    headers:
+      Authorization: !secret agentarr_authorization
+    timeout: 12
+  agentarr_tomorrow:
+    url: http://127.0.0.1:8077/v1/calendar?offset=1&days=1
+    headers:
+      Authorization: !secret agentarr_authorization
+    timeout: 12
+  agentarr_recommend:
+    url: http://127.0.0.1:8077/v1/recommend
+    headers:
+      Authorization: !secret agentarr_authorization
+    timeout: 12
+  agentarr_search:
+    url: "http://127.0.0.1:8077/v1/search?q={{ name | urlencode }}"
+    headers:
+      Authorization: !secret agentarr_authorization
+    timeout: 12
+  agentarr_ask:
+    url: http://127.0.0.1:8077/v1/ask
+    method: POST
+    content_type: application/json
+    headers:
+      Authorization: !secret agentarr_authorization
+    payload: "{{ {'text': question} | to_json }}"
+    timeout: 115
+
+script:
+  agentarr_show_summary:
+    alias: Медиасервер — сводка
+    sequence:
+      - action: rest_command.agentarr_summary
+        response_variable: result
+      - action: persistent_notification.create
+        data:
+          title: Медиасервер
+          message: "{{ result.content.text if result.status == 200 else 'Медиасервер не ответил' }}"
+
+automation:
+  - id: agentarr_conversation
+    alias: Медиасервер — голосовые запросы
+    triggers:
+      - trigger: conversation
+        command:
+          - "Сколько сейчас загрузок"
+          - "Сколько свободного места на медиасервере"
+          - "Какова скорость загрузки"
+        id: summary
+      - trigger: conversation
+        command: "Какие фильмы появились за неделю"
+        id: recent
+      - trigger: conversation
+        command: "Какие серии выйдут завтра"
+        id: tomorrow
+      - trigger: conversation
+        command: "Посоветуй фильм на вечер"
+        id: recommend
+      - trigger: conversation
+        command: "Найди фильм {name}"
+        id: search
+    actions:
+      - action: "rest_command.agentarr_{{ trigger.id }}"
+        data:
+          name: "{{ trigger.slots.name | default('') }}"
+        response_variable: result
+      - set_conversation_response: >-
+          {% if result.status != 200 %}Медиасервер не ответил.
+          {% elif trigger.id == 'summary' %}
+            {{ result.content.text }} Скорость загрузки
+            {{ ((result.content.downloads.download_bytes_per_second | default(0, true)) / 1048576) | round(1) }} МиБ в секунду.
+          {% else %}{{ result.content.text }}
+          {% endif %}
+  - id: agentarr_disk_notification
+    alias: Медиасервер — мало свободного места
+    triggers:
+      - trigger: numeric_state
+        entity_id: sensor.agentarr_media_free
+        below: 25
+        for: "00:10:00"
+    actions:
+      - action: persistent_notification.create
+        data:
+          title: Мало места на медиасервере
+          message: "Минимум {{ states('sensor.agentarr_media_free') }} ГиБ свободно."

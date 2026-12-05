@@ -1,0 +1,125 @@
+import asyncio
+import json
+
+from .clients.http import ServiceError
+
+FORMAT = {"rate": 16000, "width": 2, "channels": 1}
+MAX_AUDIO = 3 * 1024**2
+MAX_SECONDS = 90
+
+
+async def write_event(writer, event, data=None, payload=b""):
+    header = {"type": event, "data": data or {}}
+    if payload:
+        header["payload_length"] = len(payload)
+    writer.write(json.dumps(header).encode() + b"\n" + payload)
+    await writer.drain()
+
+
+async def read_event(reader):
+    line = await reader.readline()
+    if not line:
+        raise EOFError
+    header = json.loads(line)
+    length = header.get("data_length", 0)
+    payload = header.get("payload_length", 0)
+    if not isinstance(length, int) or not isinstance(payload, int) or not 0 <= length <= 64_000 or not 0 <= payload <= MAX_AUDIO:
+        raise ValueError("Недопустимый размер ответа Wyoming")
+    data = header.get("data") or {}
+    if length:
+        data.update(json.loads(await reader.readexactly(length)))
+    return header["type"], data, await reader.readexactly(payload) if payload else b""
+
+
+async def ffmpeg(data, input_args, output_args):
+    async with asyncio.timeout(18):
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "1",
+            "-filter_threads", "1", "-protocol_whitelist", "pipe", *input_args, "-i", "pipe:0",
+            *output_args, "pipe:1", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            stdout, _ = await proc.communicate(data)
+            if proc.returncode or not stdout or len(stdout) > MAX_AUDIO:
+                raise ValueError("FFmpeg не смог обработать сообщение")
+            return stdout
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+
+
+async def transcribe(settings, ogg):
+    if not settings.stt_host:
+        raise ServiceError("Whisper", "распознавание не настроено")
+    if len(ogg) > MAX_AUDIO:
+        raise ServiceError("Whisper", "голосовое сообщение слишком большое")
+    try:
+        pcm = await ffmpeg(ogg, ("-f", "ogg"), ("-t", str(MAX_SECONDS), "-f", "s16le", "-ac", "1", "-ar", "16000"))
+        async with asyncio.timeout(75):
+            reader, writer = await asyncio.open_connection(settings.stt_host, settings.stt_port)
+            try:
+                await write_event(writer, "transcribe", {"language": settings.language})
+                await write_event(writer, "audio-start", FORMAT)
+                for offset in range(0, len(pcm), 32000):
+                    await write_event(writer, "audio-chunk", FORMAT, pcm[offset:offset+32000])
+                await write_event(writer, "audio-stop")
+                for _ in range(400):
+                    event, data, _ = await read_event(reader)
+                    if event == "transcript":
+                        text = data["text"].strip()
+                        if text:
+                            return text[:2400]
+                        break
+                    if event == "error":
+                        break
+            finally:
+                writer.close()
+    except (OSError, EOFError, ValueError, KeyError, TypeError):
+        raise ServiceError("Whisper", "не удалось обработать голосовое сообщение") from None
+    raise ServiceError("Whisper", "речь не распознана")
+
+
+async def synthesize(settings, text):
+    try:
+        async with asyncio.timeout(30):
+            reader, writer = await asyncio.open_connection(settings.tts_host, settings.tts_port)
+            try:
+                args = {"text": text[:900]}
+                if settings.tts_voice:
+                    args["voice"] = {"name": settings.tts_voice}
+                await write_event(writer, "synthesize", args)
+                audio, fmt = bytearray(), None
+                for _ in range(500):
+                    event, data, payload = await read_event(reader)
+                    if event == "audio-start":
+                        fmt = data
+                    elif event == "audio-chunk":
+                        audio.extend(payload)
+                        if len(audio) > MAX_AUDIO:
+                            raise ValueError
+                    elif event == "audio-stop":
+                        break
+                    elif event == "error":
+                        raise ValueError
+                if not fmt or not audio or fmt["width"] not in (1, 2, 4):
+                    raise ValueError
+                formats = {1: "u8", 2: "s16le", 4: "s32le"}
+                return await ffmpeg(audio, ("-f", formats[fmt["width"]], "-ar", str(fmt["rate"]),
+                                            "-ac", str(fmt["channels"])), ("-c:a", "libopus", "-f", "ogg"))
+            finally:
+                writer.close()
+    except (OSError, EOFError, ValueError, KeyError, TypeError):
+        raise ServiceError("Wyoming TTS", "не удалось синтезировать ответ") from None
+
+
+async def describe(host, port):
+    async with asyncio.timeout(6):
+        reader, writer = await asyncio.open_connection(host, port)
+        try:
+            await write_event(writer, "describe")
+            event, _, _ = await read_event(reader)
+            return event == "info"
+        finally:
+            writer.close()

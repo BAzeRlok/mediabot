@@ -1,0 +1,169 @@
+import asyncio
+import json
+import secrets
+import time
+from pathlib import Path
+
+import aiosqlite
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS turns (
+    id INTEGER PRIMARY KEY, actor TEXT NOT NULL, user TEXT NOT NULL, answer TEXT NOT NULL, at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS turns_actor ON turns(actor, id);
+CREATE TABLE IF NOT EXISTS proposals (
+    id TEXT PRIMARY KEY, actor TEXT NOT NULL, operation TEXT NOT NULL, args TEXT,
+    title TEXT NOT NULL, phase INTEGER NOT NULL, expires INTEGER NOT NULL, result TEXT
+);
+CREATE INDEX IF NOT EXISTS proposals_actor ON proposals(actor, expires);
+CREATE TABLE IF NOT EXISTS preferences (actor TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS snapshots (kind TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS outbox (
+    id INTEGER PRIMARY KEY, actor TEXT NOT NULL, category TEXT NOT NULL,
+    message TEXT NOT NULL, at INTEGER NOT NULL, sent INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS digests (actor TEXT NOT NULL, period TEXT NOT NULL, PRIMARY KEY(actor, period));
+CREATE TABLE IF NOT EXISTS tracking (
+    actor TEXT NOT NULL, message_id INTEGER NOT NULL, data TEXT NOT NULL,
+    stage TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(actor, message_id)
+);
+"""
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+class Database:
+    def __init__(self, path: Path):
+        self.path = path
+        self.lock = asyncio.Lock()
+
+    async def __aenter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.conn = await aiosqlite.connect(self.path, isolation_level=None)
+        self.conn.row_factory = aiosqlite.Row
+        await self.conn.executescript("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;" + SCHEMA)
+        self.path.chmod(0o600)
+        return self
+
+    async def __aexit__(self, *_):
+        await self.conn.close()
+
+    async def rows(self, sql, args=()):
+        async with self.conn.execute(sql, args) as cursor:
+            return await cursor.fetchall()
+
+    async def history(self, actor):
+        rows = await self.rows("SELECT user,answer FROM turns WHERE actor=? ORDER BY id DESC LIMIT 8", (actor,))
+        return [dict(row) for row in reversed(rows)]
+
+    async def remember(self, actor, user, answer):
+        async with self.lock:
+            await self.conn.execute("INSERT INTO turns(actor,user,answer,at) VALUES (?,?,?,?)",
+                                    (actor, user[:1400], answer[:2400], int(time.time())))
+            await self.conn.execute("""
+                DELETE FROM turns WHERE actor=? AND id NOT IN
+                (SELECT id FROM turns WHERE actor=? ORDER BY id DESC LIMIT 12)
+            """, (actor, actor))
+
+    async def reset(self, actor):
+        async with self.lock:
+            await self.conn.execute("DELETE FROM turns WHERE actor=?", (actor,))
+            await self.cancel(actor)
+
+    async def propose(self, actor, operation, args, title, ttl):
+        token = secrets.token_urlsafe(12)
+        await self.conn.execute("INSERT INTO proposals VALUES (?,?,?,?,?,0,?,NULL)",
+                                (token, actor, operation, encode(args), title, int(time.time()) + ttl))
+        return token
+
+    async def confirm(self, actor, token, phase):
+        rows = await self.rows("""
+            UPDATE proposals SET phase=CASE WHEN phase=0 AND json_extract(args,'$.delete_files')=1
+                                        THEN 1 ELSE 2 END
+            WHERE id=? AND actor=? AND phase=? AND expires>?
+            RETURNING id,operation,args,title,phase
+        """, (token, actor, phase, int(time.time())))
+        return dict(rows[0]) if rows else None
+
+    async def finish(self, token, result):
+        await self.conn.execute("UPDATE proposals SET phase=3,args=NULL,result=? WHERE id=?", (result, token))
+
+    async def cancel(self, actor, token=None):
+        await self.conn.execute("""
+            UPDATE proposals SET phase=4,args=NULL,result='cancelled'
+            WHERE actor=? AND phase IN (0,1) AND (? IS NULL OR id=?)
+        """, (actor, token, token))
+
+    async def preferences(self, actor):
+        rows = await self.rows("SELECT data FROM preferences WHERE actor=?", (actor,))
+        return json.loads(rows[0]["data"]) if rows else {}
+
+    async def update_preferences(self, actor, changes):
+        async with self.lock:
+            prefs = {**await self.preferences(actor), **changes}
+            await self.conn.execute("""
+                INSERT INTO preferences VALUES (?,?) ON CONFLICT(actor) DO UPDATE SET data=excluded.data
+            """, (actor, encode(prefs)))
+            return prefs
+
+    async def snapshot(self, kind):
+        rows = await self.rows("SELECT data FROM snapshots WHERE kind=?", (kind,))
+        return json.loads(rows[0]["data"]) if rows else None
+
+    async def record_events(self, kind, current, messages):
+        async with aiosqlite.connect(self.path, isolation_level="IMMEDIATE") as conn:
+            await conn.execute("""
+                INSERT INTO snapshots VALUES (?,?) ON CONFLICT(kind) DO UPDATE SET data=excluded.data
+            """, (kind, encode(current)))
+            await conn.executemany("INSERT INTO outbox(actor,category,message,at) VALUES (?,?,?,?)",
+                                   [(actor, tag, msg, int(time.time())) for actor, tag, msg in messages])
+            await conn.commit()
+
+    async def digest(self, actor, period, message):
+        async with aiosqlite.connect(self.path, isolation_level="IMMEDIATE") as conn:
+            async with conn.execute("INSERT OR IGNORE INTO digests VALUES (?,?) RETURNING period",
+                                    (actor, period)) as cursor:
+                row = await cursor.fetchone()
+            if row:
+                await conn.execute("INSERT INTO outbox(actor,category,message,at) VALUES (?,?,?,?)",
+                                   (actor, "summary", message, int(time.time())))
+            await conn.commit()
+
+    async def enqueue(self, actor, tag, message):
+        async with self.lock:
+            await self.conn.execute("INSERT INTO outbox(actor,category,message,at) VALUES (?,?,?,?)",
+                                    (actor, tag, message, int(time.time())))
+
+    async def claim_event(self, event_id):
+        rows = await self.rows("UPDATE outbox SET sent=1 WHERE sent=0 AND id=? RETURNING id", (event_id,))
+        return bool(rows)
+
+    async def requeue_event(self, event_id):
+        await self.conn.execute("UPDATE outbox SET sent=0 WHERE id=?", (event_id,))
+
+    async def track(self, actor, message_id, data):
+        await self.conn.execute("INSERT OR REPLACE INTO tracking VALUES (?,?,?,'',?)",
+                                (actor, message_id, encode(data), int(time.time()) + 3 * 86400))
+
+    async def update_track(self, actor, message_id, stage, done):
+        if done:
+            await self.conn.execute("DELETE FROM tracking WHERE actor=? AND message_id=?", (actor, message_id))
+        else:
+            await self.conn.execute("UPDATE tracking SET stage=? WHERE actor=? AND message_id=?",
+                                    (stage, actor, message_id))
+
+    async def cleanup(self):
+        now = int(time.time())
+        async with self.lock:
+            for sql, cutoff in (
+                ("UPDATE proposals SET args=NULL WHERE expires<? AND args IS NOT NULL", now),
+                ("DELETE FROM proposals WHERE expires<?", now - 30 * 86400),
+                ("DELETE FROM turns WHERE at<?", now - 30 * 86400),
+                ("DELETE FROM tracking WHERE expires<?", now),
+                ("DELETE FROM outbox WHERE at<?", now - 14 * 86400),
+            ):
+                await self.conn.execute(sql, (cutoff,))
+            await self.conn.execute("DELETE FROM digests WHERE substr(period,1,10)<date('now','-90 days')")

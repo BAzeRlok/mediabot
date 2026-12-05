@@ -1,0 +1,187 @@
+import asyncio
+import logging
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from aiogram.exceptions import TelegramRetryAfter
+
+from . import models as m
+from .clients.arr import records
+from .clients.http import ServiceError
+from .operations import Actor, torrent_step
+from .tracking import update_tracking
+
+log = logging.getLogger(__name__)
+
+CATEGORIES = ("downloads", "imports", "episodes", "library", "disk", "services", "indexers", "ai", "summary")
+LABELS = dict(zip(CATEGORIES, ("Загрузки", "Импорт", "Новые серии", "Jellyfin", "Диски", "Сервисы",
+                               "Индексаторы", "AI", "Сводки")))
+
+
+def quiet(prefs, hour):
+    start, end = prefs.get("quiet_from", 23), prefs.get("quiet_to", 8)
+    if start == end:
+        return False
+    return start <= hour < end if start < end else hour >= start or hour < end
+
+
+class Notifications:
+    def __init__(self, ops, bot, redact):
+        self.ops, self.bot, self.db, self.c, self.redact = ops, bot, ops.db, ops.c, redact
+
+    async def users(self, category):
+        for uid in self.c.allowed:
+            key = f"tg:{uid}"
+            prefs = await self.db.preferences(key)
+            if category in prefs.get("notifications", []):
+                yield key
+
+    async def changes(self, kind, current, tag, transform):
+        old = await self.db.snapshot(kind)
+        events = []
+        if old is not None:
+            async for actor in self.users(tag):
+                for key, value in current.items():
+                    if old.get(key) != value:
+                        message = transform(key, value, old.get(key))
+                        if message:
+                            events.append((actor, tag, self.redact.text(message)[:800]))
+        await self.db.record_events(kind, current, events)
+
+    async def poll_torrents(self):
+        if not (self.c.qb_url and self.c.qb_password):
+            return
+        torrents = await self.ops.qb.list()
+        current = {row["hash"]: [torrent_step(row), row["name"][:220]] for row in torrents}
+        steps = {"загружается": "Загрузка началась", "завершена": "Загрузка завершена",
+                 "остановлена": "Загрузка остановилась", "ошибка": "Ошибка загрузки"}
+        await self.changes("torrents", current, "downloads", lambda _, now, old:
+                           f"{steps[now[0]]} · {now[1]}" if (old and old[0] != now[0]) or
+                           (not old and now[0] != "завершена") else None)
+
+    async def poll_status(self):
+        status = await self.ops.status()
+        current = {name: not value.startswith(name + ":") for name, value in status.items() if value != "не настроен"}
+        await self.changes("status", current, "services", lambda name, state, old:
+                           f"{name} снова доступен" if state and old is False else
+                           f"{name} недоступен" if not state else None)
+
+    async def poll_imports(self, kind):
+        service = self.ops.arr[kind]
+        if not service.endpoint.url:
+            return
+        rows = records(await service.history(1, eventType=3))
+        new = {str(row["id"]): row.get("sourceTitle", "Релиз")[:220] for row in rows
+               if row.get("eventType") in {"downloadFolderImported", 3}}
+        old = await self.db.snapshot("import:" + kind)
+        merged = dict(list((new | {k: v for k, v in (old or {}).items() if k not in new}).items())[:250])
+        await self.changes("import:" + kind, merged, "imports",
+                           lambda _, title, previous: f"{service.kind} импортировал · {title}" if previous is None else None)
+
+    async def poll_jelly(self, kind, tag, label):
+        if not self.c.jellyfin.url:
+            return
+        result = await self.ops.jelly.items(0, "recent", kind)
+        fresh = {row["Id"]: (row.get("SeriesName", "") + " · " if row.get("SeriesName") else "") + row["Name"]
+                 for row in result}
+        old = await self.db.snapshot("jelly:" + kind)
+        merged = dict(list((fresh | {k: v for k, v in (old or {}).items() if k not in fresh}).items())[:250])
+        await self.changes("jelly:" + kind, merged, tag,
+                           lambda _, title, previous: f"{label} · {title}" if previous is None else None)
+
+    async def poll_air(self):
+        if not self.c.sonarr.url:
+            return
+        now = datetime.now(ZoneInfo(self.c.timezone))
+        rows = await self.ops.arr["series"].calendar(now.date() - timedelta(days=1), now.date())
+        current = {}
+        for row in rows:
+            if row.get("airDateUtc") and datetime.fromisoformat(row["airDateUtc"]) <= now:
+                current[str(row["id"])] = f"{(row.get('series') or {}).get('title', 'Сериал')} · {row.get('title', '')}"
+        await self.changes("aired", current, "episodes",
+                           lambda _, value, old: f"Вышла серия · {value}" if old is None else None)
+
+    async def poll_disk(self):
+        status = await self.ops.server(None, m.Server(view="disk"))
+        current = {row["раздел"]: row["свободно_ГиБ"] < self.c.low_disk_gib for row in status}
+        await self.changes("disk", current, "disk", lambda name, low, old:
+                           f"Мало места · {name}, ниже {self.c.low_disk_gib} ГиБ" if low else None)
+
+    async def poll_indexers(self):
+        if not self.c.prowlarr.url:
+            return
+        rows = await self.ops.prowlarr.get("health")
+        current = {str(row.get("source")) + ":" + str(i): str(row.get("message", ""))[:180]
+                   for i, row in enumerate(rows) if "index" in str(row.get("source", "")).casefold()}
+        await self.changes("indexers", current, "indexers", lambda _, value, old: f"Prowlarr · {value}")
+
+    async def digests(self, now):
+        for uid in self.c.allowed:
+            actor = f"tg:{uid}"
+            prefs = await self.db.preferences(actor)
+            if "summary" not in prefs.get("notifications", []):
+                continue
+            if now.weekday() == 0 and prefs.get("weekly_hour", -1) == now.hour:
+                periods = [(now.date().isoformat() + ":week", 7)]
+            elif prefs.get("daily_hour", -1) == now.hour:
+                periods = [(now.date().isoformat() + ":day", 1)]
+            else:
+                continue
+            for key, days in periods:
+                if await self.db.rows("SELECT 1 FROM digests WHERE actor=? AND period=?", (actor, key)):
+                    continue
+                calendar = await self.ops.calendar(Actor(actor, uid), m.Calendar(days=days))
+                rows = [r for result in calendar.values() if isinstance(result, list) for r in result]
+                torrents = await self.db.snapshot("torrents") or {}
+                active = sum(row[0] == "загружается" for row in torrents.values())
+                titles = "\n".join(f"• {row.get('сериал') or row.get('title', '—')}" for row in rows[:8])
+                text = f"Сводка на {days} дн.\nАктивных загрузок {active}.\nБлижайшие релизы\n{titles or 'Нет данных'}"
+                await self.db.digest(actor, key, self.redact.text(text))
+
+    async def deliver(self, hour):
+        rows = await self.db.rows("SELECT * FROM outbox WHERE sent=0 ORDER BY id LIMIT 250")
+        per_user = {}
+        for row in rows:
+            actor, category = row["actor"], row["category"]
+            uid = int(actor.removeprefix("tg:"))
+            prefs = await self.db.preferences(actor)
+            if uid not in self.c.allowed or category not in prefs.get("notifications", []):
+                await self.db.claim_event(row["id"])
+                continue
+            if quiet(prefs, hour) or per_user.get(uid, 0) >= 5:
+                continue
+            if not await self.db.claim_event(row["id"]):
+                continue
+            try:
+                await self.bot.send_message(uid, row["message"])
+                per_user[uid] = per_user.get(uid, 0) + 1
+                await asyncio.sleep(0.35)
+            except TelegramRetryAfter:
+                await self.db.requeue_event(row["id"])
+                return
+            except Exception as exc:
+                log.info("notification_failed type=%s", type(exc).__name__)
+
+    async def run(self):
+        cycle = 0
+        while True:
+            try:
+                now = datetime.now(ZoneInfo(self.c.timezone))
+                jobs = [self.poll_torrents, lambda: update_tracking(self.ops, self.bot, self.redact)]
+                if cycle % 4 == 0:
+                    jobs += [self.poll_status, self.poll_disk, self.poll_indexers, self.poll_air,
+                             lambda: self.poll_imports("movie"), lambda: self.poll_imports("series"),
+                             lambda: self.poll_jelly("Movie", "library", "В Jellyfin появился фильм"),
+                             lambda: self.poll_jelly("Episode", "episodes", "В Jellyfin появилась серия")]
+                results = await asyncio.gather(*(job() for job in jobs), return_exceptions=True)
+                for result in results:
+                    if isinstance(result, Exception) and not isinstance(result, ServiceError):
+                        log.info("notification_poll_failed type=%s", type(result).__name__)
+                await self.digests(now)
+                await self.deliver(now.hour)
+                if cycle % 10 == 0:
+                    await self.db.cleanup()
+            except Exception as exc:
+                log.info("scheduler_failed type=%s", type(exc).__name__)
+            cycle += 1
+            await asyncio.sleep(self.c.poll_seconds)

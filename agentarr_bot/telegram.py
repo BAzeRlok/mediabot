@@ -1,0 +1,946 @@
+import asyncio
+import io
+import logging
+import re
+import time
+from dataclasses import dataclass, field, replace
+
+from aiogram import BaseMiddleware, Bot, Dispatcher, F
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.types import BotCommand, BufferedInputFile, CallbackQuery, InputMediaPhoto, LinkPreviewOptions, Message
+from pydantic import ValidationError
+
+from . import models as m
+from .acquisition import DOWNLOAD_REPLY, YEAR_REPLY, ReleaseDetail, Request, refine, request_from_text, same_title
+from .clients.http import ServiceError
+from .notifications import CATEGORIES, LABELS
+from .security import RateLimit, magnet_link, torrent_file
+from .series import series_label
+from .settings_menu import OPTIONS, parent as settings_parent, preference_input, screen as settings_screen
+from .telegram_ui import (COMMANDS, back, button, disk_overview, history_preview, keys, label, menu, preview,
+                          release_summary, render, view_time)
+from .voice import MAX_AUDIO, MAX_SECONDS, synthesize, transcribe
+
+log = logging.getLogger(__name__)
+NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
+SEARCH = {"movie", "series", "search", "releases", "library-search"}
+POSTER_REPLY = re.compile(r"(?:(?:покажи(?:те)?|пришли(?:те)?|отправь(?:те)?|можно)\s+)?"
+                          r"(?:все\s+)?постеры?(?:\s+вариантов)?(?:,?\s+пожалуйста)?")
+DIRECT = {
+    "movies": ("manage_catalog", {"kind": "movie", "view": "list"}, "Каталог фильмов", "movie"),
+    "tv": ("manage_catalog", {"kind": "series", "view": "list"}, "Каталог сериалов", "series"),
+    "downloads": ("downloads", {}, "Загрузки", "downloads"),
+    "speed": ("downloads", {"view": "speed"}, "Скорость и статистика", "downloads"),
+    "recent": ("library", {"mode": "recent", "days": 7}, "Медиатека за неделю", "jelly"),
+    "recommend": ("library", {"mode": "recommend", "kind": "Movie"}, "Что посмотреть в Jellyfin", "jelly"),
+    "calendar": ("calendar", {}, "Календарь на неделю", "calendar"),
+    "files": ("server", {"view": "files"}, "Файлы и каталоги", "server"),
+    "organize": ("server", {"view": "unimported"}, "Файлы, возможно ожидающие импорта", "server"),
+    "disk": ("server", {"view": "disk_summary"}, "Сводка диска", "server"),
+    "status": ("server", {}, "Состояние сервисов", "server"),
+    "indexers": ("server", {"view": "indexers"}, "Индексаторы", "server"),
+    "schedule": ("calendar", {"days": 1, "offset": 1}, "Календарь на завтра", "calendar"),
+}
+LIBRARY_MODES = {"history": "Последние просмотры", "resume": "Недосмотренное", "next": "Следующие серии",
+                 "favorites": "Избранное", "sessions": "Мои активные сессии"}
+ARR_MODES = {"queue": "Очередь и ошибки", "history": "История", "missing": "Отсутствующее",
+             "cutoff": "Ниже профиля", "profiles": "Профили качества", "roots": "Корневые каталоги"}
+HELP = """Отправьте название, голосовое сообщение или обычный запрос, например «Какие серии выйдут завтра?».
+/movie Интерстеллар — поиск фильма
+/series Чернобыль — поиск сериала
+/search Dune — найти фильм или сериал для загрузки
+/releases Dune — ручной поиск по индексаторам
+/downloads, /speed, /disk, /status — состояние сервера
+/movies, /tv, /missing, /calendar — коллекции и календарь
+/recent, /recommend, /files, /organize — медиатека и файлы
+/scan — сканирование Jellyfin
+/settings, /notifications — настройки
+/cancel — отмена ожидающих действий, /reset — очистка памяти
+Загрузки, изменения каталога и другие операции администратора требуют подтверждения."""
+
+
+@dataclass
+class VersionCards:
+    message_ids: set[int] = field(default_factory=set)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def remember(self, message):
+        message_id = getattr(message, "message_id", None)
+        if isinstance(message_id, int) and message_id > 0:
+            self.message_ids.add(message_id)
+
+
+@dataclass
+class SearchDraft:
+    request: Request
+    expires: float
+    selected: tuple | None = None
+    proposal: str | None = None
+    choices: tuple[tuple[str, dict], ...] = ()
+    offer: str = ""
+    offer_expires: float = 0
+    releases: tuple[ReleaseDetail, ...] = ()
+    poster_ids: set[tuple[str, int]] = field(default_factory=set)
+    version_cards: VersionCards = field(default_factory=VersionCards)
+    missing_seasons: tuple[int, ...] = ()
+
+
+class Guard(BaseMiddleware):
+    def __init__(self, ops, rate):
+        self.ops, self.rate = ops, rate
+
+    async def __call__(self, handler, event, data):
+        user = event.from_user
+        origin = event.message if isinstance(event, CallbackQuery) else event
+        actor = self.ops.actor(user.id) if user and origin and origin.chat.type == "private" else None
+        if not actor:
+            if isinstance(event, CallbackQuery):
+                await event.answer("Доступ закрыт.", show_alert=True)
+            return
+        if not self.rate.allow(actor.key, 16, 60):
+            if isinstance(event, CallbackQuery):
+                await event.answer("Слишком много запросов. Подождите.", show_alert=True)
+            return
+        data["actor"] = actor
+        return await handler(event, data)
+
+
+class Telegram:
+    def __init__(self, ops, assistant):
+        self.ops, self.ai = ops, assistant
+        self.bot = Bot(ops.c.telegram)
+        self.dp = Dispatcher()
+        self.rate = RateLimit()
+        self.waiting = {}
+        self.guides = {}
+        self.last_series = {}
+        self.guard = Guard(ops, self.rate)
+        self.dp.message.outer_middleware(self.guard)
+        self.dp.callback_query.outer_middleware(self.guard)
+        self.dp.message.register(self.command, F.text.startswith("/"))
+        self.dp.message.register(self.message, F.text)
+        self.dp.message.register(self.voice, F.voice)
+        self.dp.message.register(self.document, F.document)
+        self.dp.callback_query.register(self.callback, F.data)
+
+    async def start(self):
+        try:
+            await self.bot.set_my_commands([BotCommand(command=k, description=COMMANDS[k]) for k in
+                                            ("start", "search", "downloads", "disk", "settings", "help", "cancel")])
+        except Exception as exc:
+            log.info("telegram_commands type=%s", type(exc).__name__)
+        await self.dp.start_polling(self.bot, handle_signals=False, close_bot_session=False,
+                                    tasks_concurrency_limit=12, allowed_updates=self.dp.resolve_used_update_types())
+
+    async def display(self, message, text, markup=None):
+        text = self.ai.redact.text(text)[:3800] or "Нет данных"
+        try:
+            return await message.edit_text(text, reply_markup=markup, link_preview_options=NO_PREVIEW)
+        except TelegramBadRequest as exc:
+            if "message is not modified" not in str(exc).casefold():
+                return await message.answer(text, reply_markup=markup, link_preview_options=NO_PREVIEW)
+            return message
+
+    async def initial(self, message, text="Проверяю…"):
+        return await message.answer(text, link_preview_options=NO_PREVIEW)
+
+    def option(self, actor, label_, action, value):
+        token = self.ops.store(actor, "ui", (action, value))
+        return button(label_, "u:" + token)
+
+    async def command(self, message: Message, actor):
+        command, _, value = message.text[1:].partition(" ")
+        target = command.partition("@")[0].lower()
+        msg = await self.initial(message)
+        await self.safe(msg, actor, self.route(msg, actor, target, value.strip()))
+
+    async def safe(self, message, actor, coro):
+        try:
+            await coro
+        except ServiceError as exc:
+            await self.display(message, str(exc), keys([[back()]]))
+        except (ValidationError, ValueError):
+            await self.display(message, "Проверьте параметры запроса.", keys([[back()]]))
+        except TimeoutError:
+            await self.display(message, "Сервис отвечает слишком долго. Проверьте очередь, если запрос уже принят.",
+                               keys([[back()]]))
+        except Exception as exc:
+            log.warning("telegram_operation_failed type=%s actor=%s", type(exc).__name__, actor.key)
+            await self.display(message, "Не удалось получить ответ сервиса.", keys([[back()]]))
+
+    async def route(self, msg, actor, target, value=""):
+        self.waiting.pop(actor.key, None)
+        if target == "start":
+            return await self.display(msg, "MediaBot · напишите название фильма или сериала.", menu())
+        if target == "help":
+            return await self.display(msg, HELP, menu())
+        if target == "assistant":
+            return await self.display(msg, "Напишите запрос или пришлите голосовое сообщение. "
+                                      "Например, «Что появилось в медиатеке за неделю?»", keys([[back()]]))
+        if target == "cancel":
+            self.guides.pop(actor.key, None)
+            await self.ops.db.cancel(actor.key)
+            return await self.display(msg, "Ожидающие подтверждения отменены.", menu())
+        if target == "reset":
+            self.guides.pop(actor.key, None)
+            self.last_series.pop(actor.key, None)
+            await self.ops.db.reset(actor.key)
+            return await self.display(msg, "История диалога очищена.", menu())
+        if target in SEARCH:
+            if value:
+                return await self.search(msg, actor, target, value)
+            self.waiting[actor.key] = (target, time.monotonic() + 180)
+            more = [[button("Индексаторы", "m:indexers")]] if target == "releases" else []
+            return await self.display(msg, "Введите название или часть названия.", keys(more + [[back()]]))
+        if target == "scan":
+            return await self.confirmation(msg, await self.ops.call(actor, "scan_library", {}, can_propose=True))
+        if target == "settings":
+            return await self.settings(msg, actor, "main")
+        if target == "notifications":
+            return await self.notifications(msg, actor)
+        if target == "library":
+            rows = [[button("Искать в медиатеке", "m:library-search"), button("Недавно добавленное", "m:recent")]]
+            rows += [[button(title, "l:" + name)] for name, title in LIBRARY_MODES.items()]
+            return await self.display(msg, "Медиатека Jellyfin", keys(rows + [[back()]]))
+        if target == "missing":
+            return await self.display(msg, "Выберите каталог", keys([
+                [button("Фильмы", "a:movie:missing"), button("Сериалы", "a:series:missing")], [back()]]))
+        if target in DIRECT:
+            tool, args, title, kind = DIRECT[target]
+            action = ("query", (tool, args, title, kind, target))
+            return await self.query(msg, actor, action[1])
+        return await self.display(msg, "Команда недоступна. /help покажет список команд.", menu())
+
+    async def search(self, msg, actor, target, value):
+        if target == "search":
+            request = request_from_text(value, force=True)
+            if request:
+                return await self.guided(msg, actor, request)
+            return await self.display(msg, "Напишите название фильма или сериала.", keys([[back()]]))
+        if target == "releases":
+            return await self.query(msg, actor, ("find_releases", {"kind": "indexers", "query": value},
+                                                 "Релизы Prowlarr", "release", target))
+        if target == "library-search":
+            return await self.query(msg, actor, ("library", {"query": value}, "Результаты Jellyfin", "jelly", target))
+        args = {"kind": target, "query": value}
+        match = re.fullmatch(r"(.+?)\s+\(?(18\d\d|19\d\d|20\d\d|21\d\d)\)?", value)
+        if match:
+            args.update(query=match[1], year=int(match[2]))
+        return await self.query(msg, actor, ("search_media", args, "Результаты поиска", "find-" + target, target))
+
+    async def guided(self, msg, actor, request, selected=None):
+        old = self.guides.get(actor.key)
+        now = time.monotonic()
+        if request.missing_seasons and not request.title:
+            last = self.last_series.get(actor.key)
+            if old and old.expires > now and old.request.missing_seasons and old.request.title and not old.selected:
+                request = replace(request, title=old.request.title, year=old.request.year)
+            elif last and last[0] > now:
+                request = replace(request, title=last[1], year=last[2])
+        draft = SearchDraft(request, now + 1800, selected)
+        if old and old.expires > now and same_title(old.request.title, request.title):
+            draft.poster_ids = old.poster_ids
+            draft.version_cards = old.version_cards
+        self.guides[actor.key] = draft
+        if old and old.proposal:
+            await self.ops.db.cancel(actor.key, old.proposal)
+        if selected is None:
+            if request.missing_seasons:
+                if not request.title:
+                    return await self.display(msg, "У какого сериала найти недостающие сезоны? Напишите название.")
+                series = await self.ops.find_library_series(request.title, request.year, allow_suggestions=True)
+                exact, similar = [("series", row) for row in series[:4]], []
+            else:
+                exact, similar = await self.ops.acquisition.lookup(request)
+            if self.guides.get(actor.key) is not draft:
+                return
+            choices = exact or similar
+            if not choices:
+                if request.missing_seasons:
+                    return await self.display(msg, f"Не нашёл «{request.title}» среди сериалов в Sonarr. Уточните название.")
+                return await self.display(msg, "Не нашёл название. Попробуйте указать оригинал или год.")
+            if len(exact) != 1:
+                draft.choices = tuple(choices)
+                return await self.choose_version(msg, actor, draft)
+            selected = exact[0]
+        kind, item = selected
+        request = replace(request, kind=kind, year=item.get("year") or None)
+        draft.request, draft.selected = request, selected
+        if kind == "series":
+            self.remember_series(actor, item)
+        if getattr(msg, "photo", None):
+            msg = await self.initial(msg)
+            return await self.safe(msg, actor, self.finish_guided(msg, actor, draft))
+        return await self.finish_guided(msg, actor, draft)
+
+    async def finish_guided(self, msg, actor, draft):
+        await self.clear_version_cards(actor, draft, keep=getattr(msg, "message_id", None))
+        if self.guides.get(actor.key) is not draft:
+            return
+        kind, item = draft.selected
+        request = draft.request
+        if not actor.admin:
+            text = f"{series_label(item)}. Загрузки подтверждает администратор."
+            return await self.show_selected(msg, actor, draft, text)
+        if request.missing_seasons and request.season is None:
+            return await self.show_missing_seasons(msg, actor, draft, item)
+        if kind == "series":
+            seasons = sorted({s["seasonNumber"] for s in item.get("seasons") or [] if s["seasonNumber"] > 0})
+            if request.season is None and len(seasons) == 1:
+                request = replace(request, season=seasons[0])
+                draft.request = request
+            elif request.season is None or seasons and request.season not in seasons:
+                buttons = [self.option(actor, str(season), "guided-season", (draft, season))
+                           for season in seasons] if len(seasons) <= 6 else []
+                rows = [buttons[i:i + 4] for i in range(0, len(buttons), 4)]
+                known = " Доступны " + ", ".join(map(str, seasons)) + "." if len(seasons) > 6 else ""
+                return await self.show_selected(msg, actor, draft, f"{item['title']} · напишите номер сезона.{known}",
+                                                keys(rows) if rows else None)
+        await self.display(msg, f"Ищу раздачу для «{item['title']}»…")
+        result = await self.ops.acquisition.propose(actor, request, kind, item)
+        if self.guides.get(actor.key) is not draft:
+            if result.proposal:
+                await self.ops.db.cancel(actor.key, result.proposal)
+            return
+        draft.proposal = result.proposal
+        draft.offer = result.text
+        draft.releases = result.releases
+        draft.offer_expires = time.monotonic() + self.ops.c.confirmation_seconds
+        return await self.show_search_result(msg, actor, draft, with_poster=True)
+
+    def remember_series(self, actor, series):
+        self.last_series[actor.key] = (time.monotonic() + 1800, series["title"], series.get("year"))
+
+    async def show_missing_seasons(self, msg, actor, draft, series):
+        stats = await self.ops.series_file_counts(series)
+        if self.guides.get(actor.key) is not draft:
+            return
+        title = series_label(series)
+        if not stats:
+            return await self.display(msg, f"{title}\nSonarr пока не вернул данные о файлах сезонов.")
+        missing = [season for season in stats if season["episodes_with_file"] < season["total_episodes"]]
+        draft.missing_seasons = tuple(season["number"] for season in missing)
+        if not missing:
+            return await self.display(msg, f"{title}\nВсе сезоны уже скачаны.")
+        empty = ", ".join(str(s["number"]) for s in missing if not s["episodes_with_file"])
+        partial = ", ".join(f'{s["number"]} ({s["episodes_with_file"]} из {s["total_episodes"]})'
+                            for s in missing if s["episodes_with_file"])
+        lines = [title]
+        if empty:
+            lines.append(f"Сезоны без файлов — {empty}.")
+        if partial:
+            lines.append(f"Частично скачаны — {partial}.")
+        lines.append("Выберите сезон или напишите его номер, чтобы найти раздачу.")
+        buttons = [self.option(actor, str(number), "guided-season", (draft, number))
+                   for number in draft.missing_seasons] if len(missing) <= 12 else []
+        return await self.display(msg, "\n".join(lines), keys([buttons[i:i + 4] for i in range(0, len(buttons), 4)]) if buttons else None)
+
+    async def search_poster(self, kind, item):
+        try:
+            async with asyncio.timeout(6):
+                data = await self.ops.arr[kind].poster(item)
+        except (ServiceError, TimeoutError):
+            return
+        caption = self.ai.redact.text(series_label(item))[:1000]
+        return InputMediaPhoto(media=BufferedInputFile(data, filename="poster.jpg"), caption=caption)
+
+    def poster_identity(self, kind, item):
+        return kind, item[self.ops.arr[kind].external]
+
+    async def show_search_poster(self, msg, actor, draft, *, repeat=False, text=None, markup=None):
+        if self.guides.get(actor.key) is not draft or not draft.selected:
+            return False
+        identity = self.poster_identity(*draft.selected)
+        if not repeat and identity in draft.poster_ids:
+            return False
+        poster = await self.search_poster(*draft.selected)
+        if not poster or self.guides.get(actor.key) is not draft or not repeat and identity in draft.poster_ids:
+            return False
+        if text:
+            caption = self.ai.redact.text(text)
+            if len(caption) > 1000:
+                return False
+            poster.caption = caption
+        try:
+            await msg.edit_media(poster, reply_markup=markup)
+        except TelegramAPIError as exc:
+            log.info("search_poster_delivery_failed type=%s", type(exc).__name__)
+            return False
+        draft.poster_ids.add(identity)
+        return True
+
+    async def show_selected(self, msg, actor, draft, text, markup=None):
+        shown = await self.show_search_poster(msg, actor, draft, text=text, markup=markup)
+        if not shown and self.guides.get(actor.key) is draft:
+            await self.display(msg, text, markup)
+
+    async def choose_version(self, msg, actor, draft, *, requested=False):
+        posters = await asyncio.gather(*(self.search_poster(*choice) for choice in draft.choices))
+        async with draft.version_cards.lock:
+            if self.guides.get(actor.key) is not draft:
+                return
+            if not any(posters):
+                rows = [[self.option(actor, f"{series_label(item)} · {'сериал' if kind == 'series' else 'фильм'}",
+                                     "guided-choice", (draft, (kind, item)))] for kind, item in draft.choices]
+                note = "\nПостеры пока недоступны." if requested else ""
+                text = f"«{draft.request.title}» · выберите версию или напишите год выпуска.{note}"
+                draft.version_cards.remember(await self.display(msg, text, keys(rows)))
+                return
+            for index, (choice, poster) in enumerate(zip(draft.choices, posters, strict=True)):
+                if self.guides.get(actor.key) is not draft:
+                    return
+                kind, item = choice
+                caption = f"{series_label(item)} · {'сериал' if kind == 'series' else 'фильм'}"
+                caption = self.ai.redact.text(caption)[:1000]
+                markup = keys([[self.option(actor, "Выбрать", "guided-choice", (draft, choice))]])
+                if poster:
+                    try:
+                        if index == 0:
+                            card = await msg.edit_media(poster.model_copy(update={"caption": caption}), reply_markup=markup)
+                        else:
+                            card = await msg.answer_photo(poster.media, caption=caption, reply_markup=markup)
+                        draft.version_cards.remember(card)
+                        draft.poster_ids.add(self.poster_identity(*choice))
+                        continue
+                    except TelegramAPIError as exc:
+                        log.info("version_poster_delivery_failed type=%s", type(exc).__name__)
+                if index == 0:
+                    card = await self.display(msg, caption, markup)
+                else:
+                    card = await msg.answer(caption, reply_markup=markup, link_preview_options=NO_PREVIEW)
+                draft.version_cards.remember(card)
+
+    async def clear_version_cards(self, actor, draft, *, keep):
+        cards = draft.version_cards
+        async with cards.lock:
+            if self.guides.get(actor.key) is not draft:
+                return
+            cards.message_ids.discard(keep)
+            message_ids = sorted(cards.message_ids)
+            for start in range(0, len(message_ids), 100):
+                batch = message_ids[start:start + 100]
+                try:
+                    await self.bot.delete_messages(chat_id=actor.user, message_ids=batch, request_timeout=5)
+                except TelegramAPIError as exc:
+                    log.info("version_card_cleanup_failed type=%s", type(exc).__name__)
+                else:
+                    cards.message_ids.difference_update(batch)
+
+    async def show_search_result(self, msg, actor, draft, *, with_poster=False):
+        rows = []
+        if draft.proposal:
+            if draft.offer_expires <= time.monotonic():
+                return await self.guided(msg, actor, draft.request, draft.selected)
+            rows.append([button("Скачать", "c:" + draft.proposal), button("Отмена", "x:" + draft.proposal)])
+        if draft.releases:
+            rows.append([self.option(actor, f"Релизы · {len(draft.releases)}", "guided-releases", (draft, 0))])
+        markup = keys(rows) if rows else None
+        if with_poster:
+            return await self.show_selected(msg, actor, draft, draft.offer, markup)
+        return await self.display(msg, draft.offer, markup)
+
+    async def show_releases(self, msg, actor, draft, page):
+        page_size = 4
+        start = page * page_size
+        releases = draft.releases[start:start + page_size]
+        if not releases:
+            return await self.display(msg, "Подробностей о раздачах пока нет.")
+        title = f"Релизы · {draft.request.title}"
+        body = "\n\n".join(release_summary(release, n) for n, release in enumerate(releases, start + 1))
+        nav = []
+        if page:
+            nav.append(self.option(actor, "‹", "guided-releases", (draft, page - 1)))
+        if start + page_size < len(draft.releases):
+            nav.append(self.option(actor, "Дальше ›", "guided-releases", (draft, page + 1)))
+        buttons = [self.option(actor, f"Выбрать {n}", "guided-release", (draft, release.offer))
+                   for n, release in enumerate(releases, start + 1) if release.offer]
+        rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+        return await self.display(msg, title + "\n\n" + body, keys(rows + [
+            nav, [self.option(actor, "‹ Назад к результату", "guided-result", (draft, None))],
+        ]))
+
+    async def choose_release(self, msg, actor, draft, offer):
+        if draft.offer == offer.text and draft.proposal and draft.offer_expires > time.monotonic():
+            return await self.show_search_result(msg, actor, draft)
+        previous = draft.proposal
+        proposal = await self.ops.acquisition.confirm(actor, offer)
+        if self.guides.get(actor.key) is not draft or draft.proposal != previous:
+            await self.ops.db.cancel(actor.key, proposal)
+            return
+        draft.proposal, draft.offer = proposal, offer.text
+        draft.offer_expires = time.monotonic() + self.ops.c.confirmation_seconds
+        if previous:
+            await self.ops.db.cancel(actor.key, previous)
+        if self.guides.get(actor.key) is draft:
+            await self.show_search_result(msg, actor, draft)
+
+    async def query(self, msg, actor, plan):
+        tool, args, title, kind, target = plan
+        result = await self.ops.call(actor, tool, args)
+        if kind == "calendar" and isinstance(result, dict):
+            if any(isinstance(v, dict) for v in result.values()):
+                return await self.display(msg, title + "\n\n" + render(result),
+                                          keys([[button("Завтра", "m:schedule"), back()]]))
+            result = [row for rows in result.values() for row in rows]
+            result.sort(key=lambda row: row.get("airDateUtc") or row.get("digitalRelease") or row.get("physicalRelease") or "")
+        if isinstance(result, list):
+            token = self.ops.store(actor, "page", (title, kind, result, plan))
+            return await self.page(msg, actor, token, 0)
+        rows = [[self.option(actor, "Обновить", "query", plan), back()]]
+        if target == "status":
+            rows.insert(0, [button("Диски", "m:disk"), button("Индексаторы", "m:indexers")])
+        if target == "files":
+            rows.insert(0, [button("Проверить импорт", "m:organize"), button("Диски", "m:disk")])
+        content = disk_overview(result) if target == "disk" else render(result)
+        return await self.display(msg, title + "\n\n" + content, keys(rows))
+
+    async def page(self, msg, actor, token, page):
+        title, kind, items, plan = self.ops.resolve(actor, "page", token)
+        chunk = items[page*5:page*5+5]
+        format_row = history_preview if kind == "jelly-history" else preview
+        text = title + "\n\n" + ("\n\n".join(format_row(row, page*5+i+1) for i, row in enumerate(chunk)) or
+                                  "Ничего не найдено.")
+        detail = [button(f"Подробнее {page*5+i+1}", f"d:{token}:{page*5+i}") for i, row in enumerate(chunk)
+                  if isinstance(row, dict)]
+        rows = [detail[i:i+2] for i in range(0, len(detail), 2)]
+        if page or (page+1)*5 < len(items):
+            rows.append(([button("‹", f"p:{token}:{page-1}")] if page else [])
+                        + ([button("Другие варианты ›", f"p:{token}:{page+1}")] if (page+1)*5 < len(items) else []))
+        if plan:
+            tool, args, _, _, target = plan
+            rows.append([self.option(actor, "Обновить", "query", plan), back()])
+            if kind in {"movie", "series"} and tool == "manage_catalog":
+                rows.append([button(ARR_MODES[view], f"a:{kind}:{view}") for view in ("queue", "history", "missing")])
+                rows.append([button(ARR_MODES[view], f"a:{kind}:{view}") for view in ("cutoff", "profiles", "roots")])
+                rows.append([button("Искать в каталоге", "m:" + kind)])
+                if args.get("view") in {"list", "queue", "history", "missing", "cutoff"}:
+                    current = args.get("page", 1)
+                    nav = []
+                    if current > 1:
+                        nav.append(self.option(actor, "Предыдущая страница", "query",
+                                               (tool, args | {"page": current-1}, title, kind, target)))
+                    if len(items) >= 25 and current < 100:
+                        nav.append(self.option(actor, "Следующая страница", "query",
+                                               (tool, args | {"page": current+1}, title, kind, target)))
+                    rows.append(nav)
+            if target == "downloads":
+                rows.append([button("Скорость", "m:speed"), self.option(actor, "Ошибки", "query",
+                             ("downloads", {"view": "errors"}, "Ошибки загрузок", "downloads", ""))])
+            if target in {"calendar", "schedule"}:
+                rows.append([button("Завтра", "m:schedule"), button("Неделя", "m:calendar")])
+        else:
+            rows.append([back()])
+        return await self.display(msg, text, keys(rows))
+
+    async def details(self, msg, actor, token, index):
+        _, kind, rows, _ = self.ops.resolve(actor, "page", token)
+        if not 0 <= index < len(rows):
+            raise ServiceError("Бот", "позиция отсутствует")
+        data = rows[index]
+        detail_buttons = []
+        footer = [button("‹ К списку", f"p:{token}:{index // 5}"), back()]
+        if data.get("Id") and data.get("SupportsRemoteControl") and actor.admin:
+            detail_buttons.append([self.option(actor, name, "play", (data["Id"], cmd))
+                                   for name, cmd in (("Пауза", "Pause"), ("Продолжить", "Unpause"), ("Стоп", "Stop"))])
+        if data.get("Id") and data.get("Name"):
+            last_played = (data.get("просмотр") or {}).get("LastPlayedDate")
+            data = await self.ops.call(actor, "library", {"mode": "detail", "target": data["Id"]})
+            if kind == "jelly-history" and last_played:
+                data.setdefault("просмотр", {})["LastPlayedDate"] = view_time(last_played)
+            item_id = data["Id"]
+            if data.get("ссылка"):
+                detail_buttons.append([button("Открыть в Jellyfin", url=data["ссылка"])])
+            detail_buttons.append([self.option(actor, "Похожие", "query", (
+                "library", {"mode": "similar", "target": item_id}, "Похожие в Jellyfin", "jelly", ""))])
+            detail_buttons.append([self.option(actor, "Постер", "poster", item_id)])
+        if data.get("выбор") and actor.admin:
+            detail_buttons.append([self.option(actor, "Добавить в очередь", "grab", data["выбор"])])
+        if data.get("hash") and actor.admin:
+            detail_buttons.append([self.option(actor, "Пауза", "torrent", (data["hash"], "pause")),
+                                   self.option(actor, "Продолжить", "torrent", (data["hash"], "resume")),
+                                   self.option(actor, "Проверить", "torrent", (data["hash"], "recheck"))])
+        if kind in {"find-movie", "find-series"} and actor.admin:
+            k = kind.removeprefix("find-")
+            ext = data.get("tmdbId" if k == "movie" else "tvdbId")
+            if ext:
+                detail_buttons.append([self.option(actor, "Выбрать качество и добавить", "choose-profile", (k, ext))])
+        catalog_kind = kind.removeprefix("find-")
+        if catalog_kind in {"movie", "series"}:
+            external = data.get("tmdbId" if catalog_kind == "movie" else "tvdbId")
+            if external:
+                detail_buttons.append([self.option(actor, "Постер", "arr-poster", (catalog_kind, external))])
+        if kind == "movie" and data.get("id") and data.get("tmdbId"):
+            detail_buttons.append([self.option(actor, "Найти релизы", "query",
+                                   ("find_releases", {"kind": "movie", "target": data["id"]}, "Релизы Radarr", "release", ""))])
+        if kind == "series" and data.get("id") and data.get("tvdbId"):
+            detail_buttons.append([self.option(actor, "Серии", "query",
+                                   ("manage_catalog", {"kind": "series", "view": "episodes", "target": data["id"]},
+                                    "Эпизоды", "episode", ""))])
+        if kind == "episode" and data.get("id"):
+            detail_buttons.append([self.option(actor, "Найти релизы", "query",
+                                   ("find_releases", {"kind": "series", "target": data["id"]}, "Релизы Sonarr", "release", ""))])
+        if actor.admin and kind in {"movie", "series"} and data.get("id") and (
+                data.get("tmdbId") if kind == "movie" else data.get("tvdbId")):
+            item = data["id"]
+            action = {"kind": kind, "target": item}
+            detail_buttons += [
+                [self.option(actor, "Запустить поиск", "media", action | {"operation": "search"}),
+                 self.option(actor, "Обновить метаданные", "media", action | {"operation": "refresh"})],
+                [self.option(actor, "Сменить профиль", "change-profile", (kind, item)),
+                 self.option(actor, "Удаление…", "media-delete", action)],
+                [self.option(actor, "Изменить мониторинг", "media", action |
+                             {"operation": "monitor", "monitored": not data.get("monitored", True)})],
+            ]
+            if kind == "series" and data.get("seasons"):
+                detail_buttons.append([self.option(actor, "Сезоны", "seasons", (item, data["seasons"]))])
+        if actor.admin and data.get("hash"):
+            detail_buttons.append([self.option(actor, "Принудительный старт", "torrent", (data["hash"], "force")),
+                                   self.option(actor, "Удаление…", "torrent-delete", data["hash"])])
+        return await self.display(msg, render(data), keys(detail_buttons + [footer]))
+
+    async def ui(self, msg, actor, token):
+        action, value = self.ops.resolve(actor, "ui", token)
+        if action in {"guided-choice", "guided-season", "guided-releases", "guided-result", "guided-release"}:
+            draft, selected = value
+            if self.guides.get(actor.key) is not draft or draft.expires < time.monotonic():
+                raise ServiceError("Поиск", "выбор устарел. Повторите запрос")
+            if action == "guided-choice":
+                return await self.guided(msg, actor, draft.request, selected)
+            if getattr(msg, "photo", None):
+                msg = await self.initial(msg)
+            if action == "guided-result":
+                return await self.show_search_result(msg, actor, draft)
+            if action == "guided-releases":
+                return await self.show_releases(msg, actor, draft, selected)
+            if action == "guided-release":
+                return await self.choose_release(msg, actor, draft, selected)
+            return await self.guided(msg, actor, replace(draft.request, season=selected), draft.selected)
+        if action == "query":
+            return await self.query(msg, actor, value)
+        if action == "poster":
+            item = m.Library(mode="detail", target=value).target
+            data = await self.ops.jelly.poster(item)
+            await msg.answer_photo(BufferedInputFile(data, filename="poster.jpg"))
+            return
+        if action == "arr-poster":
+            kind, external = value
+            data = await self.ops.arr_poster(kind, external)
+            await msg.answer_photo(BufferedInputFile(data, filename="poster.jpg"))
+            return
+        if action == "grab":
+            result = await self.ops.call(actor, "grab_release", {"token": value}, can_propose=True)
+        elif action == "torrent":
+            hash_, op = value
+            result = await self.ops.call(actor, "torrent_action", {"target": hash_, "operation": op}, can_propose=True)
+        elif action == "play":
+            session, cmd = value
+            result = await self.ops.call(actor, "playback", {"session": session, "command": cmd}, can_propose=True)
+        elif action == "media":
+            result = await self.ops.call(actor, "media_action", value, can_propose=True)
+        elif action == "media-delete":
+            return await self.display(msg, "Что удалить?", keys([
+                [self.option(actor, "Запись в каталоге", "media", value | {"operation": "delete"})],
+                [self.option(actor, "Запись и файлы", "media", value | {"operation": "delete", "delete_files": True})],
+                [back()],
+            ]))
+        elif action == "torrent-delete":
+            return await self.display(msg, "Что удалить?", keys([
+                [self.option(actor, "Торрент", "torrent-remove", {"target": value, "operation": "delete"})],
+                [self.option(actor, "Торрент и файлы", "torrent-remove",
+                             {"target": value, "operation": "delete", "delete_files": True})],
+                [back()],
+            ]))
+        elif action == "torrent-remove":
+            result = await self.ops.call(actor, "torrent_action", value, can_propose=True)
+        elif action == "change-profile":
+            kind, target = value
+            profiles = await self.ops.call(actor, "manage_catalog", {"kind": kind, "view": "profiles"})
+            return await self.display(msg, "Выберите профиль качества", keys([
+                [self.option(actor, row["name"], "media",
+                             {"kind": kind, "target": target, "operation": "profile", "profile_id": row["id"]})]
+                for row in profiles[:20]] + [[back()]]))
+        elif action == "seasons":
+            target, seasons = value
+            return await self.display(msg, "Управление сезонами", keys([
+                [self.option(actor, f"Действия · сезон {row['seasonNumber']}", "season-options", (target, row))]
+                for row in seasons[:30]] + [[back()]]))
+        elif action == "season-options":
+            target, row = value
+            season = row["seasonNumber"]
+            vals = {"kind": "series", "target": target, "season": season}
+            return await self.display(msg, f"Сезон {season}", keys([
+                [self.option(actor, "Показать серии", "query", (
+                    "manage_catalog", vals | {"view": "episodes"}, "Эпизоды", "episode", ""))],
+                [self.option(actor, "Запустить поиск", "media", vals | {"operation": "search"})],
+                [self.option(actor, "Изменить мониторинг", "media", vals |
+                             {"operation": "monitor", "monitored": not row.get("monitored", True)})],
+                [back()],
+            ]))
+        elif action == "choose-profile":
+            kind, ext = value
+            profiles = await self.ops.call(actor, "manage_catalog", {"kind": kind, "view": "profiles"})
+            return await self.display(msg, "Выберите профиль качества", keys([
+                [self.option(actor, row["name"], "choose-root", (kind, ext, row["id"]))] for row in profiles[:20]] + [[back()]]))
+        elif action == "choose-root":
+            kind, ext, profile = value
+            roots = await self.ops.call(actor, "manage_catalog", {"kind": kind, "view": "roots"})
+            return await self.display(msg, "Выберите корневой каталог", keys([
+                [self.option(actor, row["path"], "add-media", (kind, ext, profile, row["id"]))] for row in roots[:20]] + [[back()]]))
+        elif action == "add-media":
+            kind, ext, profile, root = value
+            result = await self.ops.call(actor, "add_media", {"kind": kind, "external_id": ext, "profile_id": profile,
+                                                             "root_id": root}, can_propose=True)
+        else:
+            raise ServiceError("Бот", "действие недоступно")
+        return await self.confirmation(msg, result)
+
+    async def confirmation(self, msg, proposal, intro=""):
+        second = "повторить" in proposal
+        token = proposal.get("подтверждение") or proposal["повторить"]
+        title = "Подтвердите удаление физических файлов" if second else "Действие ожидает подтверждения"
+        text = (intro + "\n\n" if intro else "") + title + "\n\n" + proposal["действие"]
+        return await self.display(msg, text, keys([[button("Удалить файлы" if second else "Подтвердить",
+                                                            ("y:" if second else "c:") + token),
+                                                   button("Отменить", ("x2:" if second else "x:") + token)]]))
+
+    async def settings(self, msg, actor, section):
+        prefs = await self.ops.db.preferences(actor.key)
+        title, markup = settings_screen(prefs, section)
+        return await self.display(msg, title, markup)
+
+    async def change_setting(self, msg, actor, action):
+        self.waiting.pop(actor.key, None)
+        page, _, value = action.partition(":")
+        if page == "edit" and value in OPTIONS:
+            self.waiting[actor.key] = ("pref:" + value, time.monotonic() + 180)
+            return await self.display(msg, OPTIONS[value][1],
+                                      keys([[button("‹ Назад", "s:" + settings_parent(value))]]))
+        if page == "audio" and value in {"ru", "original", "any"}:
+            await self.ops.db.update_preferences(actor.key, {"audio_preference": value})
+        if page == "voice" and value == "toggle":
+            prefs = await self.ops.db.preferences(actor.key)
+            await self.ops.db.update_preferences(actor.key, {"voice_reply": not prefs.get("voice_reply", False)})
+        if page in {"main", "video", "schedule", "favorites", "audio", "voice"}:
+            return await self.settings(msg, actor, page)
+        return await self.settings(msg, actor, "main")
+
+    async def setting_value(self, msg, actor, field, text):
+        try:
+            values = preference_input(field, text)
+        except (ValueError, ValidationError):
+            self.waiting[actor.key] = ("pref:" + field, time.monotonic() + 180)
+            return await self.display(msg, "Проверьте значение. " + OPTIONS[field][1],
+                                      keys([[button("‹ Назад", "s:" + settings_parent(field))]]))
+        await self.ops.db.update_preferences(actor.key, values)
+        return await self.settings(msg, actor, settings_parent(field))
+
+    async def notifications(self, msg, actor, toggle=None):
+        prefs = await self.ops.db.preferences(actor.key)
+        enabled = set(prefs.get("notifications", []))
+        if toggle in CATEGORIES:
+            enabled.symmetric_difference_update({toggle})
+            await self.ops.db.update_preferences(actor.key, {"notifications": sorted(enabled)})
+        rows = [[button(("✓ " if item in enabled else "○ ") + LABELS[item], "n:" + item)] for item in CATEGORIES]
+        return await self.display(msg, "Уведомления", keys(rows + [
+            [button("Время уведомлений", "s:schedule"), button("‹ Настройки", "s:main")],
+        ]))
+
+    async def callback(self, event: CallbackQuery, actor):
+        msg = event.message
+        if not isinstance(msg, Message):
+            await event.answer("Сообщение недоступно.")
+            return
+        await event.answer()
+        await self.safe(msg, actor, self.handle_callback(msg, actor, event.data))
+
+    async def handle_callback(self, msg, actor, data):
+        action, _, value = data.partition(":")
+        if action == "m":
+            return await self.route(msg, actor, value)
+        if action == "s":
+            return await self.change_setting(msg, actor, value)
+        if action == "n":
+            return await self.notifications(msg, actor, value)
+        if action == "l" and value in LIBRARY_MODES:
+            kind = "jelly-history" if value == "history" else "jelly"
+            return await self.query(msg, actor, ("library", {"mode": value}, LIBRARY_MODES[value], kind, ""))
+        if action == "a":
+            kind, _, view = value.partition(":")
+            if view in ARR_MODES:
+                return await self.query(msg, actor, ("manage_catalog", {"kind": kind, "view": view}, ARR_MODES[view], kind, ""))
+        if action == "u":
+            return await self.ui(msg, actor, value)
+        if action in {"p", "d"}:
+            token, _, index = value.partition(":")
+            if index.isdigit() and int(index) < 200:
+                return await (self.page if action == "p" else self.details)(msg, actor, token, int(index))
+        if action in {"x", "x2"}:
+            draft = self.guides.get(actor.key)
+            if draft and draft.proposal == value:
+                self.guides.pop(actor.key, None)
+            await self.ops.db.cancel(actor.key, value)
+            return await self.display(msg, "Подтверждение отменено.", keys([[back()]]))
+        if action in {"c", "y"}:
+            draft = self.guides.get(actor.key)
+            guided = draft and draft.proposal == value
+            if guided:
+                self.guides.pop(actor.key, None)
+            if getattr(msg, "photo", None):
+                msg = await self.initial(msg)
+            await self.display(msg, "Проверяю подтверждение и отправляю запрос…")
+            result = await self.ops.approve(actor, value, second=action == "y", message_id=msg.message_id)
+            if "повторить" in result:
+                return await self.confirmation(msg, result)
+            if result.get("отслеживание"):
+                return await self.display(msg, render(result["принято"]) +
+                                          "\n\nЭтапы загрузки и импорта появятся здесь.")
+            if guided:
+                return await self.display(msg, result["принято"], keys([[button("Загрузки", "m:downloads")]]))
+            return await self.display(msg, render(result), keys([[button("Загрузки", "m:downloads"), back()]]))
+        return await self.display(msg, "Кнопка устарела. Откройте раздел заново.", menu())
+
+    async def message(self, message: Message, actor):
+        msg = await self.initial(message, "Анализирую запрос…")
+        await self.safe(msg, actor, self.process_text(msg, actor, message.text))
+
+    async def process_text(self, msg, actor, text, voice=False):
+        if text.startswith("magnet:"):
+            if not (actor.admin and self.ops.c.qb_upload):
+                raise ServiceError("qBittorrent", "прямое добавление доступно администратору после настройки источников")
+            raw = magnet_link(text, self.ops.c.qb_trackers)
+            return await self.confirmation(msg, await self.ops.prepare_upload(actor, {"magnet": raw}, "magnet-ссылка"))
+        waiting = self.waiting.pop(actor.key, None)
+        now = time.monotonic()
+        if waiting and waiting[1] > now and waiting[0] != "search":
+            if waiting[0].startswith("pref:"):
+                return await self.setting_value(msg, actor, waiting[0].removeprefix("pref:"), text)
+            return await self.search(msg, actor, waiting[0], text)
+        draft = self.guides.get(actor.key)
+        if draft and draft.expires <= now:
+            draft = None
+        answer = " ".join(text.strip(" .!?").casefold().split())
+        request = request_from_text(text, force=bool(waiting and waiting[0] == "search" and waiting[1] > now))
+        if request and request.missing_seasons:
+            return await self.guided(msg, actor, request)
+        if draft and draft.request.missing_seasons:
+            correction = re.fullmatch(r"нет\s*[,—–-]\s*(.+)", text.strip(), re.I)
+            if correction and (corrected := request_from_text(correction[1], force=True)):
+                return await self.guided(msg, actor, replace(corrected, kind="series", missing_seasons=True))
+        if POSTER_REPLY.fullmatch(answer):
+            if not draft:
+                return await self.display(msg, "Сначала напишите название фильма или сериала.")
+            if draft.choices:
+                return await self.choose_version(msg, actor, draft, requested=True)
+            shown = await self.show_search_poster(msg, actor, draft, repeat=True)
+            if not shown and self.guides.get(actor.key) is draft:
+                return await self.display(msg, "Для текущего поиска доступных постеров нет.")
+            return
+        if DOWNLOAD_REPLY.fullmatch(answer):
+            if not draft:
+                return await self.display(msg, "Какой фильм или сериал скачать? Напишите название.")
+            if draft.proposal and draft.offer_expires > now:
+                return await self.show_search_result(msg, actor, draft)
+            if draft.choices and not draft.selected:
+                return await self.choose_version(msg, actor, draft)
+            return await self.guided(msg, actor, draft.request, draft.selected)
+        if draft:
+            if draft.proposal and answer in {"да", "давай", "качаем", "подтверждаю"}:
+                if draft.offer_expires <= now:
+                    return await self.guided(msg, actor, draft.request, draft.selected)
+                return await self.handle_callback(msg, actor, "c:" + draft.proposal)
+            if answer in {"релизы", "покажи релизы", "подробнее", "подробности релизов", "подробности"}:
+                return await self.show_releases(msg, actor, draft, 0)
+            if answer in {"да", "давай", "качаем", "подтверждаю"}:
+                return await self.display(msg, "Подтверждать пока нечего. Можете указать год, сезон или качество.")
+            if answer in {"нет", "отмена", "отмени"}:
+                self.guides.pop(actor.key, None)
+                if draft.proposal:
+                    await self.ops.db.cancel(actor.key, draft.proposal)
+                return await self.display(msg, "Поиск отменён.")
+            years = [item.get("year") for _, item in draft.choices]
+            if updated := refine(draft.request, text, years):
+                if draft.missing_seasons and updated.season is not None and updated.season not in draft.missing_seasons:
+                    numbers = ", ".join(map(str, draft.missing_seasons))
+                    return await self.display(msg, f"В списке недостающих сезонов — {numbers}. Укажите один из них.")
+                selected = draft.selected if (updated.kind, updated.year) == (draft.request.kind, draft.request.year) else None
+                return await self.guided(msg, actor, updated, selected)
+        if (year_reply := YEAR_REPLY.fullmatch(answer)) and year_reply[2]:
+            return await self.display(msg, "Укажите год четырьмя цифрами." if draft else "Напишите название вместе с годом.")
+        if request:
+            if draft and draft.request.missing_seasons and not draft.selected:
+                return await self.guided(msg, actor, replace(request, kind="series", missing_seasons=True))
+            if draft and same_title(request.title, draft.request.title):
+                previous = draft.request
+                request = replace(request, kind=request.kind or previous.kind, year=request.year or previous.year,
+                                  season=request.season if request.season is not None else previous.season,
+                                  root=request.root or previous.root, quality=request.quality or previous.quality,
+                                  profile=request.profile or previous.profile, soviet=request.soviet or previous.soviet,
+                                  animated=request.animated or previous.animated)
+                if (request.kind, request.year) == (previous.kind, previous.year):
+                    if request == previous and draft.proposal and draft.offer_expires > now:
+                        return await self.show_search_result(msg, actor, draft)
+                    return await self.guided(msg, actor, request, draft.selected)
+            return await self.guided(msg, actor, request)
+        if not self.rate.allow("ai:" + actor.key, 6, 90):
+            raise ServiceError("AI", "лимит запросов исчерпан. Попробуйте через минуту")
+        last, last_text = 0.0, ""
+
+        async def progress(stage):
+            nonlocal last, last_text
+            if stage != last_text and time.monotonic() - last > 1.4:
+                await self.display(msg, stage)
+                last, last_text = time.monotonic(), stage
+
+        try:
+            result = await self.ai.ask(actor, text, progress)
+        except (ServiceError, TimeoutError):
+            prefs = await self.ops.db.preferences(actor.key)
+            if "ai" in prefs.get("notifications", []) and self.rate.allow("ai-error:" + actor.key, 1, 1800):
+                await self.ops.db.enqueue(actor.key, "ai", "AI не ответил на запрос. Проверьте доступность провайдера.")
+            raise
+        if result.series:
+            self.remember_series(actor, result.series)
+        if result.proposals:
+            return await self.confirmation(msg, result.proposals[0], result.text[:900])
+        rows = []
+        if result.results and all(isinstance(row, dict) for row in result.results):
+            kind = "jelly" if result.results[0].get("Id") else "release" if "название" in result.results[0] else (
+                "find-movie" if "tmdbId" in result.results[0] else "find-series")
+            token = self.ops.store(actor, "page", ("Найденные варианты", kind, result.results, None))
+            rows.append([button("Подробнее", f"p:{token}:0")])
+        await self.display(msg, result.text, keys(rows + [[back()]]))
+        if voice and self.ops.c.tts_host and (await self.ops.db.preferences(actor.key)).get("voice_reply"):
+            try:
+                audio = await synthesize(self.ops.c, result.text)
+                await msg.answer_voice(BufferedInputFile(audio, filename="reply.ogg"))
+            except (ServiceError, TimeoutError):
+                log.info("tts_failed")
+
+    async def voice(self, message: Message, actor):
+        if message.voice.duration > MAX_SECONDS or (message.voice.file_size or MAX_AUDIO+1) > MAX_AUDIO:
+            return await message.answer("Поддерживаются голосовые сообщения до 90 секунд и 3 МиБ.")
+        msg = await self.initial(message, "Распознаю голос…")
+        await self.safe(msg, actor, self.process_voice(msg, actor, message.voice.file_id))
+
+    async def process_voice(self, msg, actor, file_id):
+        f = await self.bot.download(file_id, destination=io.BytesIO(), timeout=12)
+        text = await transcribe(self.ops.c, f.getvalue())
+        await self.display(msg, "Распознано\n" + text)
+        await self.process_text(msg, actor, text, voice=True)
+
+    async def document(self, message: Message, actor):
+        doc = message.document
+        if not actor.admin or not self.ops.c.qb_upload:
+            return
+        if not (doc.file_name or "").casefold().endswith(".torrent") or (doc.file_size or 1_000_001) > 1_000_000:
+            return await message.answer("Поддерживаются файлы .torrent размером до 1 МБ.")
+        msg = await self.initial(message, "Проверяю торрент-файл…")
+        await self.safe(msg, actor, self.process_document(msg, actor, doc.file_id))
+
+    async def process_document(self, msg, actor, file_id):
+        f = await self.bot.download(file_id, destination=io.BytesIO(), timeout=12)
+        data = f.getvalue()
+        if len(data) > 1_000_000:
+            raise ServiceError("qBittorrent", "слишком большой файл")
+        title = torrent_file(data, self.ops.c.qb_trackers)
+        await self.confirmation(msg, await self.ops.prepare_upload(actor, {"data": data}, title))

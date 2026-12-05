@@ -1,0 +1,92 @@
+import asyncio
+import re
+import time
+from urllib.parse import urlsplit
+
+from agentarr_bot.config import Endpoint
+
+from .http import API, ServiceError
+
+
+class QBittorrent(API):
+    def __init__(self, http, settings):
+        super().__init__(http, "qBittorrent", Endpoint(settings.qb_url))
+        target = urlsplit(settings.qb_url)
+        origin = f"{target.scheme}://{target.netloc}"
+        self.headers = {"Origin": origin, "Referer": settings.qb_url + "/"}
+        self.username, self.password = settings.qb_username, settings.qb_password
+        self.generation = 0
+        self.lock = asyncio.Lock()
+        self.version = ""
+        self.last_login = None
+        self.blocked_until = 0.0
+
+    async def login(self, generation):
+        async with self.lock:
+            if generation != self.generation:
+                return
+            if time.monotonic() < self.blocked_until:
+                raise ServiceError(self.service, "повторная авторизация временно отложена")
+            if not self.username or not self.password:
+                raise ServiceError(self.service, "учётные данные не настроены")
+            self.http.cookies.clear()
+            try:
+                response = await self.request("POST", "/api/v2/auth/login", raw=True,
+                                              data={"username": self.username, "password": self.password})
+                cookie_names = sorted(cookie.name for cookie in response.cookies.jar if cookie.value)
+                if (response.status_code not in {200, 204} or not cookie_names or
+                        (response.status_code == 200 and response.text.strip().lower().startswith("fails"))):
+                    raise ServiceError(self.service, "сервер не подтвердил авторизацию", response.status_code)
+            except ServiceError:
+                self.blocked_until = time.monotonic() + 120
+                raise
+            self.last_login = {"http": response.status_code, "cookie_names": cookie_names}
+            self.generation += 1
+
+    async def api(self, route, *, method="GET", raw=False, **kwargs):
+        if not self.generation:
+            await self.login(0)
+        generation = self.generation
+        path = "/api/v2/" + route
+        try:
+            return await self.request(method, path, raw=raw, **kwargs)
+        except ServiceError as exc:
+            if exc.status not in {401, 403}:
+                raise
+        await self.login(generation)
+        return await self.request(method, path, raw=raw, **kwargs)
+
+    async def status(self):
+        result = (await self.api("app/version", raw=True)).text.strip()
+        if not re.fullmatch(r"v?\d+(?:\.\d+){1,3}(?:[-+._][\w.-]+)?", result):
+            raise ServiceError(self.service, "неожиданный ответ на запрос версии")
+        self.version = result
+        return result
+
+    async def list(self, **params):
+        return await self.api("torrents/info", params=params)
+
+    async def transfer(self):
+        return await self.api("transfer/info")
+
+    async def act(self, action, hash_, **params):
+        fixed = {
+            "force": "setForceStart", "recheck": "recheck", "delete": "delete",
+            "download_limit": "setDownloadLimit", "upload_limit": "setUploadLimit",
+            "priority_up": "increasePrio", "priority_down": "decreasePrio",
+            "category": "setCategory", "tag": "addTags",
+        }
+        if action in {"pause", "resume"}:
+            version = self.version or await self.status()
+            modern = int(version.lstrip("v").split(".")[0]) >= 5
+            route = {"pause": "stop", "resume": "start"}[action] if modern else action
+        else:
+            route = fixed[action]
+        await self.api("torrents/" + route, method="POST", raw=True, data={"hashes": hash_, **params})
+
+    async def add(self, *, magnet=None, data=None):
+        kwargs = {"files": {"torrents": ("upload.torrent", data, "application/x-bittorrent")}} if data else {
+            "data": {"urls": magnet}}
+        answer = await self.api("torrents/add", method="POST", raw=True, **kwargs)
+        if answer.text.strip().lower().startswith("fails"):
+            raise ServiceError(self.service, "добавление отклонено")

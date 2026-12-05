@@ -1,0 +1,33 @@
+services:
+  mediabot:
+    volumes:
+      - type: bind
+        source: /path/to/movies
+        target: /media-ro/movies
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /path/to/tv
+        target: /media-ro/tv
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /path/to/animation
+        target: /media-ro/animation
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /path/to/music
+        target: /media-ro/music
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /path/to/downloads
+        target: /media-ro/downloads
+        read_only: true
+        bind:
+          create_host_path: false

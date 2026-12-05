@@ -1,0 +1,6 @@
+**
+!Dockerfile
+!requirements.txt
+!agentarr_bot/
+!agentarr_bot/**
+**/__pycache__

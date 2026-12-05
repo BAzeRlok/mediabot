@@ -1,0 +1,35 @@
+services:
+  mediabot:
+    image: mediabot:local
+    container_name: mediabot
+    restart: unless-stopped
+    env_file: stack.env
+    pull_policy: never
+    networks:
+      - shared-network
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    ports:
+      - "127.0.0.1:8077:8077"
+    volumes:
+      - type: bind
+        source: ${MEDIABOT_DATA_DIR:?Set MEDIABOT_DATA_DIR to an absolute path on the Docker host}
+        target: /data
+        bind:
+          create_host_path: false
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    init: true
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+networks:
+  shared-network:
+    name: ${MEDIABOT_NETWORK:-shared-network}
+    external: true

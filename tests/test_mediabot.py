@@ -1,0 +1,383 @@
+import asyncio
+import json
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
+
+from agentarr_bot.acquisition import UNKNOWN_QUALITY, SearchResult, evidence, public_topic, refine, request_from_text, season_pack
+from agentarr_bot.assistant import Assistant
+from agentarr_bot.clients.http import ServiceError
+from agentarr_bot.config import Endpoint
+from agentarr_bot.telegram import Telegram
+from test_core import Harness
+
+
+class GuidedDownloadTests(Harness):
+    async def set_up_download(self, *, reject=False, existing=False, poster=False):
+        self.writes = []
+        self.movie = {"title": "Царевна-лягушка", "year": 1954, "tmdbId": 90512,
+                      "genres": ["Animation"], "images": []}
+        self.release = {"title": "Царевна-лягушка (1954) 1080p H.264 MKV RUS",
+                        "guid": "preview-guid", "indexer": "Tracker", "size": 1_000_000_000,
+                        "seeders": 14, "protocol": "torrent"}
+        self.other_releases = []
+        self.root_data = {"path": "/Mult", "id": 7, "accessible": True, "freeSpace": 10**12}
+        self.profile_data = {"name": "Custom", "id": 7}
+
+        def handler(req):
+            route = req.url.path.rsplit("/", 1)[-1]
+            if req.url.host == "image.tmdb.org":
+                if poster:
+                    return httpx.Response(200, headers={"Content-Type": "image/jpeg"}, content=b"test poster")
+                return httpx.Response(404)
+            if req.method == "POST":
+                data = json.loads(req.content)
+                self.writes.append((route, data))
+                if route == "movie":
+                    return httpx.Response(201, json={**self.movie, "id": 40,
+                                                     "path": "/Mult/Царевна-лягушка (1954)", "qualityProfileId": 7})
+                return httpx.Response(201, json={})
+            rows = {
+                "lookup": [] if "царевну" in req.url.params.get("term", "").casefold() else [self.movie],
+                "movie": [{**self.movie, "id": 40, "path": "/Mult/Царевна-лягушка (1954)", "qualityProfileId": 7}]
+                if existing else [],
+                "rootfolder": [self.root_data],
+                "qualityprofile": [self.profile_data],
+                "indexer": [{"name": "Tracker (Prowlarr)", "enableInteractiveSearch": True, "protocol": "torrent"}],
+                "search": [self.release, *self.other_releases],
+                "release": [row | {"guid": row.get("arr_guid", "arr-guid"), "indexerId": 8,
+                                   "approved": row.get("approved", not reject), "indexer": "Tracker (Prowlarr)"}
+                            | row.get("arr_overrides", {})
+                            for row in (self.release, *self.other_releases)],
+            }
+            return httpx.Response(200, json=rows[route])
+
+        conf = replace(self.config, radarr=Endpoint("http://radarr"), prowlarr=Endpoint("http://prowlarr"),
+                       telegram="12345:mock-token")
+        ops = await self.ops(handler, conf)
+        self.tg = Telegram(ops, Assistant(ops, await self.client(handler)))
+        self.tg.display = AsyncMock()
+        self.addAsyncCleanup(self.tg.bot.session.close)
+        return ops, ops.actor(1)
+
+    async def test_one_confirmation_dispatches_the_same_release(self):
+        ops, actor = await self.set_up_download()
+        await self.tg.process_text(None, actor, "скачай Царевну лягушку советский мультфильм и помести их в каталог мультфильмы")
+        await self.tg.process_text(None, actor, "хорошо но профиль используй custom")
+        text, markup = self.tg.display.await_args.args[1:]
+        self.assertIn("Импорт в /Mult · профиль Custom", text)
+        self.assertIn("1080p", text)
+        self.assertIn("Русская озвучка — по названию релиза", text)
+        self.assertEqual([[item.text for item in row] for row in markup.inline_keyboard],
+                         [["Скачать", "Отмена"], ["Релизы · 1"]])
+        await self.tg.handle_callback(None, actor, markup.inline_keyboard[1][0].callback_data)
+        details = self.tg.display.await_args.args[1]
+        self.assertIn("Tracker · сиды 14", details)
+        self.assertIn("1080p · MKV / H.264 · 1 ГБ", details)
+        self.assertEqual(self.writes, [])
+        self.assertEqual((await ops.db.rows("SELECT phase FROM proposals ORDER BY rowid"))[0][0], 4)
+        await self.tg.process_text(SimpleNamespace(message_id=55), actor, "да")
+        self.assertEqual([route for route, _ in self.writes], ["movie", "release"])
+        add = self.writes[0][1]
+        self.assertEqual(add["rootFolderPath"], "/Mult")
+        self.assertFalse(add["monitored"])
+        self.assertFalse(add["addOptions"]["searchForMovie"])
+        self.assertEqual(self.writes[1][1], {"guid": "arr-guid", "indexerId": 8})
+        self.assertIn("Релиз отправлен в очередь", self.tg.display.await_args.args[1])
+
+    async def test_poster_shown_once_for_selected_title(self):
+        _, actor = await self.set_up_download(poster=True)
+        self.movie["remotePoster"] = "https://image.tmdb.org/t/p/w500/poster.jpg"
+        msg = SimpleNamespace(edit_media=AsyncMock())
+        await self.tg.process_text(msg, actor, "Царевна лягушка советский мультфильм 1954")
+        markup = msg.edit_media.await_args.kwargs["reply_markup"]
+        await self.tg.handle_callback(msg, actor, markup.inline_keyboard[1][0].callback_data)
+        back_to_result = self.tg.display.await_args.args[2].inline_keyboard[-1][0]
+        await self.tg.handle_callback(msg, actor, back_to_result.callback_data)
+        await self.tg.process_text(msg, actor, "Нужно скачать")
+        await self.tg.process_text(msg, actor, "1080p")
+        msg.edit_media.assert_awaited_once()
+        poster = msg.edit_media.await_args.args[0]
+        self.assertIn("Царевна-лягушка (1954)", poster.caption)
+        self.assertIn("Скачать?", poster.caption)
+        self.assertEqual(poster.media.data, b"test poster")
+        self.assertEqual(self.writes, [])
+
+    async def test_unavailable_poster_preserves_download_confirmation(self):
+        _, actor = await self.set_up_download()
+        self.movie["remotePoster"] = "https://image.tmdb.org/t/p/w500/missing.jpg"
+        msg = SimpleNamespace(edit_media=AsyncMock())
+        await self.tg.process_text(msg, actor, "Царевна лягушка 1954")
+        msg.edit_media.assert_not_awaited()
+        text, markup = self.tg.display.await_args.args[1:]
+        self.assertIn("1080p", text)
+        self.assertEqual(markup.inline_keyboard[0][0].text, "Скачать")
+        self.assertEqual(self.writes, [])
+
+    async def test_ambiguous_search_shows_posters_before_selection_and_on_request(self):
+        ops, actor = await self.set_up_download(poster=True)
+        choices = [("movie", {"title": "Конёк-Горбунок", "year": year, "tmdbId": year,
+                              "remotePoster": f"https://image.tmdb.org/t/p/w500/{year}.jpg"})
+                   for year in (1947, 1975)]
+        ops.acquisition.lookup = AsyncMock(return_value=(choices, []))
+        ops.acquisition.propose = AsyncMock(return_value=SearchResult("Раздач пока нет."))
+        self.tg.ai.ask = AsyncMock()
+        self.tg.bot.delete_messages = AsyncMock(return_value=True)
+        msg = SimpleNamespace(edit_media=AsyncMock(side_effect=[SimpleNamespace(message_id=11), SimpleNamespace(message_id=13)]),
+                              answer_photo=AsyncMock(side_effect=[SimpleNamespace(message_id=12), SimpleNamespace(message_id=14)]))
+        await self.tg.process_text(msg, actor, "Конек горбунок")
+        msg.edit_media.assert_awaited_once()
+        msg.answer_photo.assert_awaited_once()
+        self.assertIn("1947", msg.edit_media.await_args.args[0].caption)
+        self.assertIn("1975", msg.answer_photo.await_args.kwargs["caption"])
+        ops.acquisition.propose.assert_not_awaited()
+
+        await self.tg.process_text(msg, actor, "Покажи постеры")
+        self.assertEqual(msg.edit_media.await_count, 2)
+        self.assertEqual(msg.answer_photo.await_count, 2)
+        ops.acquisition.lookup.assert_awaited_once()
+        self.tg.ai.ask.assert_not_awaited()
+        markup = msg.edit_media.await_args.kwargs["reply_markup"]
+        second = msg.answer_photo.await_args.kwargs["reply_markup"]
+        self.assertEqual(markup.inline_keyboard[0][0].text, "Выбрать")
+        self.assertEqual(second.inline_keyboard[0][0].text, "Выбрать")
+        progress = SimpleNamespace(message_id=15)
+        photo_message = SimpleNamespace(photo=[1], answer=AsyncMock(return_value=progress))
+        await self.tg.handle_callback(photo_message, actor, markup.inline_keyboard[0][0].callback_data)
+        self.tg.bot.delete_messages.assert_awaited_once_with(chat_id=actor.user, message_ids=[11, 12, 13, 14], request_timeout=5)
+        self.assertEqual(ops.acquisition.propose.await_args.args[3]["year"], 1947)
+        self.assertIs(self.tg.display.await_args.args[0], progress)
+        self.assertEqual(msg.edit_media.await_count, 2)
+        self.assertEqual(self.writes, [])
+
+    async def test_year_selection_clears_cards_even_if_the_last_poster_is_still_sending(self):
+        ops, actor = await self.set_up_download(poster=True)
+        choices = [("movie", {"title": "Конёк-Горбунок", "year": year, "tmdbId": year,
+                              "remotePoster": f"https://image.tmdb.org/t/p/w500/{year}.jpg"})
+                   for year in (1947, 1975)]
+        sending, finish_sending, year_resolved = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def lookup(request):
+            if request.year == 1975:
+                year_resolved.set()
+                return [choices[1]], []
+            return choices, []
+
+        async def send_last_poster(*args, **kwargs):
+            sending.set()
+            await finish_sending.wait()
+            return SimpleNamespace(message_id=22)
+
+        ops.acquisition.lookup = AsyncMock(side_effect=lookup)
+        ops.acquisition.propose = AsyncMock(return_value=SearchResult("Раздач пока нет."))
+        self.tg.bot.delete_messages = AsyncMock(return_value=True)
+        cards = SimpleNamespace(edit_media=AsyncMock(return_value=SimpleNamespace(message_id=21)),
+                                answer_photo=AsyncMock(side_effect=send_last_poster))
+        progress = SimpleNamespace(message_id=23)
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(self.tg.process_text(cards, actor, "Конек горбунок"))
+            await asyncio.wait_for(sending.wait(), 2)
+            tasks.create_task(self.tg.process_text(progress, actor, "1975"))
+            await asyncio.wait_for(year_resolved.wait(), 2)
+            self.tg.bot.delete_messages.assert_not_awaited()
+            finish_sending.set()
+
+        self.tg.bot.delete_messages.assert_awaited_once_with(chat_id=actor.user, message_ids=[21, 22], request_timeout=5)
+        self.assertEqual(ops.acquisition.propose.await_args.args[3]["year"], 1975)
+        self.assertIs(self.tg.display.await_args.args[0], progress)
+
+    async def test_version_without_poster_is_still_selectable(self):
+        ops, actor = await self.set_up_download(poster=True)
+        choices = [("movie", {"title": "Конёк-Горбунок", "year": 1947, "tmdbId": 1,
+                              "remotePoster": "https://image.tmdb.org/t/p/w500/1947.jpg"}),
+                   ("movie", {"title": "Конёк-Горбунок", "year": 1975, "tmdbId": 2})]
+        ops.acquisition.lookup = AsyncMock(return_value=(choices, []))
+        msg = SimpleNamespace(edit_media=AsyncMock(), answer=AsyncMock())
+        await self.tg.process_text(msg, actor, "Конек горбунок")
+        self.assertIn("1947", msg.edit_media.await_args.args[0].caption)
+        self.assertIn("1975", msg.answer.await_args.args[0])
+        self.assertEqual(msg.answer.await_args.kwargs["reply_markup"].inline_keyboard[0][0].text, "Выбрать")
+
+    async def test_poster_reply_without_search_does_not_use_model(self):
+        _, actor = await self.set_up_download()
+        self.tg.ai.ask = AsyncMock()
+        await self.tg.process_text(None, actor, "Покажи постеры")
+        self.assertEqual(self.tg.display.await_args.args[1], "Сначала напишите название фильма или сериала.")
+        self.tg.ai.ask.assert_not_awaited()
+
+    async def test_rejected_release_never_substituted(self):
+        ops, actor = await self.set_up_download(reject=True)
+        request = replace(request_from_text("скачай фильм Царевна-лягушка 1954"), profile="Custom")
+        proposal = await ops.acquisition.propose(actor, request, "movie", self.movie)
+        with self.assertRaisesRegex(ServiceError, "отклонён профилем"):
+            await ops.approve(actor, proposal.proposal)
+        self.assertEqual([route for route, _ in self.writes], ["movie"])
+
+    async def test_telegram_correction_uses_the_previous_title(self):
+        ops, actor = await self.set_up_download()
+        series = {"title": "Bass X Machina", "year": 2026, "tvdbId": 67, "seasons": [{"seasonNumber": 1}]}
+        movie = {"title": "Bass x Machina", "tmdbId": 234}
+        ops.acquisition.lookup = AsyncMock(side_effect=[([("movie", movie), ("series", series)], []),
+                                                       ([("series", series)], [])])
+        ops.acquisition.propose = AsyncMock(return_value=SearchResult("Раздач пока нет."))
+        await self.tg.process_text(None, actor, "Bass X Machina")
+        await self.tg.process_text(None, actor, "Это сериал")
+        corrected = ops.acquisition.lookup.await_args.args[0]
+        self.assertEqual((corrected.title, corrected.kind), ("Bass X Machina", "series"))
+        self.assertEqual(ops.acquisition.propose.await_args.args[1].season, 1)
+        self.assertEqual(self.tg.display.await_args.args[1], "Раздач пока нет.")
+
+    async def test_short_year_and_download_follow_up_keep_the_title(self):
+        ops, actor = await self.set_up_download()
+        choices = [("movie", self.movie | {"year": 1971}), ("movie", self.movie)]
+        ops.acquisition.lookup = AsyncMock(side_effect=[(choices, []), ([choices[1]], [])])
+        await self.tg.route(None, actor, "search")
+        await self.tg.process_text(None, actor, "Царевна лягушка советский мультфильм")
+        self.assertIn("напишите год", self.tg.display.await_args.args[1])
+        await self.tg.route(None, actor, "search")
+        await self.tg.process_text(None, actor, "54 года")
+        self.assertEqual(ops.acquisition.lookup.await_args.args[0].year, 1954)
+        draft = self.tg.guides[actor.key]
+        await self.tg.process_text(None, actor, "Царевна лягушка советский мультфильм")
+        await self.tg.process_text(None, actor, "Нужно скачать")
+        self.assertIs(self.tg.guides[actor.key], draft)
+        self.assertEqual(self.tg.display.await_args.args[1], draft.offer)
+        self.assertEqual(ops.acquisition.lookup.await_count, 2)
+        self.assertEqual(self.writes, [])
+
+    async def test_missing_seasons_keep_the_series_and_use_sonarr_file_counts(self):
+        ops, actor = await self.set_up_download()
+        series = {"id": 71, "tvdbId": 77398, "title": "The X-Files", "year": 1993,
+                  "seasons": [{"seasonNumber": number,
+                               "statistics": {"totalEpisodeCount": 20, "episodeFileCount": files}}
+                              for number, files in ((0, 0), (1, 0), (2, 20), (7, 5), (11, 0))]}
+        sonarr = ops.arr["series"]
+        sonarr.collection = AsyncMock(return_value=[series])
+        sonarr.lookup = AsyncMock(return_value=[series, {"title": "Me and the Others", "tvdbId": 9}])
+        ops.acquisition.lookup = AsyncMock(side_effect=AssertionError("missing seasons must use the Sonarr collection"))
+        ops.acquisition.propose = AsyncMock(return_value=SearchResult("Раздача ждёт подтверждения.", proposal="token"))
+        self.tg.ai.ask = AsyncMock(side_effect=AssertionError("missing seasons must not ask the model"))
+
+        await self.tg.process_text(None, actor, "Найди и скачай остальные сезоны секретных материалов")
+        sonarr.lookup.assert_awaited_once_with("секретных материалов")
+        await self.tg.process_text(None, actor, "Нет, x-files")
+        await self.tg.process_text(None, actor, "Найди и скачай остальные сезоны")
+        text, markup = self.tg.display.await_args.args[1:]
+        self.assertIn("The X-Files (1993)", text)
+        self.assertIn("Сезоны без файлов — 1, 11.", text)
+        self.assertIn("Частично скачаны — 7 (5 из 20).", text)
+        self.assertEqual([button.text for button in markup.inline_keyboard[0]], ["1", "7", "11"])
+        ops.acquisition.propose.assert_not_awaited()
+        await self.tg.process_text(None, actor, "2")
+        ops.acquisition.propose.assert_not_awaited()
+        await self.tg.handle_callback(None, actor, markup.inline_keyboard[0][1].callback_data)
+        self.assertEqual(ops.acquisition.propose.await_args.args[1].season, 7)
+        self.assertEqual(self.tg.display.await_args.args[2].inline_keyboard[0][0].text, "Скачать")
+        self.assertEqual(self.writes, [])
+
+    async def test_missing_seasons_without_title_use_the_last_sonarr_status_answer(self):
+        ops, actor = await self.set_up_download()
+        sonarr = ops.arr["series"]
+        sonarr.collection = AsyncMock(return_value=[{"id": 71, "tvdbId": 77398, "title": "The X-Files", "year": 1993,
+            "seasons": [{"seasonNumber": 1, "statistics": {"totalEpisodeCount": 24, "episodeFileCount": 0}}]}])
+        await self.tg.process_text(None, actor, "Найди и скачай остальные сезоны")
+        self.assertIn("Напишите название", self.tg.display.await_args.args[1])
+        await self.tg.process_text(None, actor, "Сколько скачано сезонов x-files")
+        await self.tg.process_text(None, actor, "Найди и скачай оставшиеся сезоны")
+        self.assertIn("The X-Files (1993)\nСезоны без файлов — 1.", self.tg.display.await_args.args[1])
+
+    async def test_manual_grab_when_only_quality_is_unknown(self):
+        ops, actor = await self.set_up_download(existing=True)
+        self.release.update(title="Царевна-лягушка (1954) HDRip", approved=False, rejected=True,
+                            rejections=[UNKNOWN_QUALITY], languages=[{"name": "Russian"}],
+                            description="Видео: 608x448 XviD")
+        await self.tg.process_text(None, actor, "Царевна лягушка 1954")
+        draft = self.tg.guides[actor.key]
+        self.assertIn("448p", draft.offer)
+        self.assertIn("Ручная загрузка", draft.offer)
+        await self.tg.process_text(None, actor, "Нужно скачать")
+        self.assertEqual(self.writes, [])
+        await ops.approve(actor, draft.proposal)
+        self.assertEqual(self.writes, [("release", {"indexerId": 8, "guid": "arr-guid", "movieId": 40})])
+
+    async def test_manual_grab_stops_if_an_extra_rejection_appears(self):
+        ops, actor = await self.set_up_download(existing=True)
+        self.release.update(title="Царевна-лягушка (1954) HDRip", approved=False, rejected=True,
+                            rejections=[UNKNOWN_QUALITY], languages=[{"name": "Russian"}],
+                            description="Видео: 608x448 XviD")
+        await self.tg.process_text(None, actor, "Царевна лягушка 1954")
+        draft = self.tg.guides[actor.key]
+        self.release["rejections"].append("Release already in queue")
+        with self.assertRaisesRegex(ServiceError, "отклонён профилем"):
+            await ops.approve(actor, draft.proposal)
+        self.assertEqual(self.writes, [])
+
+    async def test_dvdrip_and_avi_are_selectable_but_dvd_images_are_not(self):
+        ops, actor = await self.set_up_download(existing=True)
+        quality = {"quality": {"name": "DVD"}}
+        self.release.update(title="Царевна-лягушка (1954) DVDRip-AVC", approved=False, rejected=True,
+                            rejections=["DVD is not wanted in profile"], quality=quality, languages=["Russian"])
+        self.other_releases = [
+            self.release | {"title": "Царевна-лягушка (1954) DVDRip AVI XviD", "guid": "avi", "arr_guid": "avi",
+                            "seeders": 5},
+            self.release | {"title": "Царевна-лягушка (1954) DVD5", "guid": "dvd", "arr_guid": "dvd"},
+        ]
+        await self.tg.process_text(None, actor, "Царевна лягушка 1954")
+        draft = self.tg.guides[actor.key]
+        self.assertIn("SD · H.264", draft.offer)
+        self.assertIn("Ручная загрузка", draft.offer)
+        self.assertIsNone(draft.releases[2].offer)
+        original = draft.proposal
+        await self.tg.process_text(None, actor, "Покажи релизы")
+        selector = self.tg.display.await_args.args[2].inline_keyboard[0]
+        self.assertEqual([button.text for button in selector], ["Выбрать 1", "Выбрать 2"])
+        await self.tg.handle_callback(None, actor, selector[1].callback_data)
+        self.assertIn("AVI / MPEG-4", draft.offer)
+        self.assertNotEqual(draft.proposal, original)
+        self.assertEqual(self.writes, [])
+        await ops.approve(actor, draft.proposal)
+        self.assertEqual(self.writes, [("release", {"indexerId": 8, "guid": "avi", "movieId": 40})])
+
+    async def test_new_movie_can_grab_verified_dvdrip_after_profile_rejects_it(self):
+        ops, actor = await self.set_up_download()
+        self.release.update(title="Царевна-лягушка (1954) DVDRip-AVC", languages=["Russian"],
+                            arr_guid=self.release["guid"], arr_overrides={"approved": False, "rejected": True,
+                            "quality": {"quality": {"name": "DVD"}}, "rejections": ["DVD is not wanted in profile"]})
+        await self.tg.process_text(None, actor, "Царевна лягушка 1954")
+        draft = self.tg.guides[actor.key]
+        self.assertIn("Ручная загрузка возможна", draft.offer)
+        self.assertEqual(self.writes, [])
+        await ops.approve(actor, draft.proposal)
+        self.assertEqual([route for route, _ in self.writes], ["movie", "release"])
+        self.assertEqual(self.writes[-1][1], {"indexerId": 8, "guid": "preview-guid", "movieId": 40})
+
+    async def test_settings_menu_saves_plain_input(self):
+        ops, actor = await self.set_up_download()
+        await self.tg.route(None, actor, "settings")
+        text = self.tg.display.await_args.args[1]
+        self.assertEqual(text, "Настройки MediaBot")
+        await self.tg.handle_callback(None, actor, "s:edit:max_movie_gib")
+        await self.tg.process_text(None, actor, "12,5")
+        await self.tg.handle_callback(None, actor, "s:voice:toggle")
+        prefs = await ops.db.preferences(actor.key)
+        self.assertEqual(prefs["max_movie_gib"], 12.5)
+        self.assertTrue(prefs["voice_reply"])
+
+    def test_release_evidence_requires_audio_and_video(self):
+        base = {"protocol": "torrent"}
+        for title in ("Film 1080p MKV RUS SUB", "Русские сказки 1080p MKV", "Film 1080p RUS ISO",
+                      "Film RUS", "Film 1080p MKV SUB: RUS"):
+            self.assertIsNone(evidence(base | {"title": title}), title)
+        proof = evidence(base | {"title": "Конёк-Горбунок 1947 DVDRip AVC",
+                                 "description": "Видео: H.264<br>Аудио: Русский<br>Субтитры: English"})
+        self.assertEqual(proof, ("по метаданным", "H.264", "SD"))
+        self.assertTrue(season_pack("Название S02 1080p RUS H264", 2))
+        self.assertFalse(season_pack("Название S02E03 1080p RUS H264", 2))
+        self.assertFalse(season_pack("Название S02-S04 1080p RUS H264", 2))
+        req = request_from_text("Скачай Конёк-горбунок и помести их в папку мультфильмы")
+        self.assertEqual(refine(req, "1947").year, 1947)
+        self.assertEqual(public_topic({"indexer": "RuTor (Prowlarr)", "infoUrl": "https://rutor.info/torrent/123/title"}),
+                         "https://rutor.info/torrent/123/title")
+        self.assertIsNone(public_topic({"indexer": "RuTor", "infoUrl": "https://rutor.info@127.0.0.1/torrent/123"}))
