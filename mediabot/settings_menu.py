@@ -2,7 +2,7 @@ import re
 
 from .models import Preferences
 from .telegram_ui import back, button, keys
-from .voiceovers import voiceover_preferences
+from .voiceovers import NAMES, voiceover_preferences
 
 OPTIONS = {
     "min_seeds": ("Минимум сидов", "Введите минимальное число сидов, например 3. Ноль сбрасывает настройку."),
@@ -12,7 +12,7 @@ OPTIONS = {
     "weekly_hour": ("Недельная сводка", "Введите час понедельника от 0 до 23 или «выкл»."),
     "quiet": ("Тихие часы", "Введите часы через дефис, например 23–8. Одинаковые часы отключают ограничение."),
     "preferred": ("Качество и кодеки", "Введите предпочтения через запятую, например 1080p, H.264. «Сброс» очищает список."),
-    "preferred_voiceovers": ("Приоритет озвучек", "Введите озвучки по порядку, например RHS, ТВ-3, TVShows. «Сброс» очищает список."),
+    "preferred_voiceovers": ("Приоритет озвучек", "Введите до 15 озвучек по порядку через запятую, например RHS, ТВ-3, TVShows. «Сброс» очищает список."),
     "preferred_groups": ("Любимые релиз-группы", "Введите названия через запятую или «сброс»."),
     "avoid_groups": ("Исключённые релиз-группы", "Введите названия через запятую или «сброс»."),
     "favorite_genres": ("Любимые жанры", "Введите жанры через запятую или «сброс»."),
@@ -22,6 +22,8 @@ VIDEO = ("preferred", "min_seeds", "max_movie_gib", "max_episode_gib", "preferre
 SCHEDULE = ("quiet", "daily_hour", "weekly_hour")
 FAVORITES = ("favorite_genres", "favorite_actors")
 LISTS = {"preferred", "preferred_voiceovers", "preferred_groups", "avoid_groups", "favorite_genres", "favorite_actors"}
+VOICEOVER_LIST_REQUEST = re.compile(r"(?:какие(?: озвучки)?(?: есть| доступны)?|какие (?:есть|доступны) озвучки|"
+                                   r"(?:покажи(?:те)? )?(?:список(?: озвучек)?|доступные(?: озвучки)?))")
 
 
 def parent(field):
@@ -59,17 +61,36 @@ def screen(prefs, section):
         ] + [[button("‹ Настройки", "s:main")]])
     if section == "audio":
         current = prefs.get("audio_preference", "ru")
-        priority = value_label("preferred_voiceovers", prefs)
-        return "Озвучка", keys([
+        priority = " → ".join(prefs.get("preferred_voiceovers") or []) or "не задан"
+        return "Озвучка\n\nПриоритет — " + priority, keys([
             [button(("✓ " if name == current else "") + label, "s:audio:" + name)]
             for name, label in (("ru", "Русская"), ("original", "Оригинал"), ("any", "Любая"))
-        ] + [[button(f"{OPTIONS['preferred_voiceovers'][0]} · {priority}", "s:edit:preferred_voiceovers")],
+        ] + [[button(OPTIONS["preferred_voiceovers"][0], "s:edit:preferred_voiceovers")],
+             [button("Доступные озвучки", "s:audio:list")],
              [button("‹ Настройки", "s:main")]])
     enabled = prefs.get("voice_reply", False)
     return f"Голосовые ответы · {'включены' if enabled else 'выключены'}", keys([
         [button("Выключить" if enabled else "Включить", "s:voice:toggle")],
         [button("‹ Настройки", "s:main")],
     ])
+
+
+def wants_voiceover_list(text):
+    return bool(VOICEOVER_LIST_REQUEST.fullmatch(" ".join(text.strip(" .!?").casefold().split())))
+
+
+def preference_prompt(field, *, notice="", show_voiceovers=False):
+    rows = []
+    if field == "preferred_voiceovers" and not show_voiceovers:
+        rows.append([button("Доступные озвучки", "s:audio:list")])
+    rows.append([button("‹ Назад", "s:" + parent(field))])
+    lines = []
+    if show_voiceovers:
+        lines.extend(("Доступные озвучки", ", ".join(NAMES)))
+    if notice:
+        lines.append(notice)
+    lines.append(OPTIONS[field][1])
+    return "\n\n".join(lines), keys(rows)
 
 
 def preference_input(field, value):

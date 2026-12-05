@@ -17,9 +17,11 @@ from .clients.http import ServiceError
 from .notifications import CATEGORIES, LABELS
 from .security import RateLimit, magnet_link, torrent_file
 from .series import season_question, series_label
-from .settings_menu import OPTIONS, parent as settings_parent, preference_input, screen as settings_screen
+from .settings_menu import (OPTIONS, parent as settings_parent, preference_input, preference_prompt,
+                            screen as settings_screen, wants_voiceover_list)
 from .telegram_ui import (COMMANDS, back, button, disk_overview, disk_size, history_preview, keys, label, menu, preview,
                           release_summary, render, view_time)
+from .voiceovers import UnknownVoiceovers
 from .voice import MAX_AUDIO, MAX_SECONDS, synthesize, transcribe
 
 log = logging.getLogger(__name__)
@@ -795,9 +797,9 @@ class Telegram:
         self.waiting.pop(actor.key, None)
         page, _, value = action.partition(":")
         if page == "edit" and value in OPTIONS:
-            self.waiting[actor.key] = ("pref:" + value, time.monotonic() + 180)
-            return await self.display(msg, OPTIONS[value][1],
-                                      keys([[button("‹ Назад", "s:" + settings_parent(value))]]))
+            return await self.prompt_for_setting(msg, actor, value)
+        if page == "audio" and value == "list":
+            return await self.prompt_for_setting(msg, actor, "preferred_voiceovers", show_voiceovers=True)
         if page == "audio" and value in {"ru", "original", "any"}:
             await self.ops.db.update_preferences(actor.key, {"audio_preference": value})
         if page == "voice" and value == "toggle":
@@ -807,13 +809,20 @@ class Telegram:
             return await self.settings(msg, actor, page)
         return await self.settings(msg, actor, "main")
 
+    async def prompt_for_setting(self, msg, actor, field, *, notice="", show_voiceovers=False):
+        self.waiting[actor.key] = ("pref:" + field, time.monotonic() + 180)
+        return await self.display(msg, *preference_prompt(field, notice=notice, show_voiceovers=show_voiceovers))
+
     async def setting_value(self, msg, actor, field, text):
+        if field == "preferred_voiceovers" and wants_voiceover_list(text):
+            return await self.prompt_for_setting(msg, actor, field, show_voiceovers=True)
         try:
             values = preference_input(field, text)
+        except UnknownVoiceovers as exc:
+            names = ", ".join(exc.names)[:180]
+            return await self.prompt_for_setting(msg, actor, field, notice=f"Не удалось распознать «{names}».")
         except (ValueError, ValidationError):
-            self.waiting[actor.key] = ("pref:" + field, time.monotonic() + 180)
-            return await self.display(msg, "Проверьте значение. " + OPTIONS[field][1],
-                                      keys([[button("‹ Назад", "s:" + settings_parent(field))]]))
+            return await self.prompt_for_setting(msg, actor, field, notice="Проверьте значение.")
         await self.ops.db.update_preferences(actor.key, values)
         if field == "preferred_voiceovers":
             draft = self.guides.get(actor.key)

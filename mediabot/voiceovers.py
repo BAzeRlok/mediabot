@@ -7,7 +7,7 @@ NAMES = {
     "НТВ": r"нтв|ntv",
     "TVShows": r"tv[ ._-]*shows|тв[ ._-]*шоу",
     "LostFilm": r"lost[ ._-]*film",
-    "Jaskier": r"jaskier",
+    "Jaskier": r"jaski?er",
     "NewStudio": r"new[ ._-]*studio",
     "HDRezka Studio": r"hd[ ._-]*rezka(?:[ ._-]*studio)?",
     "Кубик в Кубе": r"кубик[ ._-]+в[ ._-]+кубе",
@@ -38,6 +38,12 @@ MEDIA_MARKER = re.compile(r"(?<!\d)\d{3,4}[piр](?!\w)|\b(?:web[ ._-]?(?:dl|rip)
 SUBTITLE = re.compile(r"\b(?:субтитр\w*|subtitles?|subs?)\b", re.I)
 
 
+class UnknownVoiceovers(ValueError):
+    def __init__(self, names):
+        self.names = tuple(names)
+        super().__init__("Неизвестные озвучки")
+
+
 def identify_voiceovers(text):
     return tuple(name for name, pattern in VOICEOVER_PATTERNS.items() if pattern.search(text))
 
@@ -51,11 +57,15 @@ def title_voiceovers(title):
 
 def voiceover_preferences(value):
     names = []
+    unknown = []
     for label in value:
         found = next((name for name, pattern in VOICEOVER_PATTERNS.items() if pattern.fullmatch(label)), None)
         if found is None:
-            raise ValueError("Неизвестная озвучка")
-        names.append(found)
+            unknown.append(label)
+        else:
+            names.append(found)
+    if unknown:
+        raise UnknownVoiceovers(unknown)
     return list(dict.fromkeys(names))
 
 

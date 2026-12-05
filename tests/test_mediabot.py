@@ -447,6 +447,31 @@ class GuidedDownloadTests(Harness):
         self.assertIn("Русская озвучка — по названию релиза · ТВ-3", updated.text)
         self.assertEqual(self.writes, [])
 
+    async def test_voiceover_list_keeps_input_open_and_accepts_jasker(self):
+        ops, actor = await self.set_up_download()
+        await ops.db.update_preferences(actor.key, {"preferred_voiceovers": ["НТВ"]})
+        await self.tg.handle_callback(None, actor, "s:edit:preferred_voiceovers")
+        markup = self.tg.display.await_args.args[2]
+        self.assertEqual(markup.inline_keyboard[0][0].text, "Доступные озвучки")
+        await self.tg.process_text(None, actor, "RHS, Jaskr")
+        self.assertIn("Не удалось распознать «Jaskr».", self.tg.display.await_args.args[1])
+        self.assertEqual((await ops.db.preferences(actor.key))["preferred_voiceovers"], ["НТВ"])
+
+        await self.tg.process_text(None, actor, "Какие доступны")
+        text = self.tg.display.await_args.args[1]
+        self.assertTrue(text.startswith("Доступные озвучки"))
+        for title in ("Red Head Sound", "Кубик в Кубе", "ТВ-3", "TVShows", "Jaskier", "LostFilm"):
+            self.assertIn(title, text)
+        await self.tg.process_text(None, actor, "RHS, Кубик в кубе, ТВ3, TVShows, Jasker, Lostfilm")
+        expected = ["Red Head Sound", "Кубик в Кубе", "ТВ-3", "TVShows", "Jaskier", "LostFilm"]
+        self.assertEqual((await ops.db.preferences(actor.key))["preferred_voiceovers"], expected)
+        text, markup = self.tg.display.await_args.args[1:]
+        self.assertIn(" → ".join(expected), text)
+
+        catalog = next(button for row in markup.inline_keyboard for button in row if button.text == "Доступные озвучки")
+        await self.tg.handle_callback(None, actor, catalog.callback_data)
+        self.assertTrue(self.tg.display.await_args.args[1].startswith("Доступные озвучки"))
+
     async def test_prowlarr_renames_only_new_torrent_with_sonarr_verified_series_and_season(self):
         ops, _ = await self.set_up_download()
         media = {"id": 132, "tvdbId": 77398, "title": "The X-Files", "year": 1993}
