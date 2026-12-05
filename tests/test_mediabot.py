@@ -261,7 +261,7 @@ class GuidedDownloadTests(Harness):
         self.tg.ai.ask = AsyncMock(side_effect=AssertionError("missing seasons must not ask the model"))
 
         await self.tg.process_text(None, actor, "Найди и скачай остальные сезоны секретных материалов")
-        sonarr.lookup.assert_awaited_once_with("секретных материалов")
+        sonarr.lookup.assert_not_awaited()
         await self.tg.process_text(None, actor, "Нет, x-files")
         await self.tg.process_text(None, actor, "Найди и скачай остальные сезоны")
         text, markup = self.tg.display.await_args.args[1:]
@@ -287,6 +287,52 @@ class GuidedDownloadTests(Harness):
         await self.tg.process_text(None, actor, "Сколько скачано сезонов x-files")
         await self.tg.process_text(None, actor, "Найди и скачай оставшиеся сезоны")
         self.assertIn("The X-Files (1993)\nСезоны без файлов — 1.", self.tg.display.await_args.args[1])
+
+    async def test_localized_season_questions_take_precedence_over_search_menu(self):
+        ops, actor = await self.set_up_download()
+        sonarr = ops.arr["series"]
+        sonarr.collection = AsyncMock(return_value=[{"id": 71, "tvdbId": 77398, "title": "The X-Files", "year": 1993,
+            "seasons": [{"seasonNumber": n, "statistics": {"totalEpisodeCount": 20, "episodeFileCount": files}}
+                        for n, files in ((1, 0), (2, 20), (10, 0), (11, 0))]}])
+        sonarr.lookup = AsyncMock(side_effect=AssertionError("known aliases must match the installed series"))
+        for target, question in (
+            ("search", "Сколько сезонов секретных материалов скачано"),
+            ("series", "Сколько сезонов сериала секретные материалы скачано?"),
+            ("movie", "Сколько сезонов x-files скачано?"),
+        ):
+            with self.subTest(target=target):
+                await self.tg.route(None, actor, target)
+                await self.tg.process_text(None, actor, question)
+                text = self.tg.display.await_args.args[1]
+                self.assertIn("The X-Files (1993)", text)
+                self.assertIn("Скачано полностью 1 из 4 сезонов.", text)
+        sonarr.lookup.assert_not_awaited()
+
+    async def test_all_seasons_and_selection_of_two_seasons_are_not_title_searches(self):
+        ops, actor = await self.set_up_download()
+        sonarr = ops.arr["series"]
+        series = {"id": 71, "tvdbId": 77398, "title": "The X-Files", "year": 1993,
+                  "seasons": [{"seasonNumber": n, "statistics": {"totalEpisodeCount": 20, "episodeFileCount": files}}
+                              for n, files in ((1, 0), (2, 20), (7, 0), (10, 0), (11, 0))]}
+        sonarr.collection = AsyncMock(return_value=[series])
+        sonarr.lookup = AsyncMock(return_value=[series, {"tvdbId": 22, "title": "Bible Secrets Revealed", "year": 2013}])
+
+        async def preview(actor, request, row, seasons):
+            return [(n, None, "Условная проверка") for n in seasons]
+
+        ops.acquisition.preview_seasons = AsyncMock(side_effect=preview)
+        await self.tg.process_text(None, actor, "Найди и скачай все сезоны секретных материалов")
+        self.assertEqual(ops.acquisition.preview_seasons.await_args.args[3], (1, 7, 10, 11))
+        sonarr.lookup.assert_not_awaited()
+
+        await self.tg.process_text(None, actor, "Секретные материалы")
+        sonarr.lookup.assert_awaited_once_with("tvdb:77398")
+        self.assertIn("The X-Files", self.tg.display.await_args.args[1])
+        self.assertNotIn("Bible Secrets", self.tg.display.await_args.args[1])
+        await self.tg.process_text(None, actor, "10 и 11 сезон")
+        self.assertEqual(ops.acquisition.preview_seasons.await_args.args[3], (10, 11))
+        self.assertIn("Подходящих раздач для сезонов 10, 11", self.tg.display.await_args.args[1])
+        self.assertEqual(self.writes, [])
 
     async def test_monitor_all_uses_series_context_after_restart_and_only_updates_on_confirmation(self):
         ops, actor = await self.set_up_download()

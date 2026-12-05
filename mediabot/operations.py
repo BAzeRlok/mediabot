@@ -16,7 +16,7 @@ from .clients.jellyfin import Jellyfin, played_at
 from .clients.prowlarr import Prowlarr, filter_releases
 from .clients.qb import QBittorrent
 from .recommendations import rank
-from .series import episode_statistics, matching_series, season_statistics, series_label
+from .series import episode_statistics, localized_series_id, matching_series, season_statistics, series_label
 from .views import arr_view, compact, jelly_view, qb_view
 
 log = logging.getLogger(__name__)
@@ -125,14 +125,17 @@ class Operations:
         return await getattr(self, tool.method)(actor, validated)
 
     async def search(self, actor, args):
-        rows = await self.arr[args.kind].lookup(args.query)
+        external = localized_series_id(args.query) if args.kind == "series" else None
+        rows = await self.arr[args.kind].lookup(f"tvdb:{external}" if external else args.query)
+        if external:
+            rows = [row for row in rows if row.get("tvdbId") == external]
         return [arr_view(row) for row in rows if args.year is None or row.get("year") == args.year][:18]
 
     async def find_library_series(self, title, year, *, allow_suggestions=False):
         sonarr = self.arr["series"]
         collection = await sonarr.collection()
         matches = matching_series(collection, title, year)
-        if matches:
+        if matches or localized_series_id(title):
             return matches
         results = await sonarr.lookup(title)
         library = {row["tvdbId"]: row for row in collection if row.get("tvdbId")}

@@ -12,6 +12,8 @@ QUESTIONS = tuple(re.compile(REQUEST_PREFIX + question + r"\s*\?*", re.I) for qu
     r"сколько\s+сезонов\s+" + TITLE + r"\s+(?:уже\s+)?(?:скачано|загружено)",
     r"какие\s+сезоны\s+" + TITLE + r"\s+(?:уже\s+)?(?:скачаны|загружены)",
 ))
+# TVDB identity is stable even when Sonarr omits the localized titles.
+LOCALIZED_TITLES = {77398: ("Секретные материалы", "Секретных материалов")}
 
 
 def season_question(text):
@@ -34,6 +36,19 @@ def title_key(title):
     return "".join(char for char in words if char.isalnum())
 
 
+def localized_series_id(title):
+    key = title_key(title)
+    return next((external for external, titles in LOCALIZED_TITLES.items()
+                 if any(key == title_key(alias) for alias in titles)), None)
+
+
+def catalog_titles(row):
+    titles = [row.get("title"), row.get("originalTitle")]
+    titles.extend(alias.get("title") for alias in row.get("alternateTitles") or [])
+    titles.extend(LOCALIZED_TITLES.get(row.get("tvdbId"), ()))
+    return [title for title in titles if isinstance(title, str) and title]
+
+
 def matching_series(rows, query, year):
     key = title_key(query)
     if not key:
@@ -42,9 +57,7 @@ def matching_series(rows, query, year):
     for row in rows:
         if year is not None and row.get("year") != year:
             continue
-        titles = [row.get("title"), row.get("originalTitle")]
-        titles.extend(alias.get("title") for alias in row.get("alternateTitles") or [])
-        if any(isinstance(title, str) and title_key(title) == key for title in titles):
+        if any(title_key(title) == key for title in catalog_titles(row)):
             matches.append(row)
     return matches
 

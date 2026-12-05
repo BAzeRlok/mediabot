@@ -11,7 +11,7 @@ import httpx
 from . import models as m
 from .clients.http import ServiceError
 from .clients.prowlarr import describe_release
-from .series import series_label, title_key
+from .series import catalog_titles, localized_series_id, series_label, title_key
 
 PREFIX = re.compile(r"^(?:пожалуйста[, ]+)?(?:найди и скачай|нужно скачать|надо скачать|хочу скачать|"
                     r"скачай|докачай|загрузи|поставь на загрузку|найди)(?: мне)?\s+", re.I)
@@ -25,8 +25,13 @@ YEAR_REPLY = re.compile(r"((?:18|19|20)\d{2}|\d{2})(?:\s*(г(?:од(?:а|у|е)?
 DOWNLOAD_REPLY = re.compile(r"(?:(?:нужно|надо|хочу|давай|попробуй)\s+)?(?:скачай|скачать|скачаем|загрузи|загрузить)"
                             r"(?:\s+(?:его|е[её]|их|это|этот фильм|этот мультфильм))?", re.I)
 SEASON = re.compile(r"\b(?:сезон\s+(\d{1,2})|(\d{1,2})\s+сезон)\b", re.I)
+SEASON_NUMBER = r"[1-9]\d?"
+SEASON_TERM = rf"{SEASON_NUMBER}(?:\s*[-–—]\s*{SEASON_NUMBER})?"
+SEASON_SELECTION = re.compile(rf"(?:(сезон(?:ы|ов|а)?)\s*:?\s*)?({SEASON_TERM}"
+                              rf"(?:\s*(?:[,;]|\bи\b)\s*{SEASON_TERM})*)(?:\s+(сезон(?:ы|ов|а)?))?", re.I)
 MISSING_SEASONS = re.compile(r"(?:все\s+)?(?:остальные|оставшиеся|недостающие|пропущенные)\s+сезоны"
                              r"(?:\s+(?:сериала\s+)?(.+))?", re.I)
+ALL_SEASONS = re.compile(r"все\s+сезоны(?:\s+(?:сериала\s+)?(.+))?", re.I)
 MONITOR_SEASONS = re.compile(r"(?:пожалуйста[, ]+)?(включи|включите|включить|отключи|отключите|отключить|"
                              r"выключи|выключите|выключить)\s+мониторинг\s+"
                              r"(?:всех сезонов|для всех сезонов|во всех сезонах)(?:\s+(?:сериала\s+)?(.+))?", re.I)
@@ -67,6 +72,7 @@ class Request:
     missing_seasons: bool = False
     monitor_seasons: bool | None = None
     auto_seasons: bool = False
+    seasons: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -101,7 +107,7 @@ def request_from_text(text, force=False):
     if DOWNLOAD_REPLY.fullmatch(text):
         return None
     auto = bool(re.search(r"\bавтоматически\b", text, re.I))
-    if auto and re.search(r"\b(?:остальные|оставшиеся|недостающие|пропущенные)\s+сезоны\b", text, re.I):
+    if auto and re.search(r"\b(?:все|остальные|оставшиеся|недостающие|пропущенные)\s+сезоны\b", text, re.I):
         text = re.sub(r"\bавтоматически\b\s*", "", text, flags=re.I).strip()
     monitor = MONITOR_SEASONS.fullmatch(text)
     prefix = PREFIX.match(text)
@@ -109,22 +115,25 @@ def request_from_text(text, force=False):
         text = monitor[2] or ""
     elif prefix:
         text = text[prefix.end():]
-    elif not force:
+    elif not force and not season_selection(text):
         # Bare titles are accepted in the search menu and for names with no question or command.
         if (not re.fullmatch(r"[\w«»'’ .:\-–—()]{2,100}", text) or len(text.split()) > 7
                 or re.match(r"^(?:что|сколько|где|покажи|какие|как|когда|почему|посмотри|проверь|"
                             r"это|да|нет|привет|спасибо|давай|добавь|запусти|обнови|отмена|профиль|сезон)\b", text, re.I)
                 or text.isdecimal()):
             return None
+    if not monitor and (seasons := season_selection(text)):
+        return Request("", kind="series", seasons=seasons)
     root_match = ROOT.search(text) or NAMED_ROOT.search(text)
     root = root_match[1].strip(" «»\"'") if root_match else ""
     if root_match:
         text = re.sub(r"\s+и\s+(?:положи|сохрани|помести|закинь)(?:\s+(?:его|её|их))?\s*$",
                       "", text[:root_match.start()], flags=re.I)
-    missing = MISSING_SEASONS.fullmatch(text)
+    all_seasons = ALL_SEASONS.fullmatch(text)
+    missing = MISSING_SEASONS.fullmatch(text) or all_seasons
     if missing:
         text = missing[1] or ""
-        if re.fullmatch(r"(?:этого|того|данного)\s+сериала", text, re.I):
+        if re.fullmatch(r"(?:(?:этого|того|данного)\s+)?сериала", text, re.I):
             text = ""
     animated = bool(re.search(r"\bмультфильм\b", text, re.I) or title_key(root.split("/")[-1]) in
                     {"mult", "мультфильмы", "мультики"})
@@ -156,7 +165,22 @@ def request_from_text(text, force=False):
                    int(season[1] or season[2]) if season else None, root,
                    quality=f"{quality[1]}p" if quality else "", animated=animated, soviet=soviet,
                    missing_seasons=bool(missing), monitor_seasons=monitor[1].casefold().startswith("включ") if monitor else None,
-                   auto_seasons=bool(missing and auto))
+                   auto_seasons=bool(all_seasons or missing and auto))
+
+
+def season_selection(text, *, allow_bare=False):
+    match = SEASON_SELECTION.fullmatch(text.strip(" ?.!"))
+    if not match or not (allow_bare or match[1] or match[3]):
+        return ()
+    numbers = []
+    for term in re.split(r"\s*(?:[,;]|\bи\b)\s*", match[2], flags=re.I):
+        first, *end = map(int, re.split(r"\s*[-–—]\s*", term))
+        if end:
+            numbers.extend(range(min(first, end[0]), max(first, end[0]) + 1))
+        else:
+            numbers.append(first)
+    unique = tuple(dict.fromkeys(numbers))
+    return unique if len(unique) > 1 else ()
 
 
 def refine(request, text, years=()):
@@ -193,11 +217,6 @@ def refine(request, text, years=()):
     if root:
         return replace(request, root=root[1].strip())
     return None
-
-
-def names(row):
-    return [v for v in (row.get("title"), row.get("originalTitle"),
-                         *(a.get("title") for a in row.get("alternateTitles") or [])) if isinstance(v, str) and v]
 
 
 def words(value):
@@ -239,7 +258,7 @@ def matching_release(row, media, kind, season):
     if kind == "series" and media.get("id") and row.get("mappedSeriesId") == media["id"]:
         return True
     padded = f" {words(title)} "
-    for name in names(media):
+    for name in catalog_titles(media):
         key = words(name)
         if key and (f" {key} " in padded or key.startswith("the ") and f" {key[4:]} " in padded):
             return True
@@ -381,17 +400,20 @@ class Acquisition:
         self.sonarr_retry_at = 0.0
 
     async def lookup(self, request):
-        kinds = [request.kind] if request.kind else ["series", "movie"]
+        known_series = localized_series_id(request.title) if request.kind != "movie" else None
+        kinds = ["series"] if known_series else [request.kind] if request.kind else ["series", "movie"]
         alternative = nominative_query(request.title)
 
         async def catalogue(kind):
             service = self.ops.arr[kind]
+            if known_series:
+                return [row for row in await service.lookup(f"tvdb:{known_series}") if row.get("tvdbId") == known_series]
             rows = await service.lookup(request.title)
             if alternative == words(request.title) or any(
                     same_title(request.title, title) for row in rows
                     if (not request.year or row.get("year") == request.year)
                     and (not request.soviet or 1922 <= (row.get("year") or 0) <= 1991)
-                    for title in names(row)):
+                    for title in catalog_titles(row)):
                 return rows
             extra = await service.lookup(alternative)
             seen = {row.get(service.external) for row in rows}
@@ -413,7 +435,7 @@ class Acquisition:
                     continue
                 if request.animated and genres and "animation" not in {str(g).casefold() for g in genres}:
                     continue
-                bucket = exact if any(same_title(request.title, name) for name in names(row)) else similar
+                bucket = exact if any(same_title(request.title, name) for name in catalog_titles(row)) else similar
                 bucket.append((kind, row))
         return exact[:4], similar[:3]
 
