@@ -3,7 +3,7 @@ import re
 import time
 from urllib.parse import urlsplit
 
-from agentarr_bot.config import Endpoint
+from mediabot.config import Endpoint
 
 from .http import API, ServiceError
 

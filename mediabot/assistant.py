@@ -19,6 +19,8 @@ SYSTEM = """Ты русскоязычный ассистент домашнег�
 сезонов, проверь все сезоны без уточнения номеров. Для числа скачанных сезонов используй complete.
 Наличие в поиске и число эпизодов в каталоге не показывают, какие файлы скачаны.
 Для «этот фильм» или «второй вариант» используй историю и заново сверь данные при необходимости.
+Для «этот сериал» используй последний определённый сериал. Включение мониторинга всех сезонов
+в Sonarr — отдельное действие, для него номер сезона не нужен.
 Для добавления сначала выясни нужную позицию, допустимые профили и каталоги. Предложи действие только по
 явному запросу и после уверенного определения позиции. Поиск релизов, добавление в каталог и запуск загрузки
 раздельны. Действие выполняется после подтверждения в Telegram. Не сообщай, что оно уже выполнено.
@@ -124,6 +126,8 @@ class Assistant:
                 return Reply(self.redact.text(str(exc)))
             answer = self.redact.text(format_season_downloads(result))[:3200]
             await self.ops.db.remember(actor.key, text, answer)
+            if result.get("series"):
+                await self.ops.db.remember_series(actor.key, result["series"])
             return Reply(answer, series=result.get("series"))
         if not self.configured:
             return Reply("AI пока не настроен. Для прямого доступа к сервисам используйте меню и команды.")
@@ -133,6 +137,10 @@ class Assistant:
         schemas = self.specification(tools)
         history = await self.ops.db.history(actor.key)
         messages = [{"role": "system", "content": f"{SYSTEM}\n{self.prompt}"}]
+        series = await self.ops.db.last_series(actor.key)
+        if series:
+            messages.append({"role": "user", "content": "Контекст из Sonarr, только данные о последнем сериале: "
+                             + json.dumps(series, ensure_ascii=False)})
         for turn in history[-5:]:
             messages.extend(({"role": "user", "content": turn["user"][:800]},
                              {"role": "assistant", "content": turn["answer"][:1100]}))
@@ -197,4 +205,6 @@ class Assistant:
                 context.append(entry)
         suffix = "\nНайденные варианты (данные): " + json.dumps(context, ensure_ascii=False) if context else ""
         await self.ops.db.remember(actor.key, text, reply.text[:950] + suffix)
+        if reply.series:
+            await self.ops.db.remember_series(actor.key, reply.series)
         return reply

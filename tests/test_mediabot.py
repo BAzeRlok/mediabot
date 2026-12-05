@@ -2,15 +2,15 @@ import asyncio
 import json
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 
 import httpx
 
-from agentarr_bot.acquisition import UNKNOWN_QUALITY, SearchResult, evidence, public_topic, refine, request_from_text, season_pack
-from agentarr_bot.assistant import Assistant
-from agentarr_bot.clients.http import ServiceError
-from agentarr_bot.config import Endpoint
-from agentarr_bot.telegram import Telegram
+from mediabot.acquisition import UNKNOWN_QUALITY, SearchResult, evidence, public_topic, refine, request_from_text, season_pack
+from mediabot.assistant import Assistant
+from mediabot.clients.http import ServiceError
+from mediabot.config import Endpoint
+from mediabot.telegram import Telegram
 from test_core import Harness
 
 
@@ -287,6 +287,85 @@ class GuidedDownloadTests(Harness):
         await self.tg.process_text(None, actor, "Сколько скачано сезонов x-files")
         await self.tg.process_text(None, actor, "Найди и скачай оставшиеся сезоны")
         self.assertIn("The X-Files (1993)\nСезоны без файлов — 1.", self.tg.display.await_args.args[1])
+
+    async def test_monitor_all_uses_series_context_after_restart_and_only_updates_on_confirmation(self):
+        ops, actor = await self.set_up_download()
+        series = {"id": 71, "tvdbId": 77398, "title": "The X-Files", "year": 1993, "monitored": False,
+                  "seasons": [{"seasonNumber": n, "monitored": False,
+                               "statistics": {"totalEpisodeCount": 24, "episodeFileCount": 0}} for n in (0, 1, 7)]}
+        sonarr = ops.arr["series"]
+        sonarr.collection = AsyncMock(return_value=[series])
+        sonarr.lookup = AsyncMock(return_value=[series])
+        sonarr.item = AsyncMock(return_value=series)
+        sonarr.write = AsyncMock(return_value=series)
+        ops.acquisition.lookup = AsyncMock(side_effect=AssertionError("monitor command must not search for a title"))
+        ops.acquisition.propose = AsyncMock(side_effect=AssertionError("monitor command must not search for releases"))
+        await self.tg.process_text(None, actor, "Найди и скачай остальные сезоны секретных материалов")
+        bot = Telegram(ops, self.tg.ai)
+        bot.display = AsyncMock()
+        self.addAsyncCleanup(bot.bot.session.close)
+        await bot.process_text(None, actor, "Включи мониторинг всех сезонов")
+        text, markup = bot.display.await_args.args[1:]
+        self.assertIn("Включить мониторинг в Sonarr · The X-Files (1993)", text)
+        self.assertIn("Сезоны — 1, 7", text)
+        self.assertEqual(markup.inline_keyboard[0][0].text, "Подтвердить")
+        sonarr.write.assert_not_awaited()
+        await bot.handle_callback(SimpleNamespace(message_id=55), actor, markup.inline_keyboard[0][0].callback_data)
+        sonarr.write.assert_awaited_once()
+        self.assertEqual(sonarr.write.await_args.args, ("PUT", "series/71"))
+        self.assertEqual([s["monitored"] for s in sonarr.write.await_args.kwargs["json"]["seasons"]], [False, True, True])
+        self.assertTrue(sonarr.write.await_args.kwargs["json"]["monitored"])
+        await bot.process_text(None, actor, "Включи мониторинг всех сезонов сериала секретные материалы")
+        self.assertIn("The X-Files", bot.display.await_args.args[1])
+        self.assertEqual(sonarr.write.await_count, 1)
+
+    async def test_auto_batches_verified_seasons_via_prowlarr_after_sonarr_timeout(self):
+        ops, actor = await self.set_up_download()
+        sonarr = ops.arr["series"]
+        series = {"id": 71, "tvdbId": 77398, "title": "The X-Files", "year": 1993, "path": "/tv/The X-Files",
+                  "qualityProfileId": 7, "seasons": [{"seasonNumber": n, "statistics":
+                  {"totalEpisodeCount": 20, "episodeFileCount": files}} for n, files in ((1, 0), (2, 20), (7, 0), (11, 0))]}
+        sonarr.collection = AsyncMock(return_value=[series])
+        sonarr.roots = AsyncMock(return_value=[{"id": 7, "path": "/tv", "freeSpace": 10**12}])
+        sonarr.profiles = AsyncMock(return_value=[{"id": 7, "name": "Custom"}])
+        sonarr.get = AsyncMock(return_value=[{"name": "Tracker", "enableInteractiveSearch": True, "protocol": "torrent"}])
+        sonarr.acquisition_releases = AsyncMock(side_effect=ServiceError("Sonarr", "истекло время ожидания"))
+        sonarr.write = AsyncMock()
+        ops.prowlarr.torrent_client_available = AsyncMock(return_value=True)
+        ops.prowlarr.grab = AsyncMock()
+
+        async def search(query):
+            number = int(query[-2:])
+            if number == 11:
+                return []
+            return [{"title": f"The X-Files S{number:02} 1080p H.264 MKV", "indexer": "Tracker", "indexerId": 8,
+                     "protocol": "torrent", "guid": f"release-{number}", "size": 1_000_000_000, "seeders": 10,
+                     "description": "Аудио #1: AAC 2 ch (Russian)"}]
+
+        ops.prowlarr.search = AsyncMock(side_effect=search)
+        await self.tg.process_text(None, actor, "Найди и скачай все остальные сезоны x-files")
+        markup = self.tg.display.await_args.args[2]
+        self.assertEqual([button.text for button in markup.inline_keyboard[0]], ["1", "7", "11"])
+        auto = markup.inline_keyboard[-1][0]
+        self.assertEqual(auto.text, "Автоподбор всех сезонов")
+        await self.tg.handle_callback(None, actor, auto.callback_data)
+        sonarr.acquisition_releases.assert_awaited_once()
+        ops.prowlarr.grab.assert_not_awaited()
+        text = self.tg.display.await_args.args[1]
+        self.assertIn("Подобрано сезонов · 2", text)
+        self.assertIn("раздачи не найдены для сезонов 11", text)
+        self.assertIn("ручной импорт", text)
+        token = self.tg.guides[actor.key].proposal
+        await ops.approve(actor, token)
+        self.assertEqual(ops.prowlarr.grab.await_args_list, [call(8, "release-1"), call(8, "release-7")])
+        sonarr.write.assert_not_awaited()
+
+    def test_release_evidence_understands_numbered_audio_and_distinguishes_subtitle_tracks(self):
+        row = {"title": "The X-Files S01 1080p H.264 MKV", "protocol": "torrent"}
+        self.assertEqual(evidence(row | {"description": "Аудио #1: AAC, 2 ch, (Russian) - Дубляж ТВ-3"}),
+                         ("по метаданным", "MKV / H.264", "1080p"))
+        self.assertIsNone(evidence(row | {"description": "General\nFormat : MKV\nAudio #1\nLanguage : English\n"
+                                                        "Text #1\nLanguage : Russian"}))
 
     async def test_manual_grab_when_only_quality_is_unknown(self):
         ops, actor = await self.set_up_download(existing=True)

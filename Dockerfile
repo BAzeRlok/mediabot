@@ -8,8 +8,8 @@ RUN apt-get update \
     && install -d -o 1000 -g 1000 -m 0700 /data
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY --chown=1000:1000 agentarr_bot agentarr_bot
+COPY --chown=1000:1000 mediabot mediabot
 USER 1000:1000
 EXPOSE 8077
-HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 CMD ["python", "-m", "agentarr_bot.health"]
-CMD ["python", "-m", "agentarr_bot"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 CMD ["python", "-m", "mediabot.health"]
+CMD ["python", "-m", "mediabot"]

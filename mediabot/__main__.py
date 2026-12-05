@@ -19,7 +19,7 @@ from .operations import Operations
 from .telegram import Telegram
 from .voice import describe
 
-log = logging.getLogger("agentarr_bot")
+log = logging.getLogger("mediabot")
 
 
 async def probe(ops, assistant, include_ai):

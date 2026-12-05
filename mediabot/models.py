@@ -106,6 +106,12 @@ class AcquisitionPlan(Model):
     size: Annotated[int, Field(gt=0)]
     manual_quality: bool = False
     release_topic: Annotated[str, Field(max_length=400)] | None = None
+    prowlarr_indexer_id: Positive | None = None
+    prowlarr_query: Query | None = None
+
+
+class AcquisitionBatch(Model):
+    plans: list[AcquisitionPlan] = Field(min_length=1, max_length=100)
 
 
 class MediaAction(Model):
@@ -115,6 +121,7 @@ class MediaAction(Model):
     season: Small | None = None
     episode_id: Positive | None = None
     monitored: bool | None = None
+    all_seasons: bool = False
     profile_id: Positive | None = None
     delete_files: bool = False
 

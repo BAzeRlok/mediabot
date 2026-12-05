@@ -2,7 +2,7 @@ import asyncio
 
 import httpx
 
-from agentarr_bot.config import Endpoint
+from mediabot.config import Endpoint
 
 
 class ServiceError(Exception):

@@ -12,6 +12,9 @@ CREATE TABLE IF NOT EXISTS turns (
     id INTEGER PRIMARY KEY, actor TEXT NOT NULL, user TEXT NOT NULL, answer TEXT NOT NULL, at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS turns_actor ON turns(actor, id);
+CREATE TABLE IF NOT EXISTS series_context (
+    actor TEXT PRIMARY KEY, title TEXT NOT NULL, year INTEGER
+);
 CREATE TABLE IF NOT EXISTS proposals (
     id TEXT PRIMARY KEY, actor TEXT NOT NULL, operation TEXT NOT NULL, args TEXT,
     title TEXT NOT NULL, phase INTEGER NOT NULL, expires INTEGER NOT NULL, result TEXT
@@ -71,7 +74,18 @@ class Database:
     async def reset(self, actor):
         async with self.lock:
             await self.conn.execute("DELETE FROM turns WHERE actor=?", (actor,))
+            await self.conn.execute("DELETE FROM series_context WHERE actor=?", (actor,))
             await self.cancel(actor)
+
+    async def last_series(self, actor):
+        rows = await self.rows("SELECT title,year FROM series_context WHERE actor=?", (actor,))
+        return dict(rows[0]) if rows else None
+
+    async def remember_series(self, actor, series):
+        await self.conn.execute("""
+            INSERT INTO series_context(actor,title,year) VALUES (?,?,?)
+            ON CONFLICT(actor) DO UPDATE SET title=excluded.title, year=excluded.year
+        """, (actor, series["title"][:220], series.get("year")))
 
     async def propose(self, actor, operation, args, title, ttl):
         token = secrets.token_urlsafe(12)

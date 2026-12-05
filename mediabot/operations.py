@@ -16,7 +16,7 @@ from .clients.jellyfin import Jellyfin, played_at
 from .clients.prowlarr import Prowlarr, filter_releases
 from .clients.qb import QBittorrent
 from .recommendations import rank
-from .series import episode_statistics, matching_series, season_statistics
+from .series import episode_statistics, matching_series, season_statistics, series_label
 from .views import arr_view, compact, jelly_view, qb_view
 
 log = logging.getLogger(__name__)
@@ -59,6 +59,7 @@ TOOLS = {
                      "Укажи существующие profile_id и root_id. Для сезона передай его номер.", "prepare_add", True),
     "media_action": Tool(m.MediaAction, "Предложить действие Sonarr/Radarr. target — локальный ID. "
                          "search запускает поиск, refresh обновляет метаданные, rename переименовывает средствами Arr. "
+                         "Для мониторинга всех сезонов сериала передай monitor, monitored и all_seasons=true. "
                          "Для отдельной серии передай episode_id и ID её сериала.", "prepare_media", True),
     "torrent_action": Tool(m.TorrentAction, "Предложить действие qBittorrent по одному хешу. limit в байтах/с.", "prepare_torrent", True),
     "grab_release": Tool(m.Grab, "Предложить отправить конкретный релиз в очередь. token получен при поиске релизов.", "prepare_grab", True),
@@ -361,6 +362,9 @@ class Operations:
     async def prepare_media(self, actor, args):
         service = self.arr[args.kind]
         row = await service.item(args.target)
+        if args.all_seasons and (args.kind != "series" or args.operation != "monitor"
+                                 or args.season is not None or args.episode_id is not None):
+            raise ServiceError(service.kind, "мониторинг всех сезонов можно применить только к сериалу целиком")
         if args.episode_id:
             if args.kind != "series" or args.operation not in {"search", "monitor"}:
                 raise ServiceError(service.kind, "действие требует подходящего ID серии")
@@ -377,6 +381,13 @@ class Operations:
             episode_name = f" — сезон {args.season}"
         if args.operation == "monitor" and args.monitored is None:
             raise ServiceError(service.kind, "укажите состояние мониторинга")
+        if args.all_seasons:
+            seasons = sorted(s["seasonNumber"] for s in row.get("seasons", []) if s["seasonNumber"] > 0)
+            if not seasons:
+                raise ServiceError(service.kind, "у сериала нет обычных сезонов")
+            verb = "Включить" if args.monitored else "Выключить"
+            title = f"{verb} мониторинг в Sonarr · {series_label(row)}\nСезоны — " + ", ".join(map(str, seasons)) + "."
+            return await self.propose(actor, "media_action", args.model_dump(), title)
         if args.operation == "profile" and not args.profile_id:
             raise ServiceError(service.kind, "укажите профиль")
         if args.delete_files and args.operation != "delete":
@@ -500,6 +511,8 @@ class Operations:
     async def execute(self, actor, name, args):
         if name == "guided_download":
             return await self.acquisition.execute(m.AcquisitionPlan.model_validate(args))
+        if name == "guided_batch":
+            return await self.acquisition.execute_batch(m.AcquisitionBatch.model_validate(args).plans)
         if name == "scan_library":
             await self.jelly.scan()
         elif name == "playback":
@@ -547,7 +560,11 @@ class Operations:
             await service.write("PUT", "episode/monitor", json={"episodeIds": [p.episode_id], "monitored": p.monitored})
         elif p.operation in {"monitor", "profile"}:
             item = await service.update_item(p.target, p.monitored if p.operation == "monitor" else None,
-                                             p.profile_id if p.operation == "profile" else None, p.season)
+                                             p.profile_id if p.operation == "profile" else None, p.season,
+                                             all_seasons=p.all_seasons)
+            if p.all_seasons:
+                state = "включён" if p.monitored else "выключен"
+                return f"Мониторинг всех обычных сезонов {series_label(item)} {state}."
             return arr_view(item)
         elif p.operation in {"search", "missing"} and p.episode_id:
             return await service.command("EpisodeSearch", episodeIds=[p.episode_id])

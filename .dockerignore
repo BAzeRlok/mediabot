@@ -1,6 +1,6 @@
 **
 !Dockerfile
 !requirements.txt
-!agentarr_bot/
-!agentarr_bot/**
+!mediabot/
+!mediabot/**
 **/__pycache__

@@ -1,6 +1,7 @@
 import asyncio
 import html
 import re
+import time
 from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 from urllib.parse import parse_qs, urlsplit
@@ -26,6 +27,9 @@ DOWNLOAD_REPLY = re.compile(r"(?:(?:нужно|надо|хочу|давай|по
 SEASON = re.compile(r"\b(?:сезон\s+(\d{1,2})|(\d{1,2})\s+сезон)\b", re.I)
 MISSING_SEASONS = re.compile(r"(?:все\s+)?(?:остальные|оставшиеся|недостающие|пропущенные)\s+сезоны"
                              r"(?:\s+(?:сериала\s+)?(.+))?", re.I)
+MONITOR_SEASONS = re.compile(r"(?:пожалуйста[, ]+)?(включи|включите|включить|отключи|отключите|отключить|"
+                             r"выключи|выключите|выключить)\s+мониторинг\s+"
+                             r"(?:всех сезонов|для всех сезонов|во всех сезонах)(?:\s+(?:сериала\s+)?(.+))?", re.I)
 RESOLUTION = re.compile(r"\b(2160|1080|720|576|480)p?\b", re.I)
 FORMAT = {
     "MKV": r"(?<!\w)(?:mkv|matroska)(?!\w)", "MP4": r"(?<!\w)(?:mp4|m4v|mov)(?!\w)",
@@ -35,8 +39,11 @@ FORMAT = {
     "MPEG-2": r"(?<!\w)mpeg[ ._-]?2(?!\w)",
 }
 RU = r"(?<!\w)(?:rus|russian|рус(?:ский|ская|ское)?)(?!\w)"
-AUDIO_LINE = re.compile(r"(?:^|\n)\s*(?:аудио(?:дорожк[аи])?(?:\s*\d+)?|audio(?:\s*\d+)?|звук|озвучка|перевод|язык)"
+AUDIO_LINE = re.compile(r"(?:^|\n)\s*(?:аудио(?:дорожк[аи])?(?:\s*#?\s*\d+)?|audio(?:\s*#?\s*\d+)?|звук|озвучка|перевод|язык)"
                         r"\s*[:–—-]\s*([^\n]{1,250})", re.I)
+MEDIA_SECTION = re.compile(r"^[ \t]*(General|Общее|Video|Видео|Audio|Аудио|Text|Текст|Menu|Меню)"
+                           r"(?:[ \t]*#?[ \t]*\d+)?[ \t]*$", re.I | re.M)
+AUDIO_LANGUAGE = re.compile(r"^[ \t]*(?:Language|Язык)[ \t]*[:–—-][ \t]*([^\n]+)", re.I | re.M)
 SUBTITLES = r"(?:субтитр\w*|subtitles?|subs?)(?:\s*[:=–—-]?\s*)"
 ARCHIVE = re.compile(r"(?<!\w)(?:bdmv|video_ts|dvd[59]|iso|rar)(?!\w)", re.I)
 PACK = re.compile(r"(?:\bs(\d{1,2})\b|\b(?:сезон|season)\s*(\d{1,2})\b|\b(\d{1,2})\s+сезон\b)", re.I)
@@ -58,6 +65,8 @@ class Request:
     animated: bool = False
     soviet: bool = False
     missing_seasons: bool = False
+    monitor_seasons: bool | None = None
+    auto_seasons: bool = False
 
 
 @dataclass(frozen=True)
@@ -84,14 +93,21 @@ class SearchResult:
     text: str
     releases: tuple[ReleaseDetail, ...] = ()
     proposal: str | None = None
+    preferred: ReleaseOffer | None = None
 
 
 def request_from_text(text, force=False):
     text = " ".join(text.strip().split()).strip(" ?.!")
     if DOWNLOAD_REPLY.fullmatch(text):
         return None
+    auto = bool(re.search(r"\bавтоматически\b", text, re.I))
+    if auto and re.search(r"\b(?:остальные|оставшиеся|недостающие|пропущенные)\s+сезоны\b", text, re.I):
+        text = re.sub(r"\bавтоматически\b\s*", "", text, flags=re.I).strip()
+    monitor = MONITOR_SEASONS.fullmatch(text)
     prefix = PREFIX.match(text)
-    if prefix:
+    if monitor:
+        text = monitor[2] or ""
+    elif prefix:
         text = text[prefix.end():]
     elif not force:
         # Bare titles are accepted in the search menu and for names with no question or command.
@@ -118,7 +134,7 @@ def request_from_text(text, force=False):
         "movie" if animated else None)
     if kind_match:
         text = text[kind_match.end():]
-    if missing:
+    if missing or monitor:
         kind = "series"
     text = ANIMATED_SUFFIX.sub("", text)
     text = re.sub(r"\s+(?:с\s+русск\w*\s+(?:озвучкой|дорожкой|звуком)|на\s+русском(?:\s+языке)?)\b",
@@ -134,12 +150,13 @@ def request_from_text(text, force=False):
     if year:
         text = ANIMATED_SUFFIX.sub("", text[:year.start()])
     title = text.strip(" ,.!«»\"'")
-    if (not title and not missing) or len(title) > 180:
+    if (not title and not (missing or monitor)) or len(title) > 180:
         return None
     return Request(title, kind, int(year[1]) if year else None,
                    int(season[1] or season[2]) if season else None, root,
                    quality=f"{quality[1]}p" if quality else "", animated=animated, soviet=soviet,
-                   missing_seasons=bool(missing))
+                   missing_seasons=bool(missing), monitor_seasons=monitor[1].casefold().startswith("включ") if monitor else None,
+                   auto_seasons=bool(missing and auto))
 
 
 def refine(request, text, years=()):
@@ -219,6 +236,8 @@ def matching_release(row, media, kind, season):
         return False
     if kind == "series" and not season_pack(title, season):
         return False
+    if kind == "series" and media.get("id") and row.get("mappedSeriesId") == media["id"]:
+        return True
     padded = f" {words(title)} "
     for name in names(media):
         key = words(name)
@@ -241,10 +260,10 @@ def public_topic(row):
     if (indexer == "rutor" and parsed.netloc == "rutor.info" and not parsed.query
             and re.fullmatch(r"/torrent/\d{1,12}(?:/[A-Za-z0-9._%~-]+)?/?", parsed.path)):
         return "https://rutor.info" + parsed.path
-    if indexer == "rutracker" and parsed.netloc == "rutracker.net" and parsed.path == "/forum/viewtopic.php":
+    if indexer == "rutracker" and parsed.netloc in {"rutracker.net", "rutracker.org"} and parsed.path == "/forum/viewtopic.php":
         params = parse_qs(parsed.query)
         if set(params) == {"t"} and len(params["t"]) == 1 and re.fullmatch(r"\d{1,12}", params["t"][0]):
-            return "https://rutracker.net/forum/viewtopic.php?t=" + params["t"][0]
+            return f"https://{parsed.netloc}/forum/viewtopic.php?t=" + params["t"][0]
     return None
 
 
@@ -280,6 +299,10 @@ def release_metadata(row):
         tags = [tags]
     languages = [tag.get("name", "") if isinstance(tag, dict) else str(tag) for tag in tags]
     labelled = [re.split(SUBTITLES, line, maxsplit=1, flags=re.I)[0] for line in AUDIO_LINE.findall(release_notes)]
+    parts = MEDIA_SECTION.split(description)
+    for section, content in zip(parts[1::2], parts[2::2], strict=True):
+        if section.casefold() in {"audio", "аудио"}:
+            labelled.extend(AUDIO_LANGUAGE.findall(content))
     if any(value.casefold() in {"ru", "rus", "ru-ru"} or re.search(RU, value, re.I)
            for value in [*languages, *labelled]):
         audio = "по метаданным"
@@ -355,6 +378,7 @@ class Acquisition:
     def __init__(self, ops):
         self.ops = ops
         self.lock = asyncio.Lock()
+        self.sonarr_retry_at = 0.0
 
     async def lookup(self, request):
         kinds = [request.kind] if request.kind else ["series", "movie"]
@@ -445,6 +469,12 @@ class Acquisition:
         return profile
 
     async def propose(self, actor, request, kind, media):
+        result = await self.preview(actor, request, kind, media)
+        if result.preferred is None:
+            return result
+        return replace(result, proposal=await self.confirm(actor, result.preferred))
+
+    async def preview(self, actor, request, kind, media):
         if not (actor.telegram and actor.admin):
             raise ServiceError("Бот", "подтверждать загрузки может администратор")
         service = self.ops.arr[kind]
@@ -463,11 +493,25 @@ class Acquisition:
                     return SearchResult(f"Сезон {request.season} «{series_label(media)}» уже скачан.")
         available = {same_indexer(r["name"]) for r in indexers if r.get("enableInteractiveSearch") is True
                      and r.get("protocol") == "torrent"}
-        if not available:
-            raise ServiceError(service.kind, "нет торрентовых индексаторов для ручного поиска")
+        fallback_query = None
         if existing:
-            rows = await service.acquisition_releases(existing["id"], request.season)
+            if kind == "series" and self.ops.c.prowlarr.url:
+                rows = []
+                if available and time.monotonic() >= self.sonarr_retry_at:
+                    try:
+                        rows = await service.acquisition_releases(existing["id"], request.season)
+                    except ServiceError:
+                        self.sonarr_retry_at = time.monotonic() + 120
+                if not rows:
+                    fallback_query = f'{media["title"]} S{request.season:02d}'
+                    rows = await self.ops.prowlarr.search(fallback_query)
+            else:
+                if not available:
+                    raise ServiceError(service.kind, "нет торрентовых индексаторов для поиска")
+                rows = await service.acquisition_releases(existing["id"], request.season)
         else:
+            if not available:
+                raise ServiceError(service.kind, "нет торрентовых индексаторов для поиска")
             # Search configured indexers before creating anything in Radarr or Sonarr.
             search_title = media["title"]
             term = search_title
@@ -482,10 +526,13 @@ class Acquisition:
         prefs = await self.ops.db.preferences(actor.key)
         minimum = max(1, prefs.get("min_seeds") or 0)
         maximum = prefs.get("max_movie_gib") if kind == "movie" else None
+        fallback_client = await self.ops.prowlarr.torrent_client_available() if fallback_query and rows else True
         for row in rows:
-            if (not row.get("indexer") or same_indexer(row["indexer"]) not in available
+            if (not row.get("indexer") or (not fallback_query and same_indexer(row["indexer"]) not in available)
+                    or (fallback_query and not row.get("indexerId"))
                     or not row.get("guid") or not row.get("size") or row.get("protocol") != "torrent"
-                    or not matching_release(row, media, kind, request.season)):
+                    or not (matching_release(row, media, kind, request.season)
+                            or existing and matching_release(row, existing, kind, request.season))):
                 continue
             eligible.append(row)
         missing = [(row, address) for row in eligible if not disc_or_archive(row)
@@ -498,7 +545,9 @@ class Acquisition:
         checked = []
         for row in eligible:
             proof = release_metadata(row)
-            if disc_or_archive(row):
+            if not fallback_client:
+                excluded = "В Prowlarr не настроен клиент для торрентов"
+            elif disc_or_archive(row):
                 excluded = "Архив или образ диска"
             elif (row.get("seeders") or 0) < minimum:
                 excluded = f"Нужно не меньше {minimum} сидов"
@@ -515,7 +564,8 @@ class Acquisition:
                   if proof[0] == "по метаданным" and profile_quality_rejection(row)]
         picks = approved or manual
         if not picks:
-            details = tuple(release_detail(row, proof, excluded, False, service.kind) for row, proof, excluded in checked)
+            source = "Prowlarr" if fallback_query else service.kind
+            details = tuple(release_detail(row, proof, excluded, False, source) for row, proof, excluded in checked)
             if verified and existing:
                 profile = self.profile(request, profiles, existing, "")
                 row, (_, video, quality) = verified[0]
@@ -524,8 +574,13 @@ class Acquisition:
                 return SearchResult(f"«{series_label(media)}» · {quality} · {video} · русская озвучка.\n"
                                     f"{service.kind} отклонил релиз в профиле {profile['name']}: {reason}.", details)
             reach = f" в {request.quality}" if request.quality else ""
-            return SearchResult(f"Для «{series_label(media)}»{reach} нет подходящей раздачи с русской озвучкой "
-                                "и форматом для Jellyfin.", details)
+            season = f" · сезон {request.season}" if request.season is not None else ""
+            note = ""
+            if fallback_query:
+                note = ("\nДополнительно проверил Prowlarr." if fallback_client else
+                        "\nВ Prowlarr не настроен клиент для торрентов.")
+            return SearchResult(f"«{series_label(media)}»{season}\nНет подходящей раздачи{reach} с русской озвучкой "
+                                f"и форматом для Jellyfin.{note}", details)
         quality_rank = {"1080p": 5, "720p": 4, "2160p": 3, "576p": 2, "480p": 2, "SD": 1}
         preferences = [term.casefold() for term in prefs.get("preferred") or []]
         best, best_proof = max(picks, key=lambda pick: (
@@ -544,7 +599,9 @@ class Acquisition:
             season = f" · сезон {request.season}" if request.season is not None else ""
             manual_quality = bool(profile_quality_rejection(row)) or (not existing and audio == "по метаданным")
             note = ""
-            if manual_quality:
+            if fallback_query:
+                note = "Загрузка через Prowlarr. Может потребоваться ручной импорт в Sonarr.\n"
+            elif manual_quality:
                 note = (f"Ручная загрузка · {service.kind} отклонил качество в профиле.\n" if existing else
                         f"Ручная загрузка возможна, если {service.kind} отклонит только качество.\n")
                 note += "Если автоимпорт отклонит файл, потребуется ручной импорт.\n"
@@ -554,7 +611,9 @@ class Acquisition:
             plan = m.AcquisitionPlan(kind=kind, external_id=external, root_id=root["id"], root_path=root["path"],
                                      profile_id=profile["id"], season=request.season, item_id=existing["id"] if existing else None,
                                      release_guid=row["guid"], indexer=row["indexer"], release_title=row["title"], size=row["size"],
-                                     manual_quality=manual_quality, release_topic=public_topic(row) if manual_quality else None)
+                                     manual_quality=manual_quality, release_topic=public_topic(row) if manual_quality else None,
+                                     prowlarr_indexer_id=row.get("indexerId") if fallback_query else None,
+                                     prowlarr_query=fallback_query)
             return ReleaseOffer(title, plan)
 
         preferred = make_offer(best, best_proof)
@@ -565,9 +624,48 @@ class Acquisition:
                     offers[id(row)] = make_offer(row, proof)
                 except ServiceError:
                     continue
-        details = tuple(release_detail(row, proof, excluded, row is best, service.kind, offers.get(id(row)))
+        source = "Prowlarr" if fallback_query else service.kind
+        details = tuple(release_detail(row, proof, excluded, row is best, source, offers.get(id(row)))
                         for row, proof, excluded in sorted(checked, key=lambda item: item[0] is not best))
-        return SearchResult(preferred.text, details, await self.confirm(actor, preferred))
+        return SearchResult(preferred.text, details, preferred=preferred)
+
+    async def preview_seasons(self, actor, request, media, seasons):
+        slots = asyncio.Semaphore(2)
+
+        async def preview_one(season):
+            async with slots:
+                try:
+                    result = await self.preview(actor, replace(request, season=season), "series", media)
+                except ServiceError as exc:
+                    return season, None, str(exc)
+                release = result.releases[0] if result.preferred else None
+                return season, release, result.text
+
+        first, *rest = seasons
+        # Try Sonarr first. If it times out, the rest can go directly to Prowlarr.
+        head = await preview_one(first)
+        return [head, *await asyncio.gather(*(preview_one(season) for season in rest))]
+
+    async def execute_batch(self, plans):
+        first = plans[0]
+        seasons = {plan.season for plan in plans}
+        if None in seasons or len(seasons) != len(plans) or any(
+                plan.kind != "series" or plan.external_id != first.external_id or plan.root_id != first.root_id
+                or plan.root_path != first.root_path for plan in plans):
+            raise ServiceError("Sonarr", "пакет должен содержать разные сезоны одного сериала и каталога")
+        roots = await self.ops.arr["series"].roots()
+        root = next((item for item in roots if item["id"] == first.root_id and item["path"] == first.root_path), None)
+        free = root.get("freeSpace") if root else None
+        if isinstance(free, int) and free < sum(plan.size for plan in plans):
+            raise ServiceError("Sonarr", "на диске недостаточно места для всех выбранных сезонов")
+        outcome = []
+        for plan in plans:
+            try:
+                message = await self.execute(plan)
+            except ServiceError as exc:
+                message = str(exc)
+            outcome.append(f"Сезон {plan.season} — {message}")
+        return "\n".join(outcome)
 
     async def confirm(self, actor, offer):
         result = await self.ops.propose(actor, "guided_download", offer.plan.model_dump(), offer.text)
@@ -589,6 +687,11 @@ class Acquisition:
                 raise ServiceError(service.kind, "состояние каталога изменилось. Повторите поиск")
             if existing and plan.kind == "movie" and existing.get("hasFile"):
                 raise ServiceError(service.kind, "файл уже импортирован")
+            if existing and plan.season is not None and plan.kind == "series":
+                stats = next((s.get("statistics") or {} for s in existing.get("seasons") or []
+                              if s["seasonNumber"] == plan.season), {})
+                if stats.get("totalEpisodeCount") and stats.get("episodeFileCount") == stats["totalEpisodeCount"]:
+                    return "Уже скачан."
             if existing and (existing.get("qualityProfileId") != plan.profile_id or
                              not PurePosixPath(existing.get("path") or "/").is_relative_to(plan.root_path)):
                 raise ServiceError(service.kind, "расположение или профиль изменились. Повторите поиск")
@@ -597,6 +700,8 @@ class Acquisition:
                                              monitored=False, season=plan.season)
             if not PurePosixPath(existing.get("path") or "/").is_relative_to(plan.root_path):
                 raise ServiceError(service.kind, "путь записи отличается от согласованной папки")
+            if plan.prowlarr_query and plan.prowlarr_indexer_id:
+                return await self.execute_prowlarr(plan, existing)
             added = "Позиция добавлена без автопоиска. " if plan.item_id is None else ""
             try:
                 rows = await service.acquisition_releases(existing["id"], plan.season)
@@ -627,3 +732,18 @@ class Acquisition:
                 raise ServiceError(service.kind, added + "Отправка релиза не подтверждена сервисом. Проверьте очередь",
                                    exc.status) from None
             return f"Релиз отправлен в очередь. Импорт в {existing.get('path') or plan.root_path}."
+
+    async def execute_prowlarr(self, plan, series):
+        service = self.ops.prowlarr
+        if not await service.torrent_client_available():
+            raise ServiceError("Prowlarr", "клиент для торрентов недоступен")
+        rows = await service.search(plan.prowlarr_query)
+        if not any(row.get("guid") == plan.release_guid and row.get("indexerId") == plan.prowlarr_indexer_id
+                   and same_indexer(row.get("indexer") or "") == same_indexer(plan.indexer)
+                   and row.get("title") == plan.release_title and row.get("size") == plan.size
+                   and row.get("protocol") == "torrent" and not rejected(row) and not disc_or_archive(row)
+                   and (row.get("seeders") or 0) > 0 and matching_release(row, series, "series", plan.season)
+                   for row in rows):
+            raise ServiceError("Prowlarr", "подтверждённая раздача изменилась или недоступна")
+        await service.grab(plan.prowlarr_indexer_id, plan.release_guid)
+        return "Отправлен через Prowlarr. Может потребоваться ручной импорт."

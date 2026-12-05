@@ -106,7 +106,8 @@ class Arr(API):
     async def acquisition_releases(self, target, season):
         if self.entity == "movie":
             return await self.releases(target)
-        return await self.get("release", seriesId=target, seasonNumber=season)
+        return await self.request("GET", "/api/v3/release", params={"seriesId": target, "seasonNumber": season},
+                                  retry=False, timeout=httpx.Timeout(15, connect=5, pool=5))
 
     async def command(self, name, **fields):
         result = await self.write("POST", "command", json={"name": name, **fields})
@@ -143,7 +144,7 @@ class Arr(API):
             fields["addOptions"]["monitor"] = "skip"
         return await self.write("POST", self.entity, json=fields)
 
-    async def update_item(self, item_id, monitored=None, profile=None, season=None):
+    async def update_item(self, item_id, monitored=None, profile=None, season=None, *, all_seasons=False):
         item = await self.item(item_id)
         if profile is not None:
             if not any(row["id"] == profile for row in await self.profiles()):
@@ -152,6 +153,10 @@ class Arr(API):
         if monitored is not None:
             if season is None:
                 item["monitored"] = monitored
+                if all_seasons:
+                    for target in item.get("seasons", []):
+                        if target["seasonNumber"] > 0:
+                            target["monitored"] = monitored
             else:
                 target = next((row for row in item.get("seasons", []) if row["seasonNumber"] == season), None)
                 if target is None:

@@ -10,20 +10,20 @@ from unittest.mock import AsyncMock
 import httpx
 from pydantic import ValidationError
 
-from agentarr_bot import files, models as m
-from agentarr_bot.assistant import Assistant, Redactor
-from agentarr_bot.clients.http import API, ServiceError
-from agentarr_bot.clients.prowlarr import filter_releases
-from agentarr_bot.config import Endpoint, Settings
-from agentarr_bot.db import Database
-from agentarr_bot.home import create_app
-from agentarr_bot.notifications import Notifications, quiet
-from agentarr_bot.operations import Actor, Operations
-from agentarr_bot.security import RateLimit, magnet_link, torrent_file
-from agentarr_bot.telegram_ui import disk_overview, disk_size, history_preview, render
-from agentarr_bot.tracking import update_tracking
-from agentarr_bot.views import arr_view
-from agentarr_bot.voice import ffmpeg, read_event, transcribe, write_event
+from mediabot import files, models as m
+from mediabot.assistant import Assistant, Redactor
+from mediabot.clients.http import API, ServiceError
+from mediabot.clients.prowlarr import filter_releases
+from mediabot.config import Endpoint, Settings
+from mediabot.db import Database
+from mediabot.home import create_app
+from mediabot.notifications import Notifications, quiet
+from mediabot.operations import Actor, Operations
+from mediabot.security import RateLimit, magnet_link, torrent_file
+from mediabot.telegram_ui import disk_overview, disk_size, history_preview, render
+from mediabot.tracking import update_tracking
+from mediabot.views import arr_view
+from mediabot.voice import ffmpeg, read_event, transcribe, write_event
 
 
 class Harness(unittest.IsolatedAsyncioTestCase):

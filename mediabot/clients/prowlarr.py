@@ -81,5 +81,9 @@ class Prowlarr(API):
     async def search(self, query):
         return await self.get("search", query=query, type="search", limit=100)
 
+    async def torrent_client_available(self):
+        return any(client.get("enable") and client.get("protocol") == "torrent"
+                   for client in await self.get("downloadclient"))
+
     async def grab(self, indexer_id, guid):
         return await self.request("POST", "/api/v1/search", json={"indexerId": indexer_id, "guid": guid})
