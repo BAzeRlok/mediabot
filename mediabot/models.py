@@ -152,6 +152,7 @@ class Scan(Model):
 
 class Preferences(Model):
     preferred: list[Short] | None = Field(default=None, max_length=15)
+    preferred_voiceovers: list[Short] | None = Field(default=None, max_length=15)
     preferred_groups: list[Short] | None = Field(default=None, max_length=15)
     avoid_groups: list[Short] | None = Field(default=None, max_length=15)
     favorite_genres: list[Short] | None = Field(default=None, max_length=15)

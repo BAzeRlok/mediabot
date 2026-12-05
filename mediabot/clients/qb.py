@@ -69,6 +69,9 @@ class QBittorrent(API):
     async def transfer(self):
         return await self.api("transfer/info")
 
+    async def rename(self, hash_, name):
+        await self.api("torrents/rename", method="POST", raw=True, data={"hash": hash_, "name": name})
+
     async def act(self, action, hash_, **params):
         fixed = {
             "force": "setForceStart", "recheck": "recheck", "delete": "delete",

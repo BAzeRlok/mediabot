@@ -1,6 +1,7 @@
 import re
 
 from .http import API, ServiceError
+from ..voiceovers import identify_voiceovers, title_voiceovers, voiceover_rank
 
 
 IMPORT_CATEGORY = {"series": "sonarr", "movie": "radarr"}
@@ -16,9 +17,7 @@ KEYS = {
                   "Remux": r"remux"},
     "язык": {"русский": r"(?<!\w)(?:rus|russian|рус(?:ский)?)(?!\w)",
              "английский": r"(?<!\w)(?:eng|english|англ)(?!\w)"},
-    "озвучка": {"дубляж": r"(?<!\w)(?:dub|дубляж|дублированный)(?!\w)",
-                "LostFilm": r"lost[ ._-]?film", "Кубик в кубе": r"кубик[ ._-]+в[ ._-]+кубе",
-                "NewStudio": r"new[ ._-]?studio", "Кураж-Бамбей": r"кураж[ ._-]+бамбей"},
+    "озвучка": {"дубляж": r"(?<!\w)(?:dub|дубляж|дублированный)(?!\w)"},
 }
 
 
@@ -26,6 +25,7 @@ def describe_release(row):
     title = row.get("title") or ""
     markers = {key: [k for k, regex in options.items() if re.search(regex, title, re.I)]
                for key, options in KEYS.items()}
+    markers["озвучка"].extend(title_voiceovers(title))
     result = {
         "название": title, "байты": row.get("size"), "индексатор": row.get("indexer"),
         "раздают": row.get("seeders"), "принимают": row.get("leechers"),
@@ -45,7 +45,9 @@ def describe_release(row):
 
 def filter_releases(rows, filters, prefs):
     result = []
-    terms = [getattr(filters, key, None) for key in ("resolution", "codec", "language", "audio", "video", "source")]
+    terms = [getattr(filters, key, None) for key in ("resolution", "codec", "language", "video", "source")]
+    requested_voices = identify_voiceovers(filters.audio) if filters.audio else ()
+    priority = prefs.get("preferred_voiceovers") or []
     for index, row in enumerate(rows):
         view = describe_release(row)
         title = view["название"].casefold()
@@ -60,6 +62,10 @@ def filter_releases(rows, filters, prefs):
             continue
         if any(term and term.casefold() not in combined for term in terms):
             continue
+        voices = view.get("озвучка_по_названию", [])
+        if filters.audio and (not all(voice in voices for voice in requested_voices) if requested_voices
+                              else filters.audio.casefold() not in combined):
+            continue
         group = (row.get("releaseGroup") or "").casefold()
         if group and group in {x.casefold() for x in prefs.get("avoid_groups", [])}:
             continue
@@ -73,7 +79,7 @@ def filter_releases(rows, filters, prefs):
         seeds = row.get("seeders") or 0
         order = (seeds, score, -index) if filters.sort == "seeders" else (
             not bool(row.get("rejected")), score, row.get("customFormatScore") or 0, -index, seeds)
-        result.append((order, row, view))
+        result.append(((voiceover_rank(priority, voices), *order), row, view))
     return [(row, view) for _, row, view in sorted(result, reverse=True, key=lambda x: x[0])]
 
 

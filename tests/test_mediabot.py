@@ -6,7 +6,9 @@ from unittest.mock import AsyncMock, call
 
 import httpx
 
-from mediabot.acquisition import UNKNOWN_QUALITY, SearchResult, evidence, public_topic, refine, request_from_text, season_pack
+from mediabot import models as m
+from mediabot.acquisition import (UNKNOWN_QUALITY, SearchResult, evidence, public_topic, refine, release_metadata,
+                                  request_from_text, season_pack)
 from mediabot.assistant import Assistant
 from mediabot.clients.http import ServiceError
 from mediabot.config import Endpoint
@@ -418,6 +420,61 @@ class GuidedDownloadTests(Harness):
                          ("по метаданным", "MKV / H.264", "1080p"))
         self.assertIsNone(evidence(row | {"description": "General\nFormat : MKV\nAudio #1\nLanguage : English\n"
                                                         "Text #1\nLanguage : Russian"}))
+        proof = release_metadata(row | {"title": row["title"] + " | RHS, TV Shows",
+                                        "description": "Aудио#1: Russian: AC3 | Дубляж ТВ-3, НТВ |"})
+        self.assertEqual(proof.voiceovers, ("ТВ-3", "НТВ"))
+        self.assertEqual(proof.named_voiceovers, ("Red Head Sound", "TVShows"))
+        self.assertIsNone(evidence(row | {"title": row["title"] + " | субтитры RHS",
+                                        "description": "Аудио: English\nСубтитры: Russian, RHS"}))
+
+    async def test_ordered_voiceovers_are_saved_and_used_in_guided_search(self):
+        ops, actor = await self.set_up_download(existing=True)
+        await self.tg.handle_callback(None, actor, "s:edit:preferred_voiceovers")
+        await self.tg.process_text(None, actor, "RHS, ТВ3, TV Shows")
+        names = ["Red Head Sound", "ТВ-3", "TVShows"]
+        self.assertEqual((await ops.db.preferences(actor.key))["preferred_voiceovers"], names)
+        self.release.update(title="Царевна-лягушка (1954) 1080p H.264 MKV TVShows")
+        self.other_releases = [
+            self.release | {"title": "Царевна-лягушка (1954) 720p H.264 MKV RHS", "arr_guid": "rhs"},
+            self.release | {"title": "Царевна-лягушка (1954) 1080p H.264 MKV ТВ-3", "arr_guid": "tv3"},
+        ]
+        await self.tg.process_text(None, actor, "Царевна лягушка 1954")
+        draft = self.tg.guides[actor.key]
+        self.assertIn("Русская озвучка — по названию релиза · Red Head Sound", draft.offer)
+        self.assertEqual([release.audio.rsplit(" · ", 1)[-1] for release in draft.releases], names)
+        self.other_releases[0]["seeders"] = 0
+        updated = await ops.acquisition.preview(actor, draft.request, "movie", self.movie)
+        self.assertIn("Русская озвучка — по названию релиза · ТВ-3", updated.text)
+        self.assertEqual(self.writes, [])
+
+    async def test_prowlarr_renames_only_new_torrent_with_sonarr_verified_series_and_season(self):
+        ops, _ = await self.set_up_download()
+        media = {"id": 132, "tvdbId": 77398, "title": "The X-Files", "year": 1993}
+        old = "Секретные материалы / The X-Files [S11] (2018) WEBRip 720p-Jaskier"
+        new = "The X-Files S11 WEBRip 720p-Jaskier"
+        ops.arr["series"].get = AsyncMock(side_effect=[{}, {"series": media, "parsedEpisodeInfo": {"seasonNumber": 11}}])
+        ops.prowlarr.import_client = AsyncMock(return_value=4)
+        ops.prowlarr.grab = AsyncMock()
+        ops.prowlarr.search = AsyncMock(return_value=[{"guid": "guid", "indexerId": 8, "title": old, "size": 1,
+                                                       "indexer": "Tracker", "protocol": "torrent", "seeders": 1}])
+        queued = {"name": old, "category": "sonarr", "hash": "old-hash"}
+        ops.qb.list = AsyncMock(side_effect=[[queued], [queued, queued | {"hash": "new-hash"}]])
+        ops.qb.rename = AsyncMock()
+        plan = m.AcquisitionPlan(kind="series", external_id=77398, root_id=1, root_path="/tv", profile_id=1,
+                                 season=11, item_id=132, release_guid="guid", indexer="Tracker", release_title=old,
+                                 size=1, prowlarr_indexer_id=8, prowlarr_query="The X-Files S11")
+
+        result = await ops.acquisition.execute_prowlarr(plan, media)
+        self.assertIn("Имя в очереди приведено к названию Sonarr", result)
+        self.assertEqual(ops.arr["series"].get.await_args_list, [call("parse", title=old), call("parse", title=new)])
+        ops.prowlarr.grab.assert_awaited_once_with(8, "guid", client_id=4)
+        ops.qb.rename.assert_awaited_once_with("new-hash", new)
+
+        ops.arr["series"].get.side_effect = [{}, {"series": media, "parsedEpisodeInfo": {"seasonNumber": 10}}]
+        ops.qb.rename.reset_mock()
+        result = await ops.acquisition.execute_prowlarr(plan, media)
+        self.assertIn("Проверьте сопоставление", result)
+        ops.qb.rename.assert_not_awaited()
 
     async def test_unseeded_1080p_is_selectable_but_excluded_from_automatic_picks(self):
         ops, actor = await self.set_up_download()

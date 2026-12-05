@@ -815,6 +815,11 @@ class Telegram:
             return await self.display(msg, "Проверьте значение. " + OPTIONS[field][1],
                                       keys([[button("‹ Назад", "s:" + settings_parent(field))]]))
         await self.ops.db.update_preferences(actor.key, values)
+        if field == "preferred_voiceovers":
+            draft = self.guides.get(actor.key)
+            if draft and draft.proposal and draft.request.monitor_seasons is None:
+                draft.offer_expires = 0
+                await self.ops.db.cancel(actor.key, draft.proposal)
         return await self.settings(msg, actor, settings_parent(field))
 
     async def notifications(self, msg, actor, toggle=None):
