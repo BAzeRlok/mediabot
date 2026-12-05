@@ -87,6 +87,7 @@ class SearchDraft:
     version_cards: VersionCards = field(default_factory=VersionCards)
     missing_seasons: tuple[int, ...] = ()
     searching_all: bool = False
+    can_redownload: bool = False
 
 
 class Guard(BaseMiddleware):
@@ -335,6 +336,7 @@ class Telegram:
         draft.proposal = result.proposal
         draft.offer = result.text
         draft.releases = result.releases
+        draft.can_redownload = result.can_redownload
         draft.offer_expires = time.monotonic() + self.ops.c.confirmation_seconds
         return await self.show_search_result(msg, actor, draft, with_poster=True)
 
@@ -517,6 +519,8 @@ class Telegram:
             rows.append([button(label_, "c:" + draft.proposal), button("Отмена", "x:" + draft.proposal)])
         if draft.releases:
             rows.append([self.option(actor, f"Релизы · {len(draft.releases)}", "guided-releases", (draft, 0))])
+        if draft.can_redownload:
+            rows.append([self.option(actor, "Скачать заново", "guided-redownload", (draft, None))])
         markup = keys(rows) if rows else None
         if with_poster:
             return await self.show_selected(msg, actor, draft, draft.offer, markup)
@@ -683,7 +687,8 @@ class Telegram:
 
     async def ui(self, msg, actor, token):
         action, value = self.ops.resolve(actor, "ui", token)
-        if action in {"guided-choice", "guided-season", "guided-releases", "guided-result", "guided-release", "guided-auto"}:
+        if action in {"guided-choice", "guided-season", "guided-releases", "guided-result", "guided-release",
+                      "guided-auto", "guided-redownload"}:
             draft, selected = value
             if self.guides.get(actor.key) is not draft or draft.expires < time.monotonic():
                 raise ServiceError("Поиск", "выбор устарел. Повторите запрос")
@@ -699,7 +704,9 @@ class Telegram:
                 return await self.choose_release(msg, actor, draft, selected)
             if action == "guided-auto":
                 return await self.find_all_seasons(msg, actor, draft)
-            return await self.guided(msg, actor, replace(draft.request, season=selected), draft.selected)
+            if action == "guided-redownload":
+                return await self.guided(msg, actor, replace(draft.request, redownload=True), draft.selected)
+            return await self.guided(msg, actor, replace(draft.request, season=selected, redownload=False), draft.selected)
         if action == "query":
             return await self.query(msg, actor, value)
         if action == "poster":
@@ -944,7 +951,8 @@ class Telegram:
         if draft and draft.missing_seasons and answer in {"авто", "автоматически", "подбери все"}:
             return await self.find_all_seasons(msg, actor, draft)
         if draft and (draft.request.missing_seasons or draft.request.seasons) and draft.selected and answer in {"вручную", "ручной режим"}:
-            request = replace(draft.request, season=None, seasons=(), missing_seasons=True, auto_seasons=False)
+            request = replace(draft.request, season=None, seasons=(), missing_seasons=True, auto_seasons=False,
+                              redownload=False)
             return await self.guided(msg, actor, request, draft.selected)
         if POSTER_REPLY.fullmatch(answer):
             if not draft:

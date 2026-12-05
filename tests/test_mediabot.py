@@ -447,14 +447,14 @@ class GuidedDownloadTests(Harness):
         self.assertIn("Русская озвучка — по названию релиза · ТВ-3", updated.text)
         self.assertEqual(self.writes, [])
 
-    async def test_voiceover_list_keeps_input_open_and_accepts_jasker(self):
+    async def test_voiceover_list_keeps_input_open_for_corrected_name(self):
         ops, actor = await self.set_up_download()
         await ops.db.update_preferences(actor.key, {"preferred_voiceovers": ["НТВ"]})
         await self.tg.handle_callback(None, actor, "s:edit:preferred_voiceovers")
         markup = self.tg.display.await_args.args[2]
         self.assertEqual(markup.inline_keyboard[0][0].text, "Доступные озвучки")
-        await self.tg.process_text(None, actor, "RHS, Jaskr")
-        self.assertIn("Не удалось распознать «Jaskr».", self.tg.display.await_args.args[1])
+        await self.tg.process_text(None, actor, "RHS, Кубик в кубе, ТВ3, TVShows, Jasker, Lostfilm")
+        self.assertIn("Не удалось распознать «Jasker».", self.tg.display.await_args.args[1])
         self.assertEqual((await ops.db.preferences(actor.key))["preferred_voiceovers"], ["НТВ"])
 
         await self.tg.process_text(None, actor, "Какие доступны")
@@ -462,7 +462,7 @@ class GuidedDownloadTests(Harness):
         self.assertTrue(text.startswith("Доступные озвучки"))
         for title in ("Red Head Sound", "Кубик в Кубе", "ТВ-3", "TVShows", "Jaskier", "LostFilm"):
             self.assertIn(title, text)
-        await self.tg.process_text(None, actor, "RHS, Кубик в кубе, ТВ3, TVShows, Jasker, Lostfilm")
+        await self.tg.process_text(None, actor, "RHS, Кубик в кубе, ТВ3, TVShows, Jaskier, Lostfilm")
         expected = ["Red Head Sound", "Кубик в Кубе", "ТВ-3", "TVShows", "Jaskier", "LostFilm"]
         self.assertEqual((await ops.db.preferences(actor.key))["preferred_voiceovers"], expected)
         text, markup = self.tg.display.await_args.args[1:]
@@ -546,6 +546,50 @@ class GuidedDownloadTests(Harness):
         ops.prowlarr.search.return_value = [active, inactive | {"seeders": 1}]
         general = await ops.acquisition.preview(actor, replace(exact, quality=""), "series", series)
         self.assertEqual(general.preferred.plan.release_guid, "inactive")
+
+    async def test_completed_season_can_be_downloaded_again_after_confirmation(self):
+        ops, actor = await self.set_up_download()
+        ops.c = replace(ops.c, qb_url="http://qb")
+        sonarr = ops.arr["series"]
+        series = {"id": 132, "tvdbId": 77398, "title": "The X-Files", "year": 1993, "path": "/tv/The X-Files",
+                  "qualityProfileId": 7, "seasons": [{"seasonNumber": 11, "statistics":
+                  {"totalEpisodeCount": 10, "episodeFileCount": 10}}]}
+        sonarr.collection = AsyncMock(return_value=[series])
+        sonarr.lookup = AsyncMock(return_value=[series])
+        sonarr.roots = AsyncMock(return_value=[{"id": 7, "path": "/tv", "freeSpace": 10**12}])
+        sonarr.profiles = AsyncMock(return_value=[{"id": 7, "name": "Custom"}])
+        sonarr.get = AsyncMock(return_value=[{"name": "Tracker", "enableInteractiveSearch": True, "protocol": "torrent"}])
+        sonarr.acquisition_releases = AsyncMock()
+        sonarr.write = AsyncMock()
+        ops.prowlarr.import_client = AsyncMock(return_value=4)
+        ops.prowlarr.grab = AsyncMock()
+        current = {"title": "The X-Files S11 720p H.264 MKV RUS", "guid": "current", "indexer": "Tracker",
+                   "indexerId": 8, "size": 1_000_000_000, "protocol": "torrent", "seeders": 5}
+        alternative = current | {"title": "The X-Files S11 1080p H.264 MKV RUS", "guid": "alternate"}
+        ops.prowlarr.search = AsyncMock(return_value=[current, alternative])
+        ops.qb.list = AsyncMock(return_value=[{"name": current["title"], "hash": "existing-hash", "category": "sonarr"}])
+
+        await self.tg.process_text(None, actor, "Секретные материалы 11 сезон")
+        text, markup = self.tg.display.await_args.args[1:]
+        self.assertIn("уже скачан.", text)
+        self.assertEqual(markup.inline_keyboard[0][0].text, "Скачать заново")
+        ops.prowlarr.search.assert_not_awaited()
+
+        await self.tg.handle_callback(None, actor, markup.inline_keyboard[0][0].callback_data)
+        text, markup = self.tg.display.await_args.args[1:]
+        self.assertIn("Повторная загрузка", text)
+        self.assertIn("1080p", text)
+        draft = self.tg.guides[actor.key]
+        self.assertEqual(draft.releases[1].status, "Раздача уже есть в qBittorrent")
+        self.assertIsNone(draft.releases[1].offer)
+        self.assertTrue(draft.releases[0].offer.plan.redownload)
+        ops.prowlarr.grab.assert_not_awaited()
+        normal_plan = draft.releases[0].offer.plan.model_copy(update={"redownload": False})
+        self.assertEqual(await ops.acquisition.execute(normal_plan), "Уже скачан.")
+        await ops.approve(actor, markup.inline_keyboard[0][0].callback_data.removeprefix("c:"))
+        ops.prowlarr.grab.assert_awaited_once_with(8, "alternate", client_id=4)
+        sonarr.acquisition_releases.assert_not_awaited()
+        sonarr.write.assert_not_awaited()
 
     async def test_movie_fallback_sends_to_explicit_radarr_client(self):
         ops, actor = await self.set_up_download(existing=True)

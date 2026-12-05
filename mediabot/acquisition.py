@@ -77,6 +77,7 @@ class Request:
     monitor_seasons: bool | None = None
     auto_seasons: bool = False
     seasons: tuple[int, ...] = ()
+    redownload: bool = False
 
 
 @dataclass(frozen=True)
@@ -121,6 +122,7 @@ class SearchResult:
     releases: tuple[ReleaseDetail, ...] = ()
     proposal: str | None = None
     preferred: ReleaseOffer | None = None
+    can_redownload: bool = False
 
 
 def request_from_text(text, force=False):
@@ -223,9 +225,11 @@ def refine(request, text, years=()):
             return replace(request, year=1900 + short)
     season = SEASON.fullmatch(text)
     if season:
-        return replace(request, season=int(season[1] or season[2]))
+        number = int(season[1] or season[2])
+        return replace(request, season=number, redownload=request.redownload and number == request.season)
     if request.kind == "series" and re.fullmatch(r"[1-9]\d?", text):
-        return replace(request, season=int(text))
+        number = int(text)
+        return replace(request, season=number, redownload=request.redownload and number == request.season)
     profile = re.search(r"\bпрофиль\s+(?:используй\s+)?([\w .+/-]{1,40})$", text, re.I)
     if profile:
         value = profile[1].strip()
@@ -267,6 +271,13 @@ def same_indexer(value):
 def season_pack(title, season):
     found = {int(next(group for group in match.groups() if group)) for match in PACK.finditer(title)}
     return found == {season} and not EPISODE.search(title) and not MULTISEASON.search(title)
+
+
+def season_complete(series, season):
+    stats = next((row.get("statistics") or {} for row in series.get("seasons") or []
+                  if row["seasonNumber"] == season), {})
+    total = stats.get("totalEpisodeCount")
+    return bool(total and total == stats.get("episodeFileCount"))
 
 
 def matching_release(row, media, kind, season):
@@ -549,14 +560,13 @@ class Acquisition:
             service.collection(), service.roots(), service.profiles(), service.get("indexer"))
         existing = next((r for r in collection if r.get(service.external) == external), None)
         root = self.destination(request, kind, media, roots, existing)
+        if request.redownload and (kind != "series" or existing is None or request.season is None):
+            raise ServiceError("Sonarr", "выберите сезон уже добавленного сериала")
         if existing:
             if kind == "movie" and existing.get("hasFile"):
                 return SearchResult(f"«{series_label(media)}» уже есть в {existing['path']}.")
-            if kind == "series":
-                stats = next((s.get("statistics") or {} for s in existing.get("seasons") or []
-                              if s["seasonNumber"] == request.season), {})
-                if stats.get("totalEpisodeCount") and stats.get("episodeFileCount") == stats["totalEpisodeCount"]:
-                    return SearchResult(f"Сезон {request.season} «{series_label(media)}» уже скачан.")
+            if kind == "series" and not request.redownload and season_complete(existing, request.season):
+                return SearchResult(f"Сезон {request.season} «{series_label(media)}» уже скачан.", can_redownload=True)
         available = {same_indexer(r["name"]) for r in indexers if r.get("enableInteractiveSearch") is True
                      and r.get("protocol") == "torrent"}
         term = media["title"]
@@ -564,8 +574,10 @@ class Acquisition:
             term += f" S{request.season:02d}"
         elif media.get("year"):
             term += f" {media['year']}"
-        fallback_query = None
-        if existing:
+        fallback_query = term if request.redownload and self.ops.c.prowlarr.url else None
+        if fallback_query:
+            rows = await self.ops.prowlarr.search(fallback_query)
+        elif existing:
             if self.ops.c.prowlarr.url:
                 rows = []
                 if available and (kind == "movie" or time.monotonic() >= self.sonarr_retry_at):
@@ -599,6 +611,14 @@ class Acquisition:
                 await self.ops.prowlarr.import_client(kind)
             except ServiceError as exc:
                 client_error = str(exc)
+        queued_hashes, queued_titles = set(), set()
+        if request.redownload and rows and self.ops.c.qb_url:
+            try:
+                torrents = await self.ops.qb.list()
+                queued_hashes = {(torrent.get("hash") or "").casefold() for torrent in torrents if torrent.get("hash")}
+                queued_titles = {(torrent.get("name") or "").casefold() for torrent in torrents if torrent.get("name")}
+            except ServiceError:
+                pass
         for row in rows:
             if (not row.get("indexer") or (not fallback_query and same_indexer(row["indexer"]) not in available)
                     or (fallback_query and not row.get("indexerId"))
@@ -633,6 +653,10 @@ class Acquisition:
                 excluded = client_error
             elif disc_or_archive(row):
                 excluded = "Архив или образ диска"
+            elif request.redownload and ((row.get("infoHash") or "").casefold() in queued_hashes
+                                         or not row.get("infoHash") and (row["title"].casefold() in queued_titles
+                                         or sonarr_queue_title(row["title"], media, request.season).casefold() in queued_titles)):
+                excluded = "Раздача уже есть в qBittorrent"
             elif isinstance(free, int) and row["size"] > free:
                 excluded = "На диске недостаточно места"
             elif maximum and row["size"] > maximum * 1024**3:
@@ -682,6 +706,8 @@ class Acquisition:
                 note = (f"Ручная загрузка · {service.kind} отклонил качество в профиле.\n" if existing else
                         f"Ручная загрузка возможна, если {service.kind} отклонит только качество.\n")
                 note += "Если автоимпорт отклонит файл, потребуется ручной импорт.\n"
+            if request.redownload:
+                note += f"Повторная загрузка. Импорт новой версии зависит от профиля {service.kind}.\n"
             title = (f"«{series_label(media)}»{season}\n{quality or 'качество не указано'} · {proof.video} · {size_text}\n"
                      f"Русская озвучка — {proof.audio_summary}\nИмпорт в {folder} · профиль {profile['name']}\n"
                      f"Релиз {row['title'][:210]}\n{note}"
@@ -691,6 +717,7 @@ class Acquisition:
                                      release_guid=row["guid"], indexer=row["indexer"], release_title=row["title"], size=row["size"],
                                      manual_quality=manual_quality, release_topic=public_topic(row) if manual_quality else None,
                                      manual_seeds=bool(seed_warning),
+                                     redownload=request.redownload,
                                      prowlarr_indexer_id=row.get("indexerId") if fallback_query else None,
                                      prowlarr_query=fallback_query)
             return ReleaseOffer(title, plan)
@@ -754,7 +781,7 @@ class Acquisition:
         first = plans[0]
         seasons = {plan.season for plan in plans}
         if None in seasons or len(seasons) != len(plans) or any(
-                plan.kind != "series" or plan.external_id != first.external_id or plan.root_id != first.root_id
+                plan.kind != "series" or plan.redownload or plan.external_id != first.external_id or plan.root_id != first.root_id
                 or plan.root_path != first.root_path for plan in plans):
             raise ServiceError("Sonarr", "пакет должен содержать разные сезоны одного сериала и каталога")
         roots = await self.ops.arr["series"].roots()
@@ -791,11 +818,9 @@ class Acquisition:
                 raise ServiceError(service.kind, "состояние каталога изменилось. Повторите поиск")
             if existing and plan.kind == "movie" and existing.get("hasFile"):
                 raise ServiceError(service.kind, "файл уже импортирован")
-            if existing and plan.season is not None and plan.kind == "series":
-                stats = next((s.get("statistics") or {} for s in existing.get("seasons") or []
-                              if s["seasonNumber"] == plan.season), {})
-                if stats.get("totalEpisodeCount") and stats.get("episodeFileCount") == stats["totalEpisodeCount"]:
-                    return "Уже скачан."
+            if (existing and plan.kind == "series" and plan.season is not None and not plan.redownload
+                    and season_complete(existing, plan.season)):
+                return "Уже скачан."
             if existing and (existing.get("qualityProfileId") != plan.profile_id or
                              not PurePosixPath(existing.get("path") or "/").is_relative_to(plan.root_path)):
                 raise ServiceError(service.kind, "расположение или профиль изменились. Повторите поиск")

@@ -7,7 +7,7 @@ NAMES = {
     "НТВ": r"нтв|ntv",
     "TVShows": r"tv[ ._-]*shows|тв[ ._-]*шоу",
     "LostFilm": r"lost[ ._-]*film",
-    "Jaskier": r"jaski?er",
+    "Jaskier": r"jaskier",
     "NewStudio": r"new[ ._-]*studio",
     "HDRezka Studio": r"hd[ ._-]*rezka(?:[ ._-]*studio)?",
     "Кубик в Кубе": r"кубик[ ._-]+в[ ._-]+кубе",
