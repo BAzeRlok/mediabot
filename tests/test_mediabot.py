@@ -23,6 +23,7 @@ class GuidedDownloadTests(Harness):
                         "guid": "preview-guid", "indexer": "Tracker", "size": 1_000_000_000,
                         "seeders": 14, "protocol": "torrent"}
         self.other_releases = []
+        self.download_clients = []
         self.root_data = {"path": "/Mult", "id": 7, "accessible": True, "freeSpace": 10**12}
         self.profile_data = {"name": "Custom", "id": 7}
 
@@ -47,6 +48,7 @@ class GuidedDownloadTests(Harness):
                 "qualityprofile": [self.profile_data],
                 "indexer": [{"name": "Tracker (Prowlarr)", "enableInteractiveSearch": True, "protocol": "torrent"}],
                 "search": [self.release, *self.other_releases],
+                "downloadclient": self.download_clients,
                 "release": [row | {"guid": row.get("arr_guid", "arr-guid"), "indexerId": 8,
                                    "approved": row.get("approved", not reject), "indexer": "Tracker (Prowlarr)"}
                             | row.get("arr_overrides", {})
@@ -377,7 +379,7 @@ class GuidedDownloadTests(Harness):
         sonarr.get = AsyncMock(return_value=[{"name": "Tracker", "enableInteractiveSearch": True, "protocol": "torrent"}])
         sonarr.acquisition_releases = AsyncMock(side_effect=ServiceError("Sonarr", "истекло время ожидания"))
         sonarr.write = AsyncMock()
-        ops.prowlarr.torrent_client_available = AsyncMock(return_value=True)
+        ops.prowlarr.import_client = AsyncMock(return_value=12)
         ops.prowlarr.grab = AsyncMock()
 
         async def search(query):
@@ -400,10 +402,12 @@ class GuidedDownloadTests(Harness):
         text = self.tg.display.await_args.args[1]
         self.assertIn("Подобрано сезонов · 2", text)
         self.assertIn("раздачи не найдены для сезонов 11", text)
-        self.assertIn("ручной импорт", text)
+        self.assertIn("категорию qBittorrent «sonarr»", text)
         token = self.tg.guides[actor.key].proposal
         await ops.approve(actor, token)
-        self.assertEqual(ops.prowlarr.grab.await_args_list, [call(8, "release-1"), call(8, "release-7")])
+        self.assertEqual(ops.prowlarr.grab.await_args_list,
+                         [call(8, "release-1", client_id=12), call(8, "release-7", client_id=12)])
+        self.assertTrue(all(attempt == call("series") for attempt in ops.prowlarr.import_client.await_args_list))
         sonarr.write.assert_not_awaited()
 
     def test_release_evidence_understands_numbered_audio_and_distinguishes_subtitle_tracks(self):
@@ -430,7 +434,7 @@ class GuidedDownloadTests(Harness):
         active = common | {"title": "The X-Files S11 720p H.264 MKV", "guid": "active", "seeders": 1}
         inactive = common | {"title": "The X-Files S11 1080p H.264 MKV", "guid": "inactive", "seeders": 0}
         ops.prowlarr.search = AsyncMock(return_value=[active, inactive])
-        ops.prowlarr.torrent_client_available = AsyncMock(return_value=True)
+        ops.prowlarr.import_client = AsyncMock(return_value=12)
         ops.prowlarr.grab = AsyncMock()
         msg = SimpleNamespace(message_id=55)
 
@@ -448,7 +452,7 @@ class GuidedDownloadTests(Harness):
         self.assertNotEqual(draft.proposal, original)
         ops.prowlarr.grab.assert_not_awaited()
         await ops.approve(actor, draft.proposal)
-        ops.prowlarr.grab.assert_awaited_once_with(8, "inactive")
+        ops.prowlarr.grab.assert_awaited_once_with(8, "inactive", client_id=12)
 
         exact = replace(request_from_text("скачай сериал Секретные материалы"), season=11, quality="1080p")
         results = await ops.acquisition.preview_seasons(actor, exact, series, (11,))
@@ -460,6 +464,30 @@ class GuidedDownloadTests(Harness):
         ops.prowlarr.search.return_value = [active, inactive | {"seeders": 1}]
         general = await ops.acquisition.preview(actor, replace(exact, quality=""), "series", series)
         self.assertEqual(general.preferred.plan.release_guid, "inactive")
+
+    async def test_movie_fallback_sends_to_explicit_radarr_client(self):
+        ops, actor = await self.set_up_download(existing=True)
+        ops.arr["movie"].acquisition_releases = AsyncMock(return_value=[])
+        self.release.update(indexerId=8, categories=[{"id": 8000, "name": "Other"}])
+        client = {"enable": True, "implementation": "QBittorrent", "protocol": "torrent", "categories": []}
+        radarr_fields = [{"name": "category", "value": "radarr"}]
+        self.download_clients = [
+            client | {"id": 2, "fields": [{"name": "category", "value": "sonarr"}]},
+            client | {"id": 3, "fields": radarr_fields,
+                      "categories": [{"categories": [5000], "clientCategory": "sonarr"}]},
+        ]
+        await self.tg.process_text(None, actor, "Царевна лягушка 1954")
+        self.assertIsNone(self.tg.guides[actor.key].proposal)
+        self.assertIn("настройте отдельный клиент qBittorrent с категорией «radarr»",
+                      self.tg.display.await_args.args[1])
+
+        self.download_clients.append(client | {"id": 4, "fields": radarr_fields})
+        await self.tg.process_text(None, actor, "Царевна лягушка 1954")
+        draft = self.tg.guides[actor.key]
+        self.assertIn("категория qBittorrent «radarr»", draft.offer)
+        self.assertEqual(self.writes, [])
+        await ops.approve(actor, draft.proposal)
+        self.assertEqual(self.writes, [("search", {"indexerId": 8, "guid": "preview-guid", "downloadClientId": 4})])
 
     async def test_seed_only_rejection_in_arr_is_overridden_only_after_manual_selection(self):
         ops, actor = await self.set_up_download(existing=True)

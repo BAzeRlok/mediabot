@@ -402,7 +402,7 @@ class Telegram:
             if unavailable:
                 lines.append("Подходящие раздачи не найдены для сезонов " + ", ".join(unavailable) + ".")
             if any(plan.prowlarr_query for plan in plans):
-                lines.append("Для загрузок через Prowlarr может потребоваться ручной импорт в Sonarr.")
+                lines.append("Загрузки через Prowlarr получат категорию qBittorrent «sonarr».")
             title = "\n".join(lines)
             proposal = await self.ops.propose(actor, "guided_batch", {"plans": [plan.model_dump() for plan in plans]}, title)
             token = proposal["подтверждение"]

@@ -10,7 +10,7 @@ import httpx
 
 from . import models as m
 from .clients.http import ServiceError
-from .clients.prowlarr import describe_release
+from .clients.prowlarr import IMPORT_CATEGORY, describe_release
 from .series import catalog_titles, localized_series_id, series_label, title_key
 
 PREFIX = re.compile(r"^(?:пожалуйста[, ]+)?(?:найди и скачай|нужно скачать|надо скачать|хочу скачать|"
@@ -525,17 +525,23 @@ class Acquisition:
                     return SearchResult(f"Сезон {request.season} «{series_label(media)}» уже скачан.")
         available = {same_indexer(r["name"]) for r in indexers if r.get("enableInteractiveSearch") is True
                      and r.get("protocol") == "torrent"}
+        term = media["title"]
+        if kind == "series":
+            term += f" S{request.season:02d}"
+        elif media.get("year"):
+            term += f" {media['year']}"
         fallback_query = None
         if existing:
-            if kind == "series" and self.ops.c.prowlarr.url:
+            if self.ops.c.prowlarr.url:
                 rows = []
-                if available and time.monotonic() >= self.sonarr_retry_at:
+                if available and (kind == "movie" or time.monotonic() >= self.sonarr_retry_at):
                     try:
                         rows = await service.acquisition_releases(existing["id"], request.season)
                     except ServiceError:
-                        self.sonarr_retry_at = time.monotonic() + 120
+                        if kind == "series":
+                            self.sonarr_retry_at = time.monotonic() + 120
                 if not rows:
-                    fallback_query = f'{media["title"]} S{request.season:02d}'
+                    fallback_query = term
                     rows = await self.ops.prowlarr.search(fallback_query)
             else:
                 if not available:
@@ -546,11 +552,6 @@ class Acquisition:
                 raise ServiceError(service.kind, "нет торрентовых индексаторов для поиска")
             # Search configured indexers before creating anything in Radarr or Sonarr.
             search_title = media["title"]
-            term = search_title
-            if kind == "movie" and media.get("year"):
-                term += f" {media['year']}"
-            elif kind == "series":
-                term += f" S{request.season:02d}"
             rows = await self.ops.prowlarr.search(term)
             if not rows and term != search_title:
                 rows = await self.ops.prowlarr.search(search_title)
@@ -558,7 +559,12 @@ class Acquisition:
         prefs = await self.ops.db.preferences(actor.key)
         minimum = max(1, prefs.get("min_seeds") or 0)
         maximum = prefs.get("max_movie_gib") if kind == "movie" else None
-        fallback_client = await self.ops.prowlarr.torrent_client_available() if fallback_query and rows else True
+        client_error = ""
+        if fallback_query and rows:
+            try:
+                await self.ops.prowlarr.import_client(kind)
+            except ServiceError as exc:
+                client_error = str(exc)
         for row in rows:
             if (not row.get("indexer") or (not fallback_query and same_indexer(row["indexer"]) not in available)
                     or (fallback_query and not row.get("indexerId"))
@@ -588,8 +594,8 @@ class Acquisition:
                 seed_warning = "Сидов нет. Загрузка может не начаться."
             elif seeders < seed_limit:
                 seed_warning = f"Сидов {seeders}, минимум для автоподбора — {seed_limit}."
-            if not fallback_client:
-                excluded = "В Prowlarr не настроен клиент для торрентов"
+            if client_error:
+                excluded = client_error
             elif disc_or_archive(row):
                 excluded = "Архив или образ диска"
             elif isinstance(free, int) and row["size"] > free:
@@ -621,8 +627,7 @@ class Acquisition:
             season = f" · сезон {request.season}" if request.season is not None else ""
             note = ""
             if fallback_query:
-                note = ("\nДополнительно проверил Prowlarr." if fallback_client else
-                        "\nВ Prowlarr не настроен клиент для торрентов.")
+                note = f"\n{client_error}" if client_error else "\nДополнительно проверил Prowlarr."
             message = f"Нет подходящей раздачи{reach}."
             if details:
                 message += " Причины указаны в «Релизах»."
@@ -637,7 +642,7 @@ class Acquisition:
             manual_quality = bool(profile_quality_rejection(row)) or (not existing and audio == "по метаданным")
             note = ""
             if fallback_query:
-                note = "Загрузка через Prowlarr. Может потребоваться ручной импорт в Sonarr.\n"
+                note = f"Через Prowlarr · категория qBittorrent «{IMPORT_CATEGORY[kind]}» для импорта в {service.kind}.\n"
             elif manual_quality:
                 note = (f"Ручная загрузка · {service.kind} отклонил качество в профиле.\n" if existing else
                         f"Ручная загрузка возможна, если {service.kind} отклонит только качество.\n")
@@ -792,18 +797,17 @@ class Acquisition:
                                    exc.status) from None
             return f"Релиз отправлен в очередь. Импорт в {existing.get('path') or plan.root_path}."
 
-    async def execute_prowlarr(self, plan, series):
+    async def execute_prowlarr(self, plan, media):
         service = self.ops.prowlarr
-        if not await service.torrent_client_available():
-            raise ServiceError("Prowlarr", "клиент для торрентов недоступен")
+        client_id = await service.import_client(plan.kind)
         rows = await service.search(plan.prowlarr_query)
         if not any(row.get("guid") == plan.release_guid and row.get("indexerId") == plan.prowlarr_indexer_id
                    and same_indexer(row.get("indexer") or "") == same_indexer(plan.indexer)
                    and row.get("title") == plan.release_title and row.get("size") == plan.size
                    and row.get("protocol") == "torrent" and not rejected(row) and not disc_or_archive(row)
                    and (plan.manual_seeds or (row.get("seeders") or 0) > 0)
-                   and matching_release(row, series, "series", plan.season)
+                   and matching_release(row, media, plan.kind, plan.season)
                    for row in rows):
             raise ServiceError("Prowlarr", "подтверждённая раздача изменилась или недоступна")
-        await service.grab(plan.prowlarr_indexer_id, plan.release_guid)
-        return "Отправлен через Prowlarr. Может потребоваться ручной импорт."
+        await service.grab(plan.prowlarr_indexer_id, plan.release_guid, client_id=client_id)
+        return f"Отправлено через Prowlarr в qBittorrent · категория «{IMPORT_CATEGORY[plan.kind]}»."

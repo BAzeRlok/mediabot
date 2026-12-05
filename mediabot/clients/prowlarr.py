@@ -1,6 +1,9 @@
 import re
 
-from .http import API
+from .http import API, ServiceError
+
+
+IMPORT_CATEGORY = {"series": "sonarr", "movie": "radarr"}
 
 
 KEYS = {
@@ -81,9 +84,18 @@ class Prowlarr(API):
     async def search(self, query):
         return await self.get("search", query=query, type="search", limit=100)
 
-    async def torrent_client_available(self):
-        return any(client.get("enable") and client.get("protocol") == "torrent"
-                   for client in await self.get("downloadclient"))
+    async def import_client(self, kind):
+        category = IMPORT_CATEGORY[kind]
+        for client in await self.get("downloadclient"):
+            if (client.get("enable") and client.get("protocol") == "torrent" and client.get("id")
+                    and client.get("implementation") == "QBittorrent" and not client.get("categories")
+                    and any(field.get("name") == "category" and field.get("value") == category
+                            for field in client.get("fields") or [])):
+                return client["id"]
+        raise ServiceError(self.service, f"настройте отдельный клиент qBittorrent с категорией «{category}»")
 
-    async def grab(self, indexer_id, guid):
-        return await self.request("POST", "/api/v1/search", json={"indexerId": indexer_id, "guid": guid})
+    async def grab(self, indexer_id, guid, *, client_id=None):
+        payload = {"indexerId": indexer_id, "guid": guid}
+        if client_id is not None:
+            payload["downloadClientId"] = client_id
+        return await self.request("POST", "/api/v1/search", json=payload)
