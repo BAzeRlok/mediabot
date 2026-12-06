@@ -80,16 +80,20 @@ class Arr(API):
     async def roots(self):
         return await self.get("rootfolder")
 
-    async def queue(self, page=1):
-        params = dict(page=page, pageSize=25, sortKey="timeleft", sortDirection="ascending")
+    async def queue(self, page=1, *, page_size=25, include_unknown=False):
+        params = dict(page=page, pageSize=page_size, sortKey="timeleft", sortDirection="ascending")
         if self.entity == "movie":
             params["includeMovie"] = "true"
+            if include_unknown:
+                params["includeUnknownMovieItems"] = "true"
         else:
             params.update(includeSeries="true", includeEpisode="true")
+            if include_unknown:
+                params["includeUnknownSeriesItems"] = "true"
         return await self.get("queue", **params)
 
-    async def history(self, page=1, **params):
-        return await self.get("history", page=page, pageSize=25, sortKey="date", sortDirection="descending", **params)
+    async def history(self, page=1, *, page_size=25, **params):
+        return await self.get("history", page=page, pageSize=page_size, sortKey="date", sortDirection="descending", **params)
 
     async def missing(self, page=1, cutoff=False):
         return await self.get("wanted/cutoff" if cutoff else "wanted/missing", page=page, pageSize=25,

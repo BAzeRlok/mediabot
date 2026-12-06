@@ -1,0 +1,29 @@
+name: MediaBot tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build MediaBot
+        run: docker build --tag mediabot:test .
+      - name: Run unit tests
+        run: >
+          docker run --rm --network none
+          --mount "type=bind,source=$GITHUB_WORKSPACE/tests,target=/verify,readonly"
+          --entrypoint python mediabot:test -m unittest discover -s /verify -v

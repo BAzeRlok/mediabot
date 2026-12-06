@@ -167,7 +167,8 @@ class Notifications:
         while True:
             try:
                 now = datetime.now(ZoneInfo(self.c.timezone))
-                jobs = [self.poll_torrents, lambda: update_tracking(self.ops, self.bot, self.redact)]
+                jobs = [self.poll_torrents, lambda: update_tracking(self.ops, self.bot, self.redact),
+                        lambda: self.ops.guided_jobs.poll(self.bot, self.redact)]
                 if cycle % 4 == 0:
                     jobs += [self.poll_status, self.poll_disk, self.poll_indexers, self.poll_air,
                              lambda: self.poll_imports("movie"), lambda: self.poll_imports("series"),

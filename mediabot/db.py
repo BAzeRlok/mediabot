@@ -31,7 +31,16 @@ CREATE TABLE IF NOT EXISTS tracking (
     actor TEXT NOT NULL, message_id INTEGER NOT NULL, data TEXT NOT NULL,
     stage TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(actor, message_id)
 );
+CREATE TABLE IF NOT EXISTS acquisition_jobs (
+    id TEXT PRIMARY KEY, actor TEXT NOT NULL, message_id INTEGER, title TEXT NOT NULL,
+    expires INTEGER NOT NULL, shown TEXT NOT NULL DEFAULT '', active INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS acquisition_steps (
+    job_id TEXT NOT NULL, position INTEGER NOT NULL, plan TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
+    note TEXT NOT NULL DEFAULT '', started INTEGER, download_id TEXT, PRIMARY KEY(job_id, position)
+);
 """
+ACQUISITION_OPERATIONS = {"guided_download", "guided_batch"}
 
 
 def encode(value):
@@ -93,14 +102,58 @@ class Database:
                                 (token, actor, operation, encode(args), title, int(time.time()) + ttl))
         return token
 
-    async def confirm(self, actor, token, phase):
-        rows = await self.rows("""
-            UPDATE proposals SET phase=CASE WHEN phase=0 AND json_extract(args,'$.delete_files')=1
-                                        THEN 1 ELSE 2 END
-            WHERE id=? AND actor=? AND phase=? AND expires>?
-            RETURNING id,operation,args,title,phase
-        """, (token, actor, phase, int(time.time())))
-        return dict(rows[0]) if rows else None
+    async def confirm(self, actor, token, phase, message_id=None):
+        async with aiosqlite.connect(self.path, isolation_level="IMMEDIATE") as conn:
+            conn.row_factory = aiosqlite.Row
+            now = int(time.time())
+            async with conn.execute("""
+                UPDATE proposals SET phase=CASE WHEN phase=0 AND json_extract(args,'$.delete_files')=1
+                                            THEN 1 ELSE 2 END
+                WHERE id=? AND actor=? AND phase=? AND expires>?
+                RETURNING id,operation,args,title,phase
+            """, (token, actor, phase, now)) as cursor:
+                row = await cursor.fetchone()
+            if row and row["phase"] == 2 and row["operation"] in ACQUISITION_OPERATIONS:
+                data = json.loads(row["args"])
+                plans = data["plans"] if row["operation"] == "guided_batch" else [data]
+                await conn.execute("""
+                    INSERT INTO acquisition_jobs(id,actor,message_id,title,expires) VALUES (?,?,?,?,?)
+                """, (token, actor, message_id, row["title"].partition("\n")[0][:220], now + 3 * 86400))
+                await conn.executemany("INSERT INTO acquisition_steps(job_id,position,plan) VALUES (?,?,?)",
+                                       [(token, position, encode(plan)) for position, plan in enumerate(plans)])
+            await conn.commit()
+        return dict(row) if row else None
+
+    async def acquisition_steps(self, token):
+        return [dict(row) for row in await self.rows("""
+            SELECT * FROM acquisition_steps WHERE job_id=? ORDER BY position
+        """, (token,))]
+
+    async def update_acquisition_step(self, step, state, note="", *, download_id=None, started=None):
+        await self.conn.execute("""
+            UPDATE acquisition_steps SET state=?,note=?,download_id=COALESCE(?,download_id),
+                                        started=COALESCE(?,started) WHERE job_id=? AND position=?
+        """, (state, note[:320], download_id, started, step["job_id"], step["position"]))
+
+    async def active_acquisitions(self):
+        return [dict(row) for row in await self.rows("""
+            SELECT * FROM acquisition_jobs WHERE active=1 AND expires>? ORDER BY rowid LIMIT 48
+        """, (int(time.time()),))]
+
+    async def mark_acquisition_shown(self, job_id, text, done):
+        await self.conn.execute("UPDATE acquisition_jobs SET shown=?,active=? WHERE id=?",
+                                (text, int(not done), job_id))
+
+    async def detach_acquisition_message(self, job_id):
+        await self.conn.execute("UPDATE acquisition_jobs SET message_id=NULL WHERE id=?", (job_id,))
+
+    async def finish_recovered_acquisition(self, job_id):
+        await self.conn.execute("""
+            UPDATE proposals SET phase=3,args=NULL,result='recovered'
+            WHERE id=? AND phase=2 AND NOT EXISTS (
+                SELECT 1 FROM acquisition_steps WHERE job_id=? AND state IN ('pending','sending')
+            )
+        """, (job_id, job_id))
 
     async def finish(self, token, result):
         await self.conn.execute("UPDATE proposals SET phase=3,args=NULL,result=? WHERE id=?", (result, token))
@@ -173,6 +226,8 @@ class Database:
         now = int(time.time())
         async with self.lock:
             for sql, cutoff in (
+                ("DELETE FROM acquisition_steps WHERE job_id IN (SELECT id FROM acquisition_jobs WHERE expires<?)", now),
+                ("DELETE FROM acquisition_jobs WHERE expires<?", now),
                 ("UPDATE proposals SET args=NULL WHERE expires<? AND args IS NOT NULL", now),
                 ("DELETE FROM proposals WHERE expires<?", now - 30 * 86400),
                 ("DELETE FROM turns WHERE at<?", now - 30 * 86400),

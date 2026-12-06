@@ -2,8 +2,10 @@ import asyncio
 import json
 import shutil
 import tempfile
+import time
 import unittest
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -390,6 +392,83 @@ class AssistantTests(Harness):
 
 
 class PersistenceTests(Harness):
+    async def test_guided_batch_resumes_only_unsent_steps_and_recovers_queue_results(self):
+        ops = await self.ops()
+        actor = ops.actor(1)
+        plans = [m.AcquisitionPlan(kind="series", external_id=77398, root_id=1, root_path="/tv", profile_id=1,
+                                   season=n, item_id=132, release_guid=f"guid-{n}", indexer="Tracker", size=1000,
+                                   release_title=f"The X-Files S{n:02d} 1080p H.264 MKV RUS")
+                 for n in (1, 2, 3, 4)]
+        proposal = await ops.propose(actor, "guided_batch", {"plans": [plan.model_dump() for plan in plans]}, "The X-Files")
+        token = proposal["подтверждение"]
+        await self.db.confirm(actor.key, token, 0, message_id=55)
+        steps = await self.db.acquisition_steps(token)
+        self.assertEqual([step["state"] for step in steps], ["pending"] * 4)
+        await self.db.update_acquisition_step(steps[0], "submitted", "Отправлено.", started=int(time.time()) - 60)
+        await self.db.update_acquisition_step(steps[1], "sending", started=int(time.time()) - 30)
+
+        async with Database(self.db.path) as restarted:
+            ops = await self.ops()
+            ops.db = restarted
+            sonarr = ops.arr["series"]
+            queue_rows = [{"title": plans[0].release_title, "seriesId": 132, "seasonNumber": 1,
+                           "downloadId": "a" * 40, "trackedDownloadState": "importBlocked",
+                           "statusMessages": [{"messages": ["Series title mismatch"]}]},
+                          {"title": plans[3].release_title, "seriesId": 132, "seasonNumber": 4,
+                           "downloadId": "d" * 40, "size": 20, "sizeleft": 10}]
+            sonarr.queue = AsyncMock(return_value={"records": queue_rows})
+            sonarr.history = AsyncMock(return_value={"records": []})
+            sonarr.item = AsyncMock(return_value={"seasons": [{"seasonNumber": 2, "statistics":
+                                                              {"totalEpisodeCount": 1}}]})
+            ops.acquisition.validate_batch = AsyncMock()
+            ops.acquisition.execute = AsyncMock(return_value="Принято.")
+            bot = AsyncMock()
+            await ops.guided_jobs.poll(bot, Redactor(()))
+            ops.acquisition.execute.assert_awaited_once_with(plans[2])
+            self.assertEqual([row["state"] for row in await restarted.acquisition_steps(token)],
+                             ["submitted", "uncertain", "submitted", "submitted"])
+            self.assertEqual((await restarted.rows("SELECT phase FROM proposals WHERE id=?", (token,)))[0][0], 3)
+            self.assertIn("Проблема импорта · Series title mismatch", bot.edit_message_text.await_args.kwargs["text"])
+            self.assertIn("Отправка прервалась", bot.edit_message_text.await_args.kwargs["text"])
+            self.assertIn("Сезон 4 · Уже в очереди загрузки.", bot.edit_message_text.await_args.kwargs["text"])
+            self.assertEqual(bot.edit_message_text.await_args.kwargs["message_id"], 55)
+
+            sonarr.history.return_value = {"records": [{"sourceTitle": plans[1].release_title, "seriesId": 132,
+                "seasonNumber": 2, "downloadId": "b" * 40, "episodeId": 42, "eventType": 3,
+                "date": datetime.now(timezone.utc).isoformat()}]}
+            await ops.guided_jobs.poll(bot, Redactor(()))
+            ops.acquisition.execute.assert_awaited_once_with(plans[2])
+            self.assertIn("Сезон 2 · Импортировано серий · 1.", bot.edit_message_text.await_args.kwargs["text"])
+            recovered = (await restarted.acquisition_steps(token))[1]
+            self.assertEqual((recovered["state"], recovered["download_id"]), ("imported", "b" * 40))
+
+    async def test_guided_status_recognizes_late_torrent_and_reports_import(self):
+        ops = await self.ops(settings=replace(self.config, qb_url="http://qb"))
+        actor = ops.actor(1)
+        plan = m.AcquisitionPlan(kind="series", external_id=77398, root_id=1, root_path="/tv", profile_id=1, season=11,
+                                 item_id=132, release_guid="guid", indexer="Tracker", size=1000,
+                                 release_title="Секретные материалы / The X-Files [S11] 720p", queue_title="The X-Files S11 720p",
+                                 prowlarr_query="The X-Files S11", prowlarr_indexer_id=8)
+        proposal = await ops.propose(actor, "guided_download", plan.model_dump(), "The X-Files")
+        token = proposal["подтверждение"]
+        ops.acquisition.execute = AsyncMock(return_value="Отправлено.")
+        ops.acquisition.normalize_queued_season = AsyncMock()
+        self.assertTrue((await ops.approve(actor, token, message_id=50))["отслеживание"])
+        sonarr = ops.arr["series"]
+        sonarr.queue = AsyncMock(return_value={"records": []})
+        sonarr.history = AsyncMock(return_value={"records": []})
+        ops.qb.list = AsyncMock(return_value=[{"name": plan.release_title, "hash": "c" * 40, "progress": .5,
+                                               "added_on": int(time.time()), "category": "sonarr"}])
+        bot = AsyncMock()
+        await ops.guided_jobs.poll(bot, Redactor(()))
+        ops.acquisition.normalize_queued_season.assert_awaited_once_with(plan, "c" * 40)
+        self.assertIn("Загрузка · 50%", bot.edit_message_text.await_args.kwargs["text"])
+        sonarr.queue.return_value = {"records": [{"downloadId": "C" * 40, "title": plan.queue_title, "seriesId": 132,
+                                               "trackedDownloadState": "imported"}]}
+        await ops.guided_jobs.poll(bot, Redactor(()))
+        self.assertIn("Импортировано.", bot.edit_message_text.await_args.kwargs["text"])
+        self.assertEqual(await self.db.active_acquisitions(), [])
+
     async def test_notification_dedup_quiet_restart(self):
         ops = await self.ops()
         bot = AsyncMock()

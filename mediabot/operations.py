@@ -15,6 +15,8 @@ from .clients.http import ServiceError
 from .clients.jellyfin import Jellyfin, played_at
 from .clients.prowlarr import Prowlarr, filter_releases
 from .clients.qb import QBittorrent
+from .db import ACQUISITION_OPERATIONS
+from .guided_jobs import GuidedJobs
 from .recommendations import rank
 from .series import episode_statistics, localized_series_id, matching_series, season_statistics, series_label
 from .views import arr_view, compact, jelly_view, qb_view
@@ -93,6 +95,7 @@ class Operations:
         self.prowlarr = Prowlarr(http, "Prowlarr", config.prowlarr)
         self.qb = QBittorrent(qb_http, config)
         self.acquisition = Acquisition(self)
+        self.guided_jobs = GuidedJobs(self)
         self.refs = {}
         self.inventory_lock = asyncio.Lock()
         self.inventory_cache = None
@@ -359,6 +362,10 @@ class Operations:
     async def propose(self, actor, operation, args, title, physical=False):
         if not (actor.admin and actor.telegram):
             raise ServiceError("Бот", "действие доступно администратору Telegram")
+        if operation == "guided_batch":
+            args = m.AcquisitionBatch.model_validate(args).model_dump()
+        elif operation == "guided_download":
+            args = m.AcquisitionPlan.model_validate(args).model_dump()
         token = await self.db.propose(actor.key, operation, args, title, self.c.confirmation_seconds)
         return {"подтверждение": token, "действие": title, "физическое_удаление": physical}
 
@@ -481,7 +488,7 @@ class Operations:
     async def approve(self, actor, token, second=False, message_id=None):
         if not (actor.telegram and actor.admin):
             raise ServiceError("Бот", "нужно разрешение администратора")
-        row = await self.db.confirm(actor.key, token, 1 if second else 0)
+        row = await self.db.confirm(actor.key, token, 1 if second else 0, message_id)
         if not row:
             raise ServiceError("Бот", "подтверждение истекло или уже использовано")
         args = json.loads(row["args"])
@@ -490,6 +497,10 @@ class Operations:
             return {"повторить": token, "действие": row["title"]}
         outcome = "unknown"
         try:
+            if row["operation"] in ACQUISITION_OPERATIONS:
+                result = await self.guided_jobs.submit(token)
+                outcome = "accepted"
+                return {"принято": result, "отслеживание": bool(message_id)}
             track = await self.tracking_target(row["operation"], args) if message_id else None
             result = await self.execute(actor, row["operation"], args)
             outcome = "accepted"
@@ -531,10 +542,6 @@ class Operations:
             return None
 
     async def execute(self, actor, name, args):
-        if name == "guided_download":
-            return await self.acquisition.execute(m.AcquisitionPlan.model_validate(args))
-        if name == "guided_batch":
-            return await self.acquisition.execute_batch(m.AcquisitionBatch.model_validate(args).plans)
         if name == "scan_library":
             await self.jelly.scan()
         elif name == "playback":

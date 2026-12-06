@@ -405,6 +405,11 @@ class GuidedDownloadTests(Harness):
         self.assertEqual(auto.text, "Автоподбор всех сезонов")
         await self.tg.handle_callback(None, actor, auto.callback_data)
         sonarr.acquisition_releases.assert_awaited_once()
+        self.assertEqual(sonarr.collection.await_count, 2)  # library selection, then one batch snapshot
+        sonarr.roots.assert_awaited_once()
+        sonarr.profiles.assert_awaited_once()
+        sonarr.get.assert_awaited_once_with("indexer")
+        ops.prowlarr.import_client.assert_awaited_once_with("series")
         ops.prowlarr.grab.assert_not_awaited()
         text = self.tg.display.await_args.args[1]
         self.assertIn("Подобрано сезонов · 2", text)
@@ -431,6 +436,21 @@ class GuidedDownloadTests(Harness):
         self.assertEqual(proof.named_voiceovers, ("Red Head Sound", "TVShows"))
         self.assertIsNone(evidence(row | {"title": row["title"] + " | субтитры RHS",
                                         "description": "Аудио: English\nСубтитры: Russian, RHS"}))
+
+    def test_russian_requests_keep_season_scope_and_search_mode(self):
+        examples = (
+            ("Найди и скачай отсутствующие сезоны сериала секретные материалы",
+             ("секретные материалы", True, False, None, ())),
+            ("Найди автоматически оставшиеся сезоны x-files", ("x-files", True, True, None, ())),
+            ("Найди и скачай все сезоны секретных материалов", ("секретных материалов", True, True, None, ())),
+            ("Секретные материалы 11 сезон", ("Секретные материалы", False, False, 11, ())),
+            ("10 и 11 сезон", ("", False, False, None, (10, 11))),
+        )
+        for text, expected in examples:
+            with self.subTest(text=text):
+                request = request_from_text(text)
+                self.assertEqual((request.title, request.missing_seasons, request.auto_seasons,
+                                  request.season, request.seasons), expected)
 
     async def test_ordered_voiceovers_are_saved_and_used_in_guided_search(self):
         ops, actor = await self.set_up_download(existing=True)

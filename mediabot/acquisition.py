@@ -61,6 +61,11 @@ MULTISEASON = re.compile(r"(?:сезон\w*|seasons?|(?<!\w)s)\s*\d{1,2}\s*[-–
 COLLECTION = re.compile(r"\b(?:сборник|коллекция|collection)\b|(?<!\d)(?:19|20)\d{2}\s*[-–—]\s*(?:19|20)\d{2}", re.I)
 UNKNOWN_QUALITY = "Unknown is not wanted in profile"
 MINIMUM_SEEDERS = re.compile(r"Not enough seeders: \d+\. Minimum seeders: (\d+)", re.I)
+ALREADY_DOWNLOADED = "Уже скачан."
+
+
+class SubmissionUncertain(ServiceError):
+    pass
 
 
 @dataclass(frozen=True)
@@ -124,6 +129,16 @@ class SearchResult:
     proposal: str | None = None
     preferred: ReleaseOffer | None = None
     can_redownload: bool = False
+
+
+@dataclass(frozen=True)
+class SearchInputs:
+    collection: list
+    roots: list
+    profiles: list
+    indexers: list
+    preferences: dict
+    prowlarr_error: str | None = None
 
 
 def request_from_text(text, force=False):
@@ -545,15 +560,29 @@ class Acquisition:
             return result
         return replace(result, proposal=await self.confirm(actor, result.preferred))
 
-    async def preview(self, actor, request, kind, media):
+    async def search_inputs(self, actor, kind, *, batch=False):
         if not (actor.telegram and actor.admin):
             raise ServiceError("Бот", "подтверждать загрузки может администратор")
         service = self.ops.arr[kind]
+        requests = [service.collection(), service.roots(), service.profiles(), service.get("indexer"),
+                    self.ops.db.preferences(actor.key)]
+        if batch and self.ops.c.prowlarr.url:
+            requests.append(self.prowlarr_client_error(kind))
+        return SearchInputs(*await asyncio.gather(*requests))
+
+    async def prowlarr_client_error(self, kind):
+        try:
+            await self.ops.prowlarr.import_client(kind)
+        except ServiceError as exc:
+            return str(exc)
+        return ""
+
+    async def preview(self, actor, request, kind, media, *, inputs=None):
+        inputs = inputs or await self.search_inputs(actor, kind)
+        service = self.ops.arr[kind]
         external = media[service.external]
-        collection, roots, profiles, indexers = await asyncio.gather(
-            service.collection(), service.roots(), service.profiles(), service.get("indexer"))
-        existing = next((r for r in collection if r.get(service.external) == external), None)
-        root = self.destination(request, kind, media, roots, existing)
+        existing = next((r for r in inputs.collection if r.get(service.external) == external), None)
+        root = self.destination(request, kind, media, inputs.roots, existing)
         if request.redownload and (kind != "series" or existing is None or request.season is None):
             raise ServiceError("Sonarr", "выберите сезон уже добавленного сериала")
         if existing:
@@ -562,7 +591,7 @@ class Acquisition:
             if (kind == "series" and not request.redownload
                     and await self.ops.series_season_complete(existing, request.season)):
                 return SearchResult(f"Сезон {request.season} «{series_label(media)}» уже скачан.", can_redownload=True)
-        available = {same_indexer(r["name"]) for r in indexers if r.get("enableInteractiveSearch") is True
+        available = {same_indexer(r["name"]) for r in inputs.indexers if r.get("enableInteractiveSearch") is True
                      and r.get("protocol") == "torrent"}
         term = media["title"]
         if kind == "series":
@@ -597,15 +626,14 @@ class Acquisition:
             if not rows and term != search_title:
                 rows = await self.ops.prowlarr.search(search_title)
         eligible = []
-        prefs = await self.ops.db.preferences(actor.key)
+        prefs = inputs.preferences
         minimum = max(1, prefs.get("min_seeds") or 0)
         maximum = prefs.get("max_movie_gib") if kind == "movie" else None
         client_error = ""
         if fallback_query and rows:
-            try:
-                await self.ops.prowlarr.import_client(kind)
-            except ServiceError as exc:
-                client_error = str(exc)
+            client_error = inputs.prowlarr_error
+            if client_error is None:
+                client_error = await self.prowlarr_client_error(kind)
         queued_hashes, queued_titles = set(), set()
         if request.redownload and rows and self.ops.c.qb_url:
             try:
@@ -671,7 +699,7 @@ class Acquisition:
         if not candidates:
             details = tuple(release_detail(row, proof, excluded, False, source) for row, proof, excluded, _ in checked)
             if verified and existing:
-                profile = self.profile(request, profiles, existing, "")
+                profile = self.profile(request, inputs.profiles, existing, "")
                 row, proof, _ = verified[0]
                 reason = ("качество распознано как неизвестное" if profile_quality_rejection(row) == UNKNOWN_QUALITY
                           else "раздача отклонена правилами сервиса")
@@ -689,7 +717,7 @@ class Acquisition:
 
         def make_offer(row, proof, seed_warning):
             quality = proof.quality
-            profile = self.profile(request, profiles, existing, quality)
+            profile = self.profile(request, inputs.profiles, existing, quality)
             size = row["size"] / 1000**3
             size_text = f"{size:.1f} ГБ" if size >= 1 else f"{row['size'] / 1000**2:.0f} МБ"
             season = f" · сезон {request.season}" if request.season is not None else ""
@@ -707,6 +735,8 @@ class Acquisition:
                      f"Русская озвучка — {proof.audio_summary}\nИмпорт в {folder} · профиль {profile['name']}\n"
                      f"Релиз {row['title'][:210]}\n{note}"
                      + (seed_warning + "\n" if seed_warning else "") + "\nСкачать?")
+            info_hash = row.get("infoHash")
+            queue_title = sonarr_queue_title(row["title"], media, request.season) if kind == "series" else ""
             plan = m.AcquisitionPlan(kind=kind, external_id=external, root_id=root["id"], root_path=root["path"],
                                      profile_id=profile["id"], season=request.season, item_id=existing["id"] if existing else None,
                                      release_guid=row["guid"], indexer=row["indexer"], release_title=row["title"], size=row["size"],
@@ -714,7 +744,9 @@ class Acquisition:
                                      manual_seeds=bool(seed_warning),
                                      redownload=request.redownload,
                                      prowlarr_indexer_id=row.get("indexerId") if fallback_query else None,
-                                     prowlarr_query=fallback_query)
+                                     prowlarr_query=fallback_query, queue_title=queue_title or None,
+                                     info_hash=info_hash if isinstance(info_hash, str)
+                                     and re.fullmatch(r"[a-fA-F0-9]{40}(?:[a-fA-F0-9]{24})?", info_hash) else None)
             return ReleaseOffer(title, plan)
 
         offers = {}
@@ -756,12 +788,15 @@ class Acquisition:
         return SearchResult(text, details, preferred=preferred)
 
     async def preview_seasons(self, actor, request, media, seasons):
+        if not seasons:
+            return []
+        inputs = await self.search_inputs(actor, "series", batch=True)
         slots = asyncio.Semaphore(2)
 
         async def preview_one(season):
             async with slots:
                 try:
-                    result = await self.preview(actor, replace(request, season=season), "series", media)
+                    result = await self.preview(actor, replace(request, season=season), "series", media, inputs=inputs)
                 except ServiceError as exc:
                     return season, None, str(exc)
                 release = result.releases[0] if result.preferred else None
@@ -772,7 +807,7 @@ class Acquisition:
         head = await preview_one(first)
         return [head, *await asyncio.gather(*(preview_one(season) for season in rest))]
 
-    async def execute_batch(self, plans):
+    async def validate_batch(self, plans, pending_size):
         first = plans[0]
         seasons = {plan.season for plan in plans}
         if None in seasons or len(seasons) != len(plans) or any(
@@ -782,16 +817,8 @@ class Acquisition:
         roots = await self.ops.arr["series"].roots()
         root = next((item for item in roots if item["id"] == first.root_id and item["path"] == first.root_path), None)
         free = root.get("freeSpace") if root else None
-        if isinstance(free, int) and free < sum(plan.size for plan in plans):
+        if isinstance(free, int) and free < pending_size:
             raise ServiceError("Sonarr", "на диске недостаточно места для всех выбранных сезонов")
-        outcome = []
-        for plan in plans:
-            try:
-                message = await self.execute(plan)
-            except ServiceError as exc:
-                message = str(exc)
-            outcome.append(f"Сезон {plan.season} — {message}")
-        return "\n".join(outcome)
 
     async def confirm(self, actor, offer):
         result = await self.ops.propose(actor, "guided_download", offer.plan.model_dump(), offer.text)
@@ -815,7 +842,7 @@ class Acquisition:
                 raise ServiceError(service.kind, "файл уже импортирован")
             if (existing and plan.kind == "series" and plan.season is not None and not plan.redownload
                     and await self.ops.series_season_complete(existing, plan.season)):
-                return "Уже скачан."
+                return ALREADY_DOWNLOADED
             if existing and (existing.get("qualityProfileId") != plan.profile_id or
                              not PurePosixPath(existing.get("path") or "/").is_relative_to(plan.root_path)):
                 raise ServiceError(service.kind, "расположение или профиль изменились. Повторите поиск")
@@ -855,8 +882,9 @@ class Acquisition:
             try:
                 await service.write("POST", "release", json=payload)
             except ServiceError as exc:
-                raise ServiceError(service.kind, added + "Отправка релиза не подтверждена сервисом. Проверьте очередь",
-                                   exc.status) from None
+                error = SubmissionUncertain if exc.status is None or exc.status >= 500 else ServiceError
+                raise error(service.kind, added + "Отправка релиза не подтверждена сервисом. Проверьте очередь",
+                            exc.status) from None
             return f"Релиз отправлен в очередь. Импорт в {existing.get('path') or plan.root_path}."
 
     async def execute_prowlarr(self, plan, media):
@@ -889,7 +917,13 @@ class Acquisition:
             except ServiceError:
                 name, pending_rename = "", True
 
-        await service.grab(plan.prowlarr_indexer_id, plan.release_guid, client_id=client_id)
+        try:
+            await service.grab(plan.prowlarr_indexer_id, plan.release_guid, client_id=client_id)
+        except ServiceError as exc:
+            if exc.status is None or exc.status >= 500:
+                raise SubmissionUncertain("Prowlarr", "отправка релиза не подтверждена. Проверяю очередь",
+                                          exc.status) from None
+            raise
         result = f"Отправлено через Prowlarr в qBittorrent · категория «{category}»."
         if pending_rename:
             if name and await self.rename_download(category, plan.release_title, name, previous):
@@ -913,3 +947,18 @@ class Acquisition:
         except ServiceError:
             return False
         return False
+
+    async def normalize_queued_season(self, plan, hash_):
+        if not (plan.queue_title and plan.prowlarr_query and plan.item_id):
+            return
+        sonarr = self.ops.arr["series"]
+        original = await sonarr.get("parse", title=plan.release_title) or {}
+        if (original.get("series") or {}).get("id") == plan.item_id:
+            return
+        parsed = await sonarr.get("parse", title=plan.queue_title) or {}
+        if ((parsed.get("series") or {}).get("id") == plan.item_id
+                and (parsed.get("parsedEpisodeInfo") or {}).get("seasonNumber") == plan.season):
+            torrents = await self.ops.qb.list(hashes=hash_)
+            if any(row.get("hash") == hash_ and row.get("category") == IMPORT_CATEGORY["series"]
+                   and row.get("name") == plan.release_title for row in torrents):
+                await self.ops.qb.rename(hash_, plan.queue_title)
