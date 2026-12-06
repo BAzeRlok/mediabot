@@ -388,12 +388,20 @@ class Telegram:
             if self.guides.get(actor.key) is not draft:
                 return
             found = [(season, release) for season, release, _ in results if release]
-            unavailable = [str(season) for season, release, _ in results if not release]
+            unavailable = [str(season) for season, release, reason in results if not release
+                           and not isinstance(reason, ServiceError)]
+            by_error = {}
+            for season, _, reason in results:
+                if isinstance(reason, ServiceError):
+                    by_error.setdefault(str(reason), []).append(str(season))
+            errors = [f"Сезоны {', '.join(numbers)} · {reason}" for reason, numbers in by_error.items()]
             if not found:
+                status = "\n".join(errors)
                 if draft.request.seasons:
-                    return await self.display(msg, f"«{series_label(series)}»\nПодходящих раздач для {scope} не найдено.")
+                    status = status or f"Подходящих раздач для {scope} не найдено."
+                    return await self.display(msg, f"«{series_label(series)}»\n{status}")
                 return await self.show_missing_seasons(msg, actor, draft, series,
-                                                      notice="Автоподбор не нашёл подходящих раздач.")
+                                                      notice=status or "Автоподбор не нашёл подходящих раздач.")
             plans = [release.offer.plan for _, release in found]
             lines = [series_label(series), f'Медиатека · {series.get("path") or plans[0].root_path}',
                      f"Подобрано сезонов · {len(found)} · {disk_size(sum(p.size for p in plans))}"]
@@ -405,6 +413,7 @@ class Telegram:
                 lines.append(line)
             if unavailable:
                 lines.append("Подходящие раздачи не найдены для сезонов " + ", ".join(unavailable) + ".")
+            lines.extend(errors)
             if any(plan.prowlarr_query for plan in plans):
                 lines.append("Загрузки через Prowlarr получат категорию qBittorrent «sonarr».")
             title = "\n".join(lines)

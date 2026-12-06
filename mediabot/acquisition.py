@@ -139,6 +139,7 @@ class SearchInputs:
     indexers: list
     preferences: dict
     prowlarr_error: str | None = None
+    sonarr_gate: asyncio.Lock | None = None
 
 
 def request_from_text(text, force=False):
@@ -568,7 +569,7 @@ class Acquisition:
                     self.ops.db.preferences(actor.key)]
         if batch and self.ops.c.prowlarr.url:
             requests.append(self.prowlarr_client_error(kind))
-        return SearchInputs(*await asyncio.gather(*requests))
+        return SearchInputs(*await asyncio.gather(*requests), sonarr_gate=asyncio.Lock() if batch else None)
 
     async def prowlarr_client_error(self, kind):
         try:
@@ -576,6 +577,16 @@ class Acquisition:
         except ServiceError as exc:
             return str(exc)
         return ""
+
+    async def interactive_releases(self, service, item_id, season, available):
+        if not available or service.kind == "Sonarr" and time.monotonic() < self.sonarr_retry_at:
+            return []
+        try:
+            return await service.acquisition_releases(item_id, season)
+        except ServiceError:
+            if service.kind == "Sonarr":
+                self.sonarr_retry_at = time.monotonic() + 120
+            return []
 
     async def preview(self, actor, request, kind, media, *, inputs=None):
         inputs = inputs or await self.search_inputs(actor, kind)
@@ -603,16 +614,17 @@ class Acquisition:
             rows = await self.ops.prowlarr.search(fallback_query)
         elif existing:
             if self.ops.c.prowlarr.url:
-                rows = []
-                if available and (kind == "movie" or time.monotonic() >= self.sonarr_retry_at):
-                    try:
-                        rows = await service.acquisition_releases(existing["id"], request.season)
-                    except ServiceError:
-                        if kind == "series":
-                            self.sonarr_retry_at = time.monotonic() + 120
+                if inputs.sonarr_gate is not None:
+                    async with inputs.sonarr_gate:
+                        rows = await self.interactive_releases(service, existing["id"], request.season, available)
+                else:
+                    rows = await self.interactive_releases(service, existing["id"], request.season, available)
                 if not rows:
                     fallback_query = term
-                    rows = await self.ops.prowlarr.search(fallback_query)
+                    if inputs.sonarr_gate is not None:
+                        rows = await self.ops.prowlarr.search(fallback_query, retry=False)
+                    else:
+                        rows = await self.ops.prowlarr.search(fallback_query)
             else:
                 if not available:
                     raise ServiceError(service.kind, "нет торрентовых индексаторов для поиска")
@@ -798,14 +810,11 @@ class Acquisition:
                 try:
                     result = await self.preview(actor, replace(request, season=season), "series", media, inputs=inputs)
                 except ServiceError as exc:
-                    return season, None, str(exc)
+                    return season, None, exc
                 release = result.releases[0] if result.preferred else None
                 return season, release, result.text
 
-        first, *rest = seasons
-        # Try Sonarr first. If it times out, the rest can go directly to Prowlarr.
-        head = await preview_one(first)
-        return [head, *await asyncio.gather(*(preview_one(season) for season in rest))]
+        return await asyncio.gather(*(preview_one(season) for season in seasons))
 
     async def validate_batch(self, plans, pending_size):
         first = plans[0]

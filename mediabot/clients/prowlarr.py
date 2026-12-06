@@ -87,8 +87,9 @@ class Prowlarr(API):
     async def get(self, route, **params):
         return await self.request("GET", "/api/v1/" + route, params=params)
 
-    async def search(self, query):
-        return await self.get("search", query=query, type="search", limit=100)
+    async def search(self, query, *, retry=True):
+        return await self.request("GET", "/api/v1/search", retry=retry,
+                                  params={"query": query, "type": "search", "limit": 100})
 
     async def import_client(self, kind):
         category = IMPORT_CATEGORY[kind]

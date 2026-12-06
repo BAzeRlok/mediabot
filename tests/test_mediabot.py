@@ -389,8 +389,15 @@ class GuidedDownloadTests(Harness):
         ops.prowlarr.import_client = AsyncMock(return_value=12)
         ops.prowlarr.grab = AsyncMock()
 
-        async def search(query):
+        second_started = asyncio.Event()
+
+        async def search(query, *, retry=True):
             number = int(query[-2:])
+            if not retry:
+                if number == 1:
+                    await asyncio.wait_for(second_started.wait(), 2)
+                elif number == 7:
+                    second_started.set()
             if number == 11:
                 return []
             return [{"title": f"The X-Files S{number:02} 1080p H.264 MKV", "indexer": "Tracker", "indexerId": 8,
@@ -410,6 +417,7 @@ class GuidedDownloadTests(Harness):
         sonarr.profiles.assert_awaited_once()
         sonarr.get.assert_awaited_once_with("indexer")
         ops.prowlarr.import_client.assert_awaited_once_with("series")
+        self.assertTrue(all(not attempt.kwargs["retry"] for attempt in ops.prowlarr.search.await_args_list))
         ops.prowlarr.grab.assert_not_awaited()
         text = self.tg.display.await_args.args[1]
         self.assertIn("Подобрано сезонов · 2", text)
