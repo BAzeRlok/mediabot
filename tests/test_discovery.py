@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 from datetime import datetime
 from unittest.mock import AsyncMock, Mock, patch
@@ -22,11 +23,12 @@ def movie(title, released, *, score=8.2, votes=100, tmdb=1, year=2026):
 
 
 class PremiereTests(Harness):
-    async def set_up_catalogs(self, *, discover_status=200):
+    async def set_up_catalogs(self, *, discover_status=200, extended=False):
         self.requests = []
+        self.writes = []
         movies = [
             movie("Новый фильм", "2026-11-28T00:00:00Z") |
-            {"remotePoster": "https://image.tmdb.org/t/p/original/movie.jpg"},
+            {"remotePoster": "https://image.tmdb.org/t/p/original/movie.jpg", "youTubeTrailerId": "abcdefghijk"},
             movie("Удалённый по давности", "2026-01-02", tmdb=2),
             movie("Архивный фильм", "2005-01-01", tmdb=3, year=2005),
             movie("Скоро выйдет", "2026-12-10", tmdb=4),
@@ -47,23 +49,44 @@ class PremiereTests(Harness):
              "Id": "local-series", "ImageTags": {"Primary": "poster"}, "Overview": "История из Jellyfin."},
             {"Name": "Дубликат из Jellyfin", "Type": "Movie", "ProductionYear": 2026,
              "PremiereDate": "2026-11-28T00:00:00Z", "CommunityRating": 7.8,
-             "ProviderIds": {"Tmdb": "1"}, "Overview": "Описание фильма из медиатеки."},
+             "ProviderIds": {"Tmdb": "1"}, "Overview": "Описание фильма из медиатеки.",
+             "Id": "local-movie", "ProductionLocations": ["Канада"]},
         ]
+        if extended:
+            movies += [movie(f"Дополнительный фильм {index}", f"2026-11-{20 + index}", tmdb=100 + index)
+                       | {"overview": "English synopsis.", "genres": ["Drama"], "runtime": 108}
+                       for index in range(1, 5)]
 
         def handler(req):
+            if req.method == "POST":
+                self.assertEqual(req.url.path, "/api/v3/movie")
+                data = json.loads(req.content)
+                self.writes.append(data)
+                return httpx.Response(200, json=data | {"id": 80})
             self.assertEqual(req.method, "GET")
             self.requests.append(req.url)
             path = req.url.path
             if path == "/api/v3/importlist/movie":
                 self.assertEqual(dict(req.url.params), {"includeTrending": "true", "includePopular": "true"})
                 return httpx.Response(discover_status, json=movies)
-            if path == "/api/v3/calendar":
-                return httpx.Response(200, json=[movies[0]])
+            if path == "/api/v3/movie":
+                return httpx.Response(200, json=[movies[0] | {"hasFile": True}])
+            if path == "/api/v3/movie/lookup":
+                self.assertEqual(req.url.params["term"], "tmdb:104")
+                return httpx.Response(200, json=[movies[-1]])
+            if path == "/api/v3/qualityprofile":
+                return httpx.Response(200, json=[{"id": 5, "name": "Custom"}])
+            if path == "/api/v3/rootfolder":
+                return httpx.Response(200, json=[{"id": 4, "path": "/movies", "accessible": True}])
             if path == "/api/v3/series":
                 return httpx.Response(200, json=shows)
             if path == "/Items":
-                self.assertEqual(req.url.params["fields"], "ProviderIds,Overview")
+                self.assertIn("ProductionLocations", req.url.params["fields"])
                 return httpx.Response(200, json={"Items": library})
+            if req.url.host == "query.wikidata.org":
+                return httpx.Response(200, json={"results": {"bindings": [
+                    {"index": {"value": "1"}, "name": {"value": "США"}},
+                ]}})
             if path in {"/t/p/w500/movie.jpg", "/Items/local-series/Images/Primary"}:
                 return httpx.Response(200, content=b"catalog poster", headers={"Content-Type": "image/jpeg"})
             self.fail(f"Unexpected catalog request {path}")
@@ -76,7 +99,8 @@ class PremiereTests(Harness):
         ai.complete = AsyncMock(side_effect=AssertionError("Premieres went to AI"))
         ops.acquisition.lookup = AsyncMock(side_effect=AssertionError("Premieres went to title search"))
         tg = Telegram(ops, ai)
-        self.msg = Mock(edit_media=AsyncMock(), answer_photo=AsyncMock(), answer=AsyncMock(), display=AsyncMock())
+        self.msg = Mock(edit_media=AsyncMock(), answer_photo=AsyncMock(), answer=AsyncMock(), display=AsyncMock(),
+                        edit_reply_markup=AsyncMock(), reply_markup=None, message_id=55, photo=None)
         tg.display = self.msg.display
         self.addAsyncCleanup(tg.bot.session.close)
         self.enterContext(patch("mediabot.discovery.datetime", December2026))
@@ -122,6 +146,11 @@ class PremiereTests(Harness):
         self.msg.edit_media.assert_awaited_once()
         self.assertIn("Новый фильм", first)
         self.assertIn("Описание фильма из медиатеки.", first)
+        self.assertIn("Страна · Канада", first)
+        self.assertIn("✓ В медиатеке Jellyfin", first)
+        first_buttons = self.msg.edit_media.await_args.kwargs["reply_markup"].inline_keyboard
+        self.assertEqual(first_buttons[0][1].url, "https://www.youtube.com/watch?v=abcdefghijk")
+        self.assertNotIn("Добавить", [entry.text for row in first_buttons for entry in row])
         self.assertIn("Новый сериал", second)
         self.assertIn("Короткое описание сериала.", second)
         self.assertTrue(second.endswith("…"))
@@ -132,6 +161,51 @@ class PremiereTests(Harness):
         self.assertIn("История из Jellyfin.", third)
         self.assertIn("Проверено · Radarr Discover", third)
         self.assertIsNotNone(self.msg.answer_photo.await_args.kwargs["reply_markup"])
+
+    async def test_premiere_actions_and_next_page(self):
+        tg, actor = await self.set_up_catalogs(extended=True)
+        tg.ai.complete = AsyncMock(return_value={"content": '{"0":"Перевод описания фильма."}'})
+        await tg.process_text(self.msg, actor, "Новинки фильмов и сериалов")
+        first_page = self.card_texts()
+        self.assertEqual(len(first_page), 4)
+        self.assertIn("Перевод описания фильма.", first_page[1])
+        more_buttons = self.msg.answer.await_args.kwargs["reply_markup"].inline_keyboard
+        more = next(entry.callback_data for row in more_buttons for entry in row if entry.text == "Искать ещё")
+        self.msg.reply_markup = self.msg.answer.await_args.kwargs["reply_markup"]
+        details_buttons = self.msg.answer.await_args_list[0].kwargs["reply_markup"].inline_keyboard
+        more_details = next(entry.callback_data for entry in details_buttons[0] if entry.text == "Подробнее")
+        self.assertIn("search_query=", details_buttons[0][1].url)
+        await tg.handle_callback(self.msg, actor, more_details)
+        self.assertIn("Длительность · 108 мин", self.msg.answer.await_args.args[0])
+
+        tg.initial = AsyncMock(return_value=self.msg)
+        tg.guided = AsyncMock()
+        releases = next(entry.callback_data for row in details_buttons for entry in row if entry.text == "Найти релизы")
+        await tg.handle_callback(self.msg, actor, releases)
+        self.assertEqual(tg.guided.await_args.args[3][1]["tmdbId"], 104)
+        self.assertEqual(self.writes, [])
+
+        add = next(entry.callback_data for row in details_buttons for entry in row if entry.text == "Добавить")
+        await tg.handle_callback(self.msg, actor, add)
+        profile = tg.display.await_args.args[2].inline_keyboard[0][0].callback_data
+        await tg.handle_callback(self.msg, actor, profile)
+        root = tg.display.await_args.args[2].inline_keyboard[0][0].callback_data
+        await tg.handle_callback(self.msg, actor, root)
+        self.assertEqual(self.writes, [])
+        self.assertIn("мониторинг выключен", tg.display.await_args.args[1])
+        confirm = tg.display.await_args.args[2].inline_keyboard[0][0].callback_data
+        await tg.handle_callback(self.msg, actor, confirm)
+        self.assertEqual(len(self.writes), 1)
+        self.assertEqual(self.writes[0]["tmdbId"], 104)
+        self.assertFalse(self.writes[0]["monitored"])
+        self.assertEqual(self.writes[0]["addOptions"], {"searchForMovie": False})
+
+        self.msg.reset_mock()
+        await tg.handle_callback(self.msg, actor, more)
+        second_page = "\n".join(self.card_texts())
+        self.assertNotIn("Новый фильм", second_page)
+        self.assertIn("Дополнительный фильм 1", second_page)
+        self.msg.edit_reply_markup.assert_awaited_once()
 
     async def test_home_assistant_premiere_result_stays_text(self):
         tg, actor = await self.set_up_catalogs()

@@ -4,6 +4,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field, replace
+from textwrap import shorten
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
@@ -14,7 +15,7 @@ from . import models as m
 from .acquisition import (DOWNLOAD_REPLY, YEAR_REPLY, ReleaseDetail, Request, refine, request_from_text,
                           same_title, season_selection)
 from .clients.http import ServiceError
-from .discovery import discovery_request, premiere_poster, recent_premieres
+from .discovery import PROVIDERS, discovery_request, premiere_countries, premiere_poster, recent_premieres
 from .notifications import CATEGORIES, LABELS
 from .security import RateLimit, magnet_link, torrent_file
 from .series import is_season_question, series_label
@@ -242,18 +243,48 @@ class Telegram:
         results = await recent_premieres(self.ops, actor, request)
         if not results.items:
             return await self.display(msg, results.text(), keys([[back()]]))
-        posters = await asyncio.gather(*(premiere_poster(self.ops, item) for item in results.items))
-        for index, (item, poster) in enumerate(zip(results.items, posters, strict=True)):
+        return await self.premiere_page(msg, actor, results, 0)
+
+    def premiere_buttons(self, actor, item, *, details=True):
+        trailer, link = item.trailer()
+        rows = [[self.option(actor, "Подробнее", "premiere-details", item)] if details else []]
+        rows[0].append(button(trailer, url=link))
+        actions = []
+        if item.identity.isascii() and item.identity.isdecimal() and self.ops.arr[item.kind].endpoint.url:
+            if actor.admin and not (item.in_catalog or item.jellyfin_id):
+                actions.append(self.option(actor, "Добавить", "choose-profile", (item.kind, int(item.identity), False)))
+            actions.append(self.option(actor, "Найти релизы", "premiere-releases", item))
+        if actions:
+            rows.append(actions)
+        if not details and item.jellyfin_id and (link := self.ops.jelly.link(item.jellyfin_id)):
+            rows.append([button("Открыть в Jellyfin", url=link)])
+        return rows
+
+    async def premiere_page(self, msg, actor, results, offset):
+        items = results.items[offset:offset + 4]
+        if not items:
+            return await self.display(msg, "Все подходящие новинки уже показаны.", keys([[back()]]))
+        posters, countries, translations = await asyncio.gather(
+            asyncio.gather(*(premiere_poster(self.ops, item) for item in items)),
+            premiere_countries(self.ops.jelly.http, items),
+            self.ai.translate_overviews(item.overview for item in items),
+        )
+        for index, (item, poster) in enumerate(zip(items, posters, strict=True)):
+            item = replace(item, countries=item.countries or countries.get(index, ()),
+                           overview=translations.get(item.overview, item.overview))
             first = index == 0
-            last = index == len(results.items) - 1
+            last = index == len(items) - 1
             parts = [results.title] if first else []
-            parts.append(item.label())
+            parts.append("\n".join([item.label(), *item.facts()]))
             if item.overview:
-                parts.append(item.overview)
-            if last:
+                parts.append(shorten(item.overview, width=280, placeholder="…"))
+            if last and offset == 0:
                 parts.append("\n".join(results.notes))
             caption = self.ai.redact.text("\n\n".join(parts))
-            markup = keys([[back()]]) if last else None
+            buttons = self.premiere_buttons(actor, item)
+            if last and offset + len(items) < len(results.items):
+                buttons.append([self.option(actor, "Искать ещё", "premiere-more", (results, offset + len(items)))])
+            markup = keys(buttons)
             if poster:
                 image = BufferedInputFile(poster, filename="poster.jpg")
                 try:
@@ -269,6 +300,29 @@ class Telegram:
             else:
                 await msg.answer(caption, reply_markup=markup, link_preview_options=NO_PREVIEW,
                                  disable_notification=True)
+
+    async def premiere_details(self, msg, actor, item):
+        lines = [item.label(), *item.facts()]
+        if item.original_title and item.original_title != item.title:
+            lines.append(f"Оригинальное название · {item.original_title[:185]}")
+        if item.genres:
+            lines.append("Жанры · " + ", ".join(item.genres)[:180])
+        if item.minutes:
+            lines.append(f"Длительность · {item.minutes} мин")
+        if item.overview:
+            lines.extend(("", item.overview))
+        return await msg.answer(self.ai.redact.text("\n".join(lines)),
+                                reply_markup=keys(self.premiere_buttons(actor, item, details=False)),
+                                link_preview_options=NO_PREVIEW)
+
+    async def premiere_releases(self, msg, actor, item):
+        service = self.ops.arr[item.kind]
+        rows = await service.lookup(f"{PROVIDERS[item.kind]}:{item.identity}")
+        match = next((row for row in rows if str(row.get(service.external)) == item.identity), None)
+        if not match:
+            raise ServiceError(service.kind, "новинка не найдена в каталоге")
+        request = Request(item.title, item.kind, item.released.year)
+        return await self.guided(await self.initial(msg), actor, request, (item.kind, match))
 
     async def guided(self, msg, actor, request, selected=None):
         old = self.guides.get(actor.key)
@@ -696,7 +750,7 @@ class Telegram:
             k = kind.removeprefix("find-")
             ext = data.get("tmdbId" if k == "movie" else "tvdbId")
             if ext:
-                detail_buttons.append([self.option(actor, "Выбрать качество и добавить", "choose-profile", (k, ext))])
+                detail_buttons.append([self.option(actor, "Выбрать качество и добавить", "choose-profile", (k, ext, True))])
         catalog_kind = kind.removeprefix("find-")
         if catalog_kind in {"movie", "series"}:
             external = data.get("tmdbId" if catalog_kind == "movie" else "tvdbId")
@@ -755,6 +809,20 @@ class Telegram:
             return await self.guided(msg, actor, replace(draft.request, season=selected, redownload=False), draft.selected)
         if action == "query":
             return await self.query(msg, actor, value)
+        if action == "premiere-more":
+            await self.premiere_page(await self.initial(msg), actor, *value)
+            if msg.reply_markup:
+                rows = [[entry for entry in row if entry.callback_data != "u:" + token]
+                        for row in msg.reply_markup.inline_keyboard]
+                try:
+                    await msg.edit_reply_markup(reply_markup=keys(rows))
+                except TelegramBadRequest as exc:
+                    log.info("premiere_page_button_update_failed type=%s", type(exc).__name__)
+            return
+        if action == "premiere-details":
+            return await self.premiere_details(msg, actor, value)
+        if action == "premiere-releases":
+            return await self.premiere_releases(msg, actor, value)
         if action == "voice-models":
             return await self.voice_models(msg, actor, *value)
         if action == "voice-model":
@@ -820,19 +888,21 @@ class Telegram:
                 [back()],
             ]))
         elif action == "choose-profile":
-            kind, ext = value
+            kind, ext, monitored = value
             profiles = await self.ops.call(actor, "manage_catalog", {"kind": kind, "view": "profiles"})
-            return await self.display(msg, "Выберите профиль качества", keys([
-                [self.option(actor, row["name"], "choose-root", (kind, ext, row["id"]))] for row in profiles[:20]] + [[back()]]))
+            rows = [[self.option(actor, row["name"], "choose-root", (kind, ext, row["id"], monitored))]
+                    for row in profiles[:20]]
+            return await self.display(msg, "Выберите профиль качества", keys(rows + [[back()]]))
         elif action == "choose-root":
-            kind, ext, profile = value
+            kind, ext, profile, monitored = value
             roots = await self.ops.call(actor, "manage_catalog", {"kind": kind, "view": "roots"})
-            return await self.display(msg, "Выберите корневой каталог", keys([
-                [self.option(actor, row["path"], "add-media", (kind, ext, profile, row["id"]))] for row in roots[:20]] + [[back()]]))
+            rows = [[self.option(actor, row["path"], "add-media", (kind, ext, profile, row["id"], monitored))]
+                    for row in roots[:20] if row.get("accessible") is not False]
+            return await self.display(msg, "Выберите корневой каталог", keys(rows + [[back()]]))
         elif action == "add-media":
-            kind, ext, profile, root = value
+            kind, ext, profile, root, monitored = value
             result = await self.ops.call(actor, "add_media", {"kind": kind, "external_id": ext, "profile_id": profile,
-                                                             "root_id": root}, can_propose=True)
+                                                             "root_id": root, "monitored": monitored}, can_propose=True)
         else:
             raise ServiceError("Бот", "действие недоступно")
         return await self.confirmation(msg, result)
