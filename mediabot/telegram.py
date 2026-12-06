@@ -15,7 +15,7 @@ from . import models as m
 from .acquisition import (DOWNLOAD_REPLY, YEAR_REPLY, ReleaseDetail, Request, refine, request_from_text,
                           same_title, season_selection)
 from .clients.http import ServiceError
-from .discovery import PROVIDERS, discovery_request, premiere_countries, premiere_poster, recent_premieres
+from .discovery import PROVIDERS, PremiereResults, discovery_request, premiere_countries, premiere_poster, recent_premieres
 from .notifications import CATEGORIES, LABELS
 from .security import RateLimit, magnet_link, torrent_file
 from .series import is_season_question, series_label
@@ -31,6 +31,8 @@ NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 SEARCH = {"movie", "series", "search", "releases", "library-search"}
 POSTER_REPLY = re.compile(r"(?:(?:покажи(?:те)?|пришли(?:те)?|отправь(?:те)?|можно)\s+)?"
                           r"(?:все\s+)?постеры?(?:\s+вариантов)?(?:,?\s+пожалуйста)?")
+MORE_PREMIERES = {"еще", "покажи еще", "искать еще", "найди еще", "следующая страница"}
+PREMIERE_PAGE_SIZE = 4
 DIRECT = {
     "movies": ("manage_catalog", {"kind": "movie", "view": "list"}, "Каталог фильмов", "movie"),
     "tv": ("manage_catalog", {"kind": "series", "view": "list"}, "Каталог сериалов", "series"),
@@ -39,8 +41,8 @@ DIRECT = {
     "recent": ("library", {"mode": "recent", "days": 7}, "Медиатека за неделю", "jelly"),
     "recommend": ("library", {"mode": "recommend", "kind": "Movie"}, "Что посмотреть в Jellyfin", "jelly"),
     "calendar": ("calendar", {}, "Календарь на неделю", "calendar"),
-    "files": ("server", {"view": "files"}, "Файлы и каталоги", "server"),
-    "organize": ("server", {"view": "unimported"}, "Файлы, возможно ожидающие импорта", "server"),
+    "files": ("server", {"view": "files"}, "Самые большие фильмы и сериалы", "server"),
+    "organize": ("server", {"view": "unimported"}, "Проверка импорта в Sonarr и Radarr", "server"),
     "disk": ("server", {"view": "disk_summary"}, "Сводка диска", "server"),
     "status": ("server", {}, "Состояние сервисов", "server"),
     "indexers": ("server", {"view": "indexers"}, "Индексаторы", "server"),
@@ -92,6 +94,14 @@ class SearchDraft:
     can_redownload: bool = False
 
 
+@dataclass
+class PremierePager:
+    results: PremiereResults
+    expires: float
+    offset: int = 0
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
 class Guard(BaseMiddleware):
     def __init__(self, ops, rate):
         self.ops, self.rate = ops, rate
@@ -120,6 +130,7 @@ class Telegram:
         self.rate = RateLimit()
         self.waiting = {}
         self.guides = {}
+        self.premiere_pagers = {}
         self.guard = Guard(ops, self.rate)
         self.dp.message.outer_middleware(self.guard)
         self.dp.callback_query.outer_middleware(self.guard)
@@ -189,6 +200,7 @@ class Telegram:
             return await self.display(msg, "Ожидающие подтверждения отменены.", menu())
         if target == "reset":
             self.guides.pop(actor.key, None)
+            self.premiere_pagers.pop(actor.key, None)
             await self.ops.db.reset(actor.key)
             return await self.display(msg, "История диалога очищена.", menu())
         if target in SEARCH:
@@ -242,8 +254,27 @@ class Telegram:
     async def show_premieres(self, msg, actor, request):
         results = await recent_premieres(self.ops, actor, request)
         if not results.items:
+            self.premiere_pagers.pop(actor.key, None)
             return await self.display(msg, results.text(), keys([[back()]]))
-        return await self.premiere_page(msg, actor, results, 0)
+        pager = PremierePager(results, time.monotonic() + 600)
+        self.premiere_pagers[actor.key] = pager
+        return await self.next_premieres(msg, actor, pager)
+
+    async def next_premieres(self, msg, actor, pager, expected_offset=None):
+        async with pager.lock:
+            current = self.premiere_pagers.get(actor.key)
+            if current is not pager or time.monotonic() >= pager.expires:
+                if expected_offset is None:
+                    return await self.display(msg, "Подборка устарела. Спросите о новинках ещё раз.")
+                return
+            if expected_offset is not None and pager.offset != expected_offset:
+                return
+            if pager.offset >= len(pager.results.items):
+                return await self.display(msg, "Все подходящие новинки уже показаны.", keys([[back()]]))
+            if expected_offset is not None:
+                msg = await self.initial(msg)
+            await self.premiere_page(msg, actor, pager)
+            pager.offset += PREMIERE_PAGE_SIZE
 
     def premiere_buttons(self, actor, item, *, details=True):
         trailer, link = item.trailer()
@@ -260,10 +291,9 @@ class Telegram:
             rows.append([button("Открыть в Jellyfin", url=link)])
         return rows
 
-    async def premiere_page(self, msg, actor, results, offset):
-        items = results.items[offset:offset + 4]
-        if not items:
-            return await self.display(msg, "Все подходящие новинки уже показаны.", keys([[back()]]))
+    async def premiere_page(self, msg, actor, pager):
+        results, offset = pager.results, pager.offset
+        items = results.items[offset:offset + PREMIERE_PAGE_SIZE]
         posters, countries, translations = await asyncio.gather(
             asyncio.gather(*(premiere_poster(self.ops, item) for item in items)),
             premiere_countries(self.ops.jelly.http, items),
@@ -274,7 +304,8 @@ class Telegram:
                            overview=translations.get(item.overview, item.overview))
             first = index == 0
             last = index == len(items) - 1
-            parts = [results.title] if first else []
+            heading = f"{results.title} · стр. {offset // PREMIERE_PAGE_SIZE + 1}" if offset else results.title
+            parts = [heading] if first else []
             parts.append("\n".join([item.label(), *item.facts()]))
             if item.overview:
                 parts.append(shorten(item.overview, width=280, placeholder="…"))
@@ -283,7 +314,7 @@ class Telegram:
             caption = self.ai.redact.text("\n\n".join(parts))
             buttons = self.premiere_buttons(actor, item)
             if last and offset + len(items) < len(results.items):
-                buttons.append([self.option(actor, "Искать ещё", "premiere-more", (results, offset + len(items)))])
+                buttons.append([self.option(actor, "Искать ещё", "premiere-more", (pager, offset + PREMIERE_PAGE_SIZE))])
             markup = keys(buttons)
             if poster:
                 image = BufferedInputFile(poster, filename="poster.jpg")
@@ -810,7 +841,7 @@ class Telegram:
         if action == "query":
             return await self.query(msg, actor, value)
         if action == "premiere-more":
-            await self.premiere_page(await self.initial(msg), actor, *value)
+            await self.next_premieres(msg, actor, *value)
             if msg.reply_markup:
                 rows = [[entry for entry in row if entry.callback_data != "u:" + token]
                         for row in msg.reply_markup.inline_keyboard]
@@ -1075,12 +1106,14 @@ class Telegram:
         self.waiting.pop(actor.key, None)
         if target and target.startswith("pref:"):
             return await self.setting_value(msg, actor, target.removeprefix("pref:"), text)
+        answer = " ".join(text.strip(" .!?").casefold().split())
+        if answer.replace("ё", "е") in MORE_PREMIERES and (pager := self.premiere_pagers.get(actor.key)):
+            return await self.next_premieres(msg, actor, pager)
         if premieres := discovery_request(text, target):
             return await self.show_premieres(msg, actor, premieres)
         draft = self.guides.get(actor.key)
         if draft and draft.expires <= now:
             draft = None
-        answer = " ".join(text.strip(" .!?").casefold().split())
         request = request_from_text(text, force=target == "search")
         selected_series = draft and draft.selected and draft.selected[0] == "series"
         numbers = request.seasons if request and request.seasons else (

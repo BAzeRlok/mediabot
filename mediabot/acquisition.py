@@ -56,6 +56,9 @@ AUDIO_TRACK_TITLE = re.compile(r"^[ \t]*(?:Title|Название|Заголов
 SUBTITLES = r"(?:субтитр\w*|subtitles?|subs?)(?:\s*[:=–—-]?\s*)"
 ARCHIVE = re.compile(r"(?<!\w)(?:bdmv|video_ts|dvd[59]|iso|rar)(?!\w)", re.I)
 PACK = re.compile(r"(?:\bs(\d{1,2})\b|\b(?:сезон|season)\s*(\d{1,2})\b|\b(\d{1,2})\s+сезон\b)", re.I)
+PACK_RANGE = re.compile(r"\bs(?P<season>\d{1,2})[ ._-]*e0{0,2}1\s*[-–—]\s*"
+                        r"(?:s(?P<last_season>\d{1,2})[ ._-]*)?e?(?P<last>\d{1,3})\b"
+                        r"(?:\s*(?:of|из)\s*(?P<total>\d{1,3})\b)?", re.I)
 EPISODE = re.compile(r"\bs\d{1,2}[ ._-]*e\d{1,3}\b|\b\d{1,2}x\d{2,3}\b|\b(?:серии|эпизоды)\s*[:№]?\s*\d", re.I)
 MULTISEASON = re.compile(r"(?:сезон\w*|seasons?|(?<!\w)s)\s*\d{1,2}\s*[-–—+]\s*s?\d{1,2}", re.I)
 COLLECTION = re.compile(r"\b(?:сборник|коллекция|collection)\b|(?<!\d)(?:19|20)\d{2}\s*[-–—]\s*(?:19|20)\d{2}", re.I)
@@ -198,6 +201,9 @@ def request_from_text(text, force=False):
     year = YEAR.search(text)
     if year:
         text = ANIMATED_SUFFIX.sub("", text[:year.start()])
+    if kind is None and (suffix := re.search(r"\s+(сериал|фильм)$", text.rstrip(), re.I)):
+        kind = "series" if suffix[1].casefold() == "сериал" else "movie"
+        text = text[:suffix.start()]
     title = text.strip(" ,.!«»\"'")
     if (not title and not (missing or monitor)) or len(title) > 180:
         return None
@@ -285,9 +291,22 @@ def same_indexer(value):
     return title_key(re.sub(r"\s*\(Prowlarr\)\s*$", "", value, flags=re.I))
 
 
-def season_pack(title, season):
+def season_episode_total(media, season):
+    return next(((row.get("statistics") or {}).get("totalEpisodeCount") for row in media.get("seasons") or []
+                 if row.get("seasonNumber") == season), None)
+
+
+def season_pack(title, season, episode_total=None):
     found = {int(next(group for group in match.groups() if group)) for match in PACK.finditer(title)}
-    return found == {season} and not EPISODE.search(title) and not MULTISEASON.search(title)
+    if MULTISEASON.search(title):
+        return False
+    if match := PACK_RANGE.search(title):
+        last, total = int(match["last"]), int(match["total"] or 0)
+        outside = title[:match.start()] + " " + title[match.end():]
+        return (int(match["season"]) == season and int(match["last_season"] or season) == season
+                and (not found or found == {season}) and not EPISODE.search(outside) and not PACK_RANGE.search(outside)
+                and last > 0 and bool(total or episode_total) and all(last == count for count in (total, episode_total) if count))
+    return found == {season} and not EPISODE.search(title)
 
 
 def matching_release(row, media, kind, season):
@@ -295,7 +314,7 @@ def matching_release(row, media, kind, season):
     if kind == "movie" and (COLLECTION.search(title) or not re.search(
             rf"(?<!\d){media.get('year')}(?!\d)", title) and media.get("year")):
         return False
-    if kind == "series" and not season_pack(title, season):
+    if kind == "series" and not season_pack(title, season, season_episode_total(media, season)):
         return False
     if kind == "series" and media.get("id") and row.get("mappedSeriesId") == media["id"]:
         return True
@@ -311,8 +330,15 @@ def sonarr_queue_title(title, media, season):
     local, separator, original = title.partition(" / ")
     if not separator or not re.search(r"[а-яё]", local, re.I):
         return ""
+    while True:
+        local, separator, rest = original.partition(" / ")
+        if not separator or not re.search(r"[а-яё]", local, re.I) or re.search(r"[a-z]", local, re.I):
+            break
+        original = rest
     if not matching_release({"title": original}, media, "series", season):
         return ""
+    original = PACK_RANGE.sub(f"S{season:02d}", original, count=1)
+    original = re.sub(r"\s*/\s+(?=S\d{1,2}\b)", " ", original, flags=re.I)
     return re.sub(r"\[S(\d{1,2})\]\s*(?:\((?:19|20)\d{2}\)\s*)?",
                   lambda match: f"S{int(match[1]):02d} ", original, flags=re.I).strip()
 
@@ -588,7 +614,7 @@ class Acquisition:
                 self.sonarr_retry_at = time.monotonic() + 120
             return []
 
-    async def preview(self, actor, request, kind, media, *, inputs=None):
+    async def preview(self, actor, request, kind, media, *, inputs=None, prowlarr_only=False):
         inputs = inputs or await self.search_inputs(actor, kind)
         service = self.ops.arr[kind]
         external = media[service.external]
@@ -609,9 +635,9 @@ class Acquisition:
             term += f" S{request.season:02d}"
         elif media.get("year"):
             term += f" {media['year']}"
-        fallback_query = term if request.redownload and self.ops.c.prowlarr.url else None
+        fallback_query = term if (request.redownload or prowlarr_only) and self.ops.c.prowlarr.url else None
         if fallback_query:
-            rows = await self.ops.prowlarr.search(fallback_query)
+            rows = await self.ops.prowlarr.search(fallback_query, retry=inputs.sonarr_gate is None)
         elif existing:
             if self.ops.c.prowlarr.url:
                 if inputs.sonarr_gate is not None:
@@ -710,6 +736,16 @@ class Acquisition:
         source = "Prowlarr" if fallback_query else service.kind
         if not candidates:
             details = tuple(release_detail(row, proof, excluded, False, source) for row, proof, excluded, _ in checked)
+            if kind == "series" and existing and not verified and not fallback_query and self.ops.c.prowlarr.url:
+                try:
+                    fallback = await self.preview(actor, request, kind, media, inputs=inputs, prowlarr_only=True)
+                except ServiceError:
+                    if not details:
+                        raise
+                else:
+                    found = {(same_indexer(row.indexer), row.title) for row in fallback.releases}
+                    others = tuple(row for row in details if (same_indexer(row.indexer), row.title) not in found)
+                    return replace(fallback, releases=fallback.releases + others)
             if verified and existing:
                 profile = self.profile(request, inputs.profiles, existing, "")
                 row, proof, _ = verified[0]
@@ -872,7 +908,8 @@ class Acquisition:
                        and r.get("guid") and r.get("indexerId") and r.get("protocol") == "torrent"
                        and (not ((plan.manual_quality or plan.manual_seeds) and plan.item_id) or r["guid"] == plan.release_guid)
                        and not disc_or_archive(r)
-                       and (plan.season is None or r.get("fullSeason") is not False)]
+                       and (plan.season is None or r.get("fullSeason") is not False
+                            or PACK_RANGE.search(r["title"]) and matching_release(r, existing, plan.kind, plan.season))]
             exact = [r for r in matches if r["guid"] == plan.release_guid]
             matches = exact or matches
             if len(matches) != 1:

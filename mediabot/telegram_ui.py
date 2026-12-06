@@ -12,7 +12,7 @@ COMMANDS = {
     "search": "Найти фильм или сериал для загрузки", "downloads": "Загрузки", "speed": "Скорость загрузки и отдачи",
     "movies": "Каталог фильмов", "tv": "Каталог сериалов", "missing": "Чего нет в каталоге",
     "calendar": "Календарь релизов", "recommend": "Рекомендации из медиатеки",
-    "recent": "Недавно добавленное", "files": "Крупные файлы и дубликаты",
+    "recent": "Недавно добавленное", "files": "Самые большие фильмы и сериалы",
     "organize": "Проверка импорта", "scan": "Запросить обновление Jellyfin", "disk": "Место на дисках",
     "status": "Состояние сервисов", "notifications": "Категории уведомлений",
     "settings": "Предпочтения", "cancel": "Отменить подтверждения", "reset": "Сбросить диалог",
@@ -83,14 +83,10 @@ def disk_overview(result):
     for index, disk in enumerate(disks, 1):
         total, free = (disk_size(disk[key]) for key in ("total_bytes", "free_bytes"))
         lines = [f"Диск {index}"] if len(disks) > 1 else []
-        labels = [f"{c['name']} {disk_size(c['bytes'])}{' *' if c['partial'] else ''}" for c in disk["categories"]]
+        labels = [f"{c['name']} {disk_size(c['bytes'])}" for c in disk["categories"]]
         blocks.append("\n".join([*lines, f"Свободно - {free} из {total}", *labels]))
     notes = []
-    if result["shared_files"]:
-        notes.append("Файлы с общими жёсткими ссылками учтены один раз.")
-    if any(c["partial"] for disk in result["disks"] for c in disk["categories"]):
-        notes.append("* Размер категории рассчитан по доступной части каталога.")
-    if blocks and result.get("catalog"):
+    if blocks:
         notes.append("По данным Sonarr и Radarr. Размеры категорий включают импортированные файлы.")
     if "torrent_bytes" in result:
         downloaded = result["torrent_bytes"]

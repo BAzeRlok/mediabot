@@ -374,6 +374,41 @@ class GuidedDownloadTests(Harness):
         self.assertIn("The X-Files", bot.display.await_args.args[1])
         self.assertEqual(sonarr.write.await_count, 1)
 
+    async def test_visionquest_alias_finds_complete_episode_range(self):
+        ops, actor = await self.set_up_download()
+        sonarr = ops.arr["series"]
+        series = {"id": 71, "tvdbId": 426606, "title": "VisionQuest", "year": 2026, "path": "/tv/VisionQuest",
+                  "qualityProfileId": 7, "seasons": [{"seasonNumber": 1, "statistics":
+                  {"totalEpisodeCount": 8, "episodeFileCount": 0}}]}
+        sonarr.lookup = AsyncMock(return_value=[series])
+        sonarr.collection = AsyncMock(return_value=[series])
+        sonarr.roots = AsyncMock(return_value=[{"id": 7, "path": "/tv", "freeSpace": 10**12}])
+        sonarr.profiles = AsyncMock(return_value=[{"id": 7, "name": "Custom"}])
+        sonarr.get = AsyncMock(return_value=[{"name": "Tracker", "enableInteractiveSearch": True, "protocol": "torrent"}])
+        full = {"title": "Квест Вижна / Квест Вижена / VisionQuest / S1E1-8 of 8 WEB-DL 1080p H.264 RHS",
+                "guid": "full", "indexer": "Tracker", "indexerId": 8, "size": 1_000_000_000,
+                "protocol": "torrent", "seeders": 10, "fullSeason": False}
+        partial = full | {"title": full["title"].replace("E1-8", "E1-6"), "guid": "partial"}
+        sonarr.acquisition_releases = AsyncMock(return_value=[full, partial])
+        sonarr.write = AsyncMock()
+        await self.tg.process_text(None, actor, "вижин квест сериал")
+        sonarr.lookup.assert_awaited_once_with("tvdb:426606")
+        sonarr.acquisition_releases.assert_awaited_once_with(71, 1)
+        draft = self.tg.guides[actor.key]
+        self.assertIn("VisionQuest", draft.offer)
+        self.assertEqual([item.offer.plan.release_guid for item in draft.releases if item.offer], ["full"])
+        self.assertIn("VisionQuest S01", draft.releases[0].offer.plan.queue_title)
+        sonarr.write.assert_not_awaited()
+        await ops.approve(actor, draft.proposal)
+        sonarr.write.assert_awaited_once_with("POST", "release", json={"indexerId": 8, "guid": "full"})
+
+        sonarr.acquisition_releases.return_value = [partial]
+        ops.prowlarr.search = AsyncMock(return_value=[full])
+        ops.prowlarr.import_client = AsyncMock(return_value=4)
+        preview = await ops.acquisition.preview(actor, replace(draft.request, season=1), "series", series)
+        self.assertEqual(preview.preferred.plan.prowlarr_query, "VisionQuest S01")
+        self.assertEqual(preview.preferred.plan.release_guid, "full")
+
     async def test_auto_batches_verified_seasons_via_prowlarr_after_sonarr_timeout(self):
         ops, actor = await self.set_up_download()
         sonarr = ops.arr["series"]

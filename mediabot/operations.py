@@ -55,7 +55,7 @@ TOOLS = {
                     "избранное, сессии и рекомендации. mode=history показывает последние просмотры фильмов "
                     "и эпизодов в обратном порядке, LastPlayedDate передаётся в часовом поясе сервера.", "library"),
     "downloads": Tool(m.Downloads, "Список qBittorrent, статус, скорость, категории, теги и ошибки.", "downloads"),
-    "server": Tool(m.Server, "Состояние сервисов, файлы и индексаторы. Для объёма, свободного места и размеров "
+    "server": Tool(m.Server, "Состояние сервисов, импорт и индексаторы. Для объёма, свободного места и размеров "
                    "категорий одного или нескольких дисков используй view=disk_summary.", "server"),
     "add_media": Tool(m.AddMedia, "Предложить добавить фильм или сериал, не запуская поиск. "
                      "Укажи существующие profile_id и root_id. Для сезона передай его номер.", "prepare_add", True),
@@ -97,8 +97,6 @@ class Operations:
         self.acquisition = Acquisition(self)
         self.guided_jobs = GuidedJobs(self)
         self.refs = {}
-        self.inventory_lock = asyncio.Lock()
-        self.inventory_cache = None
 
     def actor(self, user):
         if user not in self.c.allowed:
@@ -152,15 +150,6 @@ class Operations:
 
     async def series_file_counts(self, series):
         sonarr = self.arr["series"]
-        path = series.get("path") or ""
-        if path.startswith("/tv/") and (tv := files.mounted(self.c.mount_root, ("tv",)).get("tv")):
-            episodes, file_rows = await asyncio.gather(sonarr.get("episode", seriesId=series["id"]),
-                                                       sonarr.get("episodefile", seriesId=series["id"]))
-            try:
-                present = await asyncio.to_thread(files.present_sonarr_files, tv, path, file_rows)
-            except (OSError, ValueError):
-                raise ServiceError("Sonarr", "не удалось сверить файлы на подключённом диске") from None
-            return episode_statistics(episodes, present)
         seasons = season_statistics(series.get("seasons") or [])
         if not seasons:
             seasons = episode_statistics(await sonarr.get("episode", seriesId=series["id"]))
@@ -342,35 +331,33 @@ class Operations:
         if args.view == "status":
             return await self.status()
         if args.view == "disk":
-            local = await asyncio.to_thread(files.disk, self.c.mount_root)
-            return local or files.catalog_disk_rows(await self.catalog_disks(with_sizes=False))
+            return files.catalog_disk_rows(await self.catalog_disks(with_sizes=False))
         if args.view == "disk_summary":
             return await self.disk_report()
         if args.view == "indexers":
             config, health = await asyncio.gather(self.prowlarr.get("indexer"), self.prowlarr.get("health"))
             return {"индексаторы": [compact(row, "id name enable protocol priority") for row in config],
                     "проверки": [compact(row, "source type message") for row in health]}
-        result = await self.file_inventory()
-        if args.view == "unimported":
-            return files.unimported(result)
-        return {key: {k: v for k, v in row.items() if k not in {"media", "занято_байт"}}
-                if isinstance(row, dict) else row for key, row in result.items() if key != "общие_файлы"}
+        async def service_report(kind, arr):
+            try:
+                if args.view == "unimported":
+                    queue = records(await arr.queue(page_size=50, include_unknown=True))
+                    return [compact(row, "title status trackedDownloadStatus trackedDownloadState errorMessage statusMessages")
+                            for row in queue if row.get("trackedDownloadStatus") in {"warning", "error"}
+                            or row.get("trackedDownloadState") in {"importPending", "importBlocked", "importFailed"}][:10]
+                collection = await arr.collection()
+                sizes = [(size, row) for row in collection
+                         if type(size := files.catalog_item_size(kind, row)) is int and size > 0]
+                return [{"название": row["title"], "байты": size}
+                        for size, row in sorted(sizes, key=lambda pair: pair[0], reverse=True)[:5]]
+            except ServiceError as exc:
+                return {"ошибка": str(exc)}
 
-    async def file_inventory(self):
-        async with self.inventory_lock:
-            if self.inventory_cache is None or self.inventory_cache[0] < time.monotonic():
-                self.inventory_cache = (time.monotonic() + 300,
-                                        await asyncio.to_thread(files.inventory, self.c.mount_root))
-            return self.inventory_cache[1]
+        services = [(kind, arr) for kind, arr in self.arr.items() if arr.endpoint.url]
+        reports = await asyncio.gather(*(service_report(kind, arr) for kind, arr in services))
+        return {arr.kind: data or "Пусто" for (_, arr), data in zip(services, reports, strict=True)}
 
     async def disk_report(self):
-        mounted = files.mounted(self.c.mount_root, files.CATEGORIES)
-
-        async def media_disks():
-            if not mounted:
-                return await self.catalog_disks(with_sizes=True)
-            return await asyncio.to_thread(files.disk_summary, self.c.mount_root, await self.file_inventory())
-
         async def torrent_bytes():
             try:
                 async with asyncio.timeout(5):
@@ -378,9 +365,9 @@ class Operations:
             except (ServiceError, TimeoutError):
                 return None
 
-        if "downloads" in mounted or not self.c.qb_url:
-            return await media_disks()
-        report, downloaded = await asyncio.gather(media_disks(), torrent_bytes())
+        if not self.c.qb_url:
+            return await self.catalog_disks(with_sizes=True)
+        report, downloaded = await asyncio.gather(self.catalog_disks(with_sizes=True), torrent_bytes())
         return {**report, "torrent_bytes": downloaded}
 
     async def catalog_disks(self, *, with_sizes):

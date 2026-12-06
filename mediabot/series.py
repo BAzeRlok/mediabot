@@ -15,7 +15,10 @@ QUESTIONS = tuple(re.compile(REQUEST_PREFIX + question + r"\s*\?*", re.I) for qu
 CONTEXT_QUESTION = re.compile(REQUEST_PREFIX + r"(?:какие(?:\s+сезоны)?\s+(?:уже\s+)?(?:скачаны|загружены)|"
                               r"сколько\s+сезонов\s+(?:уже\s+)?(?:скачано|загружено))\s*[?!.]*", re.I)
 # TVDB identity is stable even when Sonarr omits the localized titles.
-LOCALIZED_TITLES = {77398: ("Секретные материалы", "Секретных материалов")}
+LOCALIZED_TITLES = {
+    77398: ("Секретные материалы", "Секретных материалов"),
+    426606: ("Квест Вижна", "Квест Вижена", "Вижин квест", "Вижен квест", "Вижн квест", "Vision Quest"),
+}
 
 
 def season_question(text):
@@ -88,14 +91,13 @@ def season_statistics(seasons):
     return sorted(result, key=lambda season: season["number"])
 
 
-def episode_statistics(episodes, present_files=None):
+def episode_statistics(episodes):
     totals, files = Counter(), Counter()
     for episode in episodes:
         season = episode["seasonNumber"]
         if season <= 0:
             continue
-        has_file = (episode.get("episodeFileId") in present_files if present_files is not None
-                    else episode.get("hasFile"))
+        has_file = episode.get("hasFile")
         if not isinstance(has_file, bool):
             file_id = episode.get("episodeFileId")
             if not isinstance(file_id, int) or file_id < 0:

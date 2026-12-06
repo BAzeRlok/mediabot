@@ -235,12 +235,13 @@ def library_candidates(rows, zone):
 
 
 def ranked_premieres(items, request, start, end):
-    selected, identities, titles = [], {}, {}
+    selected, identities, titles, imdb_ids = [], {}, {}, {}
     eligible = (item for item in items if item.kind in request.kinds and start <= item.released <= end)
     for item in sorted(eligible, key=lambda value: (value.released, value.rating), reverse=True):
         identity = (item.kind, item.identity)
         title = (item.kind, title_key(item.title), item.released.year)
-        index = identities.get(identity, titles.get(title))
+        imdb_id = (item.kind, item.imdb_id)
+        index = identities.get(identity, imdb_ids.get(imdb_id, titles.get(title)))
         if index is not None:
             match = selected[index]
             if not (item.identity and match.identity and item.identity != match.identity):
@@ -249,9 +250,13 @@ def ranked_premieres(items, request, start, end):
                                            "imdb_id", "countries", "genres", "minutes", "original_title", "trailer_id")})
                 if item.identity:
                     identities[identity] = index
+                if item.imdb_id:
+                    imdb_ids[imdb_id] = index
             continue
         if item.identity:
             identities[identity] = len(selected)
+        if item.imdb_id:
+            imdb_ids[imdb_id] = len(selected)
         titles[title] = len(selected)
         selected.append(item)
     return tuple(selected)

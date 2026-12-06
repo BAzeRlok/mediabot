@@ -206,6 +206,22 @@ class PremiereTests(Harness):
         self.assertNotIn("Новый фильм", second_page)
         self.assertIn("Дополнительный фильм 1", second_page)
         self.msg.edit_reply_markup.assert_awaited_once()
+        self.msg.reset_mock()
+        await tg.handle_callback(self.msg, actor, more)
+        self.assertEqual(self.card_texts(), [])
+
+    async def test_show_more_continues_current_premiere_search(self):
+        tg, actor = await self.set_up_catalogs(extended=True)
+        tg.ai.complete = AsyncMock(return_value={"content": '{"0":"Перевод описания фильма."}'})
+        await tg.process_text(self.msg, actor, "Новинки фильмов и сериалов")
+        self.msg.reset_mock()
+        await tg.process_text(self.msg, actor, "Покажи еще")
+        second = "\n".join(self.card_texts())
+        self.assertIn("Дополнительный фильм 1", second)
+        self.assertNotIn("Новый фильм", second)
+        self.msg.reset_mock()
+        await tg.process_text(self.msg, actor, "Покажи ещё")
+        self.assertIn("Все подходящие новинки уже показаны.", self.card_texts()[0])
 
     async def test_assistant_premiere_result_stays_text(self):
         tg, actor = await self.set_up_catalogs()

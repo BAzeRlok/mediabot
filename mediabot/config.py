@@ -73,7 +73,6 @@ class Settings:
     poll_seconds: int = 90
     low_disk_gib: int = 25
     confirmation_seconds: int = 300
-    mount_root: Path = Path("/media-ro")
     log_level: str = "INFO"
 
     @classmethod
@@ -117,7 +116,7 @@ class Settings:
             poll_seconds=max(30, int(env("POLL_SECONDS", "90"))),
             low_disk_gib=max(1, int(env("LOW_DISK_GIB", "25"))),
             confirmation_seconds=min(900, max(30, int(env("CONFIRMATION_SECONDS", "300")))),
-            mount_root=Path(env("MEDIA_ROOT", "/media-ro")), log_level=env("LOG_LEVEL", "INFO"),
+            log_level=env("LOG_LEVEL", "INFO"),
         )
 
     def secrets(self) -> tuple[str, ...]:

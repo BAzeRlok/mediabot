@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock
 import httpx
 from pydantic import ValidationError
 
-from mediabot import files, models as m
+from mediabot import models as m
 from mediabot.assistant import Assistant, Redactor, Reply
 from mediabot.clients.http import API, ServiceError
 from mediabot.clients.prowlarr import filter_releases
@@ -276,28 +276,6 @@ class AssistantTests(Harness):
         self.assertIn("6 из 11", (await self.db.history("tg:1"))[0]["answer"])
         self.assertEqual(arr_view(show)["seasons"][1]["episodeFileCount"], 24)
 
-    async def test_stale_sonarr_file_record_does_not_count_when_disk_is_mounted(self):
-        folder = self.root / "tv" / "The X-Files"
-        folder.mkdir(parents=True)
-        (folder / "present.mkv").write_bytes(b"test")
-        show = {"id": 17, "title": "The X-Files", "year": 1993, "tvdbId": 77398, "path": "/tv/The X-Files",
-                "seasons": [{"seasonNumber": n, "statistics": {"episodeFileCount": 1, "totalEpisodeCount": 1}}
-                            for n in (1, 2)]}
-        episodes = [{"seasonNumber": n, "hasFile": True, "episodeFileId": n} for n in (1, 2)]
-        file_rows = [{"id": 1, "path": "/tv/The X-Files/present.mkv"}, {"id": 2, "relativePath": "removed.mkv"}]
-
-        def handler(req):
-            route = req.url.path.rsplit("/", 1)[-1]
-            return httpx.Response(200, json={"series": [show], "episode": episodes, "episodefile": file_rows}[route])
-
-        ops = await self.ops(handler, replace(self.config, sonarr=Endpoint("http://sonarr"), mount_root=self.root))
-        result = await ops.series_downloads(ops.actor(1), m.SeriesDownloads(query="Секретные материалы"))
-        self.assertEqual(result["complete"], [1])
-        self.assertEqual(result["without_files"], [2])
-        self.assertFalse(await ops.series_season_complete(show, 2))
-        (folder / "removed.mkv").write_bytes(b"imported")
-        self.assertTrue(await ops.series_season_complete(show, 2))
-
     async def test_season_counts_fall_back_to_all_episodes(self):
         show = {"id": 17, "title": "The X-Files", "year": 1993, "tvdbId": 77398,
                 "alternateTitles": [{"title": "Секретные материалы"}],
@@ -496,39 +474,6 @@ class PersistenceTests(Harness):
         self.assertIn("Доступно в Jellyfin", bot.edit_message_text.await_args.kwargs["text"])
         self.assertEqual(await self.db.rows("SELECT * FROM tracking"), [])
 
-    async def test_disk_inventory_ignores_symlinks(self):
-        movies = self.root / "movies"
-        movies.mkdir()
-        (movies / "inside.mkv").write_bytes(b"sample")
-        (movies / "outside.mkv").symlink_to("/etc/passwd")
-        (movies / "escape").symlink_to(Path("/etc"))
-        (self.root / "tv").symlink_to(Path("/etc"))
-        report = files.inventory(self.root)
-        self.assertEqual(report["movies"]["файлов"], 1)
-        self.assertNotIn("tv", report)
-        self.assertEqual(len(files.disk(self.root)), 1)
-
-    async def test_disk_summary_groups_roots_and_attributes_hardlinks_once(self):
-        for folder in files.CATEGORIES:
-            (self.root / folder).mkdir()
-        (self.root / "music").mkdir()
-        (self.root / "music" / "track.flac").write_bytes(b"sample")
-        movie = self.root / "movies" / "film.mkv"
-        movie.write_bytes(b"data" * 1024)
-        (self.root / "downloads" / "same-file.mkv").hardlink_to(movie)
-        download = self.root / "downloads" / "other.mkv"
-        download.write_bytes(b"another file" * 1024)
-        ops = await self.ops(settings=replace(self.config, mount_root=self.root))
-        report = await ops.server(ops.actor(1), m.Server(view="disk_summary"))
-        self.assertEqual(len(report["disks"]), 1)
-        self.assertTrue(report["shared_files"])
-        categories = {item["name"]: item["bytes"] for item in report["disks"][0]["categories"]}
-        self.assertEqual(categories["Фильмы"], movie.stat().st_blocks * 512)
-        self.assertEqual(categories["Загрузки"], download.stat().st_blocks * 512)
-        self.assertIn("Мультфильмы", categories)
-        self.assertNotIn("music", files.inventory(self.root))
-        self.assertEqual({row["раздел"] for row in files.disk(self.root)}, set(files.ROOTS.values()))
-
     async def test_disk_summary_from_catalogs_without_mounts(self):
         requests = []
         gb = 1000**3
@@ -557,7 +502,7 @@ class PersistenceTests(Harness):
             requests.append(endpoint)
             return httpx.Response(200, json=payloads[req.url.host][endpoint])
 
-        ops = await self.ops(handler, replace(self.config, mount_root=self.root, radarr=Endpoint("http://radarr"),
+        ops = await self.ops(handler, replace(self.config, radarr=Endpoint("http://radarr"),
                                               sonarr=Endpoint("http://sonarr")))
         summary = await ops.server(ops.actor(1), m.Server(view="disk_summary"))
         text = disk_overview(summary)
@@ -571,7 +516,7 @@ class PersistenceTests(Harness):
         self.assertEqual(sorted(requests), ["diskspace", "diskspace", "rootfolder", "rootfolder"])
 
     async def test_qb_download_size_without_local_mount(self):
-        ops = await self.ops(settings=replace(self.config, qb_url="http://qb", mount_root=self.root))
+        ops = await self.ops(settings=replace(self.config, qb_url="http://qb"))
         gb = 1000**3
         ops.qb.list = AsyncMock(return_value=[
             {"state": "uploading", "completed": 12 * gb, "size": 12 * gb, "downloaded": 20 * gb},
@@ -587,6 +532,23 @@ class PersistenceTests(Harness):
         ops.qb.list.side_effect = ServiceError("qBittorrent", "недоступен")
         report = await ops.server(ops.actor(1), m.Server(view="disk_summary"))
         self.assertEqual(disk_overview(report), "Загружено по qBittorrent · данные недоступны")
+
+    async def test_file_and_import_reports_use_service_apis(self):
+        ops = await self.ops(settings=replace(self.config, sonarr=Endpoint("http://sonarr")))
+        sonarr = ops.arr["series"]
+        sonarr.collection = AsyncMock(return_value=[
+            {"title": "Сериал", "statistics": {"sizeOnDisk": 1000}},
+            {"title": "Без файлов", "statistics": {"sizeOnDisk": 0}},
+        ])
+        sonarr.queue = AsyncMock(return_value={"records": [
+            {"title": "Импорт", "trackedDownloadState": "importPending"},
+            {"title": "Загрузка", "trackedDownloadState": "downloading"},
+        ]})
+        self.assertEqual(await ops.server(None, m.Server(view="files")),
+                         {"Sonarr": [{"название": "Сериал", "байты": 1000}]})
+        self.assertEqual(await ops.server(None, m.Server(view="unimported")),
+                         {"Sonarr": [{"title": "Импорт", "trackedDownloadState": "importPending"}]})
+        sonarr.queue.assert_awaited_once_with(page_size=50, include_unknown=True)
 
 
 class VoiceTests(Harness):
@@ -676,17 +638,17 @@ class Utilities(unittest.TestCase):
         gb = 1000**3
         self.assertEqual(disk_size(256 * gb), "256 ГБ")
         self.assertEqual(disk_size(1200 * gb), "1.2 ТБ")
-        report = {"shared_files": False, "disks": [
+        report = {"disks": [
             {"total_bytes": 1456 * gb, "free_bytes": 256 * gb, "used_bytes": 1200 * gb, "categories": [
-                {"name": "Фильмы", "bytes": 512 * gb, "partial": False},
-                {"name": "Сериалы", "bytes": 256 * gb, "partial": True},
+                {"name": "Фильмы", "bytes": 512 * gb},
+                {"name": "Сериалы", "bytes": 256 * gb},
             ]},
         ]}
         result = disk_overview(report)
-        self.assertTrue(result.startswith("Свободно - 256 ГБ из 1.5 ТБ\nФильмы 512 ГБ\nСериалы 256 ГБ *"))
-        self.assertIn("доступной части каталога", result)
+        self.assertTrue(result.startswith("Свободно - 256 ГБ из 1.5 ТБ\nФильмы 512 ГБ\nСериалы 256 ГБ"))
+        self.assertIn("По данным Sonarr и Radarr", result)
         report["disks"].append({"total_bytes": 512 * gb, "free_bytes": 300 * gb, "categories": [
-            {"name": "Мультфильмы", "bytes": 20 * gb, "partial": False},
+            {"name": "Мультфильмы", "bytes": 20 * gb},
         ]})
         self.assertTrue(disk_overview(report).startswith("Диск 1\nСвободно - 256 ГБ из 1.5 ТБ"))
         self.assertIn("\n\nДиск 2\nСвободно - 300 ГБ из 512 ГБ\nМультфильмы 20 ГБ", disk_overview(report))
