@@ -14,6 +14,7 @@ from . import models as m
 from .acquisition import (DOWNLOAD_REPLY, YEAR_REPLY, ReleaseDetail, Request, refine, request_from_text,
                           same_title, season_selection)
 from .clients.http import ServiceError
+from .discovery import discovery_request, recent_premieres
 from .notifications import CATEGORIES, LABELS
 from .security import RateLimit, magnet_link, torrent_file
 from .series import is_season_question, series_label
@@ -208,6 +209,8 @@ class Telegram:
         if target == "missing":
             return await self.display(msg, "Выберите каталог", keys([
                 [button("Фильмы", "a:movie:missing"), button("Сериалы", "a:series:missing")], [back()]]))
+        if target == "recommend" and (request := discovery_request(value)):
+            return await self.show_premieres(msg, actor, request)
         if target in DIRECT:
             tool, args, title, kind = DIRECT[target]
             action = ("query", (tool, args, title, kind, target))
@@ -217,6 +220,8 @@ class Telegram:
     async def search(self, msg, actor, target, value):
         if is_season_question(value):
             return await self.ask_text(msg, actor, value)
+        if request := discovery_request(value, target):
+            return await self.show_premieres(msg, actor, request)
         if target == "search":
             request = request_from_text(value, force=True)
             if request:
@@ -232,6 +237,9 @@ class Telegram:
         if match:
             args.update(query=match[1], year=int(match[2]))
         return await self.query(msg, actor, ("search_media", args, "Результаты поиска", "find-" + target, target))
+
+    async def show_premieres(self, msg, actor, request):
+        return await self.display(msg, await recent_premieres(self.ops, actor, request), keys([[back()]]))
 
     async def guided(self, msg, actor, request, selected=None):
         old = self.guides.get(actor.key)
@@ -932,6 +940,8 @@ class Telegram:
         self.waiting.pop(actor.key, None)
         if target and target.startswith("pref:"):
             return await self.setting_value(msg, actor, target.removeprefix("pref:"), text)
+        if premieres := discovery_request(text, target):
+            return await self.show_premieres(msg, actor, premieres)
         draft = self.guides.get(actor.key)
         if draft and draft.expires <= now:
             draft = None

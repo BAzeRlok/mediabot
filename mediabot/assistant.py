@@ -7,6 +7,7 @@ import httpx
 from pydantic import ValidationError
 
 from .clients.http import API, ServiceError
+from .discovery import discovery_request, recent_premieres
 from .models import SeriesDownloads
 from .operations import MUTATION, TOOLS
 from .series import contextual_season_question, format_season_downloads, season_question
@@ -117,6 +118,8 @@ class Assistant:
 
     async def ask(self, actor, text, progress=None):
         text = self.redact.text(text[:2400])
+        if request := discovery_request(text):
+            return Reply(self.redact.text(await recent_premieres(self.ops, actor, request)))
         question = season_question(text)
         if question is None and contextual_season_question(text):
             previous = await self.ops.db.last_series(actor.key)

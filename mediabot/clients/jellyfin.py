@@ -1,5 +1,5 @@
 import time
-from datetime import datetime, timezone
+from datetime import datetime, time as clock, timezone
 from urllib.parse import urlencode
 
 from .http import API, ServiceError
@@ -78,6 +78,19 @@ class Jellyfin(API):
 
     async def detail(self, user_id, item_id):
         return await self.get(f"/Items/{item_id}", **self.user(user_id))
+
+    async def premieres(self, user_id, start, end, kinds, zone):
+        types = {"movie": "Movie", "series": "Series"}
+        first = datetime.combine(start, clock.min, zone).astimezone(timezone.utc)
+        last = datetime.combine(end, clock.max, zone).astimezone(timezone.utc)
+        response = await self.get("/Items", **self.user(user_id), recursive="true", limit=150,
+                                  includeItemTypes=",".join(types[kind] for kind in kinds), fields="ProviderIds",
+                                  minPremiereDate=first.isoformat(), maxPremiereDate=last.isoformat(),
+                                  enableTotalRecordCount="false",
+                                  sortBy="PremiereDate", sortOrder="Descending")
+        if not isinstance(response, dict):
+            raise ServiceError(self.service, "неожиданный формат ответа")
+        return response.get("Items", [])
 
     async def similar(self, user_id, item_id):
         result = await self.get(f"/Items/{item_id}/Similar", **self.user(user_id), limit=12, fields=FIELDS)
