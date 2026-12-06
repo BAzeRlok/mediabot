@@ -14,6 +14,7 @@ from .clients.http import ServiceError
 from .series import title_key
 
 DEFAULT_DAYS = 90
+EARLIEST_PREMIERE = date(1800, 1, 1)
 MIN_RATING = 7.5
 MIN_VOTES = 30
 KIND_LABELS = {"movie": "фильм", "series": "сериал"}
@@ -29,9 +30,9 @@ YOUTUBE_ID = re.compile(r"[\w-]{11}", flags=re.ASCII)
 
 @dataclass(frozen=True)
 class DiscoveryRequest:
-    kinds: tuple[str, ...]
-    year: int | None
-    library_only: bool
+    kinds: tuple[str, ...] = tuple(KIND_LABELS)
+    year: int | None = None
+    library_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -83,14 +84,26 @@ class PremiereResults:
     title: str
     items: tuple[Premiere, ...] = ()
     notes: tuple[str, ...] = ()
+    period_start: date | None = None
 
     def text(self):
         parts = [self.title]
         if self.items:
             parts.append("\n".join(f"• {item.label()}" for item in self.items[:8]))
+        elif self.period_start is not None:
+            parts.append("В доступных каталогах за этот период подходящих премьер нет.")
         if self.notes:
             parts.append("\n".join(self.notes))
         return "\n\n".join(parts)
+
+
+def premiere_keys(item):
+    keys = {(item.kind, "title", title_key(item.title), item.released.year)}
+    if item.identity:
+        keys.add((item.kind, "provider", item.identity))
+    if item.imdb_id:
+        keys.add((item.kind, "imdb", item.imdb_id))
+    return keys
 
 
 def discovery_request(text, target=None):
@@ -292,13 +305,18 @@ def apply_catalog_status(items, catalog_movies, catalog_shows, library):
         yield item
 
 
-async def recent_premieres(ops, actor, request):
+async def recent_premieres(ops, actor, request, *, before=None):
     zone = ZoneInfo(ops.c.timezone)
     today = datetime.now(zone).date()
     if request.year and request.year > today.year:
         return PremiereResults(f"Премьеры {request.year} года ещё не начались.")
-    start = date(request.year, 1, 1) if request.year else today - timedelta(days=DEFAULT_DAYS - 1)
-    end = min(today, date(request.year, 12, 31)) if request.year else today
+    if request.year:
+        start, end = date(request.year, 1, 1), min(today, date(request.year, 12, 31))
+        interval = f"{request.year} год"
+    else:
+        end = before - timedelta(days=1) if before is not None else today
+        start = max(EARLIEST_PREMIERE, end - timedelta(days=DEFAULT_DAYS - 1))
+        interval = f"{start:%d.%m.%Y} – {end:%d.%m.%Y}" if before is not None else f"последние {DEFAULT_DAYS} дней"
     radarr, sonarr = ops.arr["movie"], ops.arr["series"]
     sources = []
     if not request.library_only and "movie" in request.kinds and ops.c.radarr.url:
@@ -334,14 +352,11 @@ async def recent_premieres(ops, actor, request):
     rows_by_source = {name: rows or [] for (name, _, _), rows in zip(sources, results, strict=True)}
     selected = tuple(apply_catalog_status(selected, rows_by_source.get("Каталог Radarr", []),
                                          rows_by_source.get("Sonarr", []), rows_by_source.get("Jellyfin", [])))
-    interval = f"{request.year} год" if request.year else f"последние {DEFAULT_DAYS} дней"
     title = f"Новинки · {interval} · от {MIN_RATING:g}/10"
-    if not selected:
-        title += "\n\nВ доступных каталогах за этот период подходящих премьер нет."
     notes = ["Проверено · " + ", ".join(available)]
     if failed:
         notes.append("Недоступно · " + ", ".join(failed))
-    return PremiereResults(title, selected, tuple(notes))
+    return PremiereResults(title, selected, tuple(notes), start)
 
 
 async def premiere_countries(http, items):

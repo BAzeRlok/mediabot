@@ -23,7 +23,7 @@ def movie(title, released, *, score=8.2, votes=100, tmdb=1, year=2026):
 
 
 class PremiereTests(Harness):
-    async def set_up_catalogs(self, *, discover_status=200, extended=False):
+    async def set_up_catalogs(self, *, discover_status=200, extended=False, older=False):
         self.requests = []
         self.writes = []
         movies = [
@@ -56,6 +56,12 @@ class PremiereTests(Harness):
             movies += [movie(f"Дополнительный фильм {index}", f"2026-11-{20 + index}", tmdb=100 + index)
                        | {"overview": "English synopsis.", "genres": ["Drama"], "runtime": 108}
                        for index in range(1, 5)]
+        if older:
+            movies += [
+                movie("Летняя премьера", "2026-09-07", tmdb=110),
+                movie("Повтор из прошлого периода", "2026-08-08", tmdb=1),
+                movie("Весенняя премьера", "2026-06-09", tmdb=111),
+            ]
 
         def handler(req):
             if req.method == "POST":
@@ -210,18 +216,56 @@ class PremiereTests(Harness):
         await tg.handle_callback(self.msg, actor, more)
         self.assertEqual(self.card_texts(), [])
 
-    async def test_show_more_continues_current_premiere_search(self):
-        tg, actor = await self.set_up_catalogs(extended=True)
+    async def test_menu_premieres_continue_then_expand_without_duplicates(self):
+        tg, actor = await self.set_up_catalogs(extended=True, older=True)
         tg.ai.complete = AsyncMock(return_value={"content": '{"0":"Перевод описания фильма."}'})
-        await tg.process_text(self.msg, actor, "Новинки фильмов и сериалов")
+        await tg.route(self.msg, actor, "start")
+        menu = tg.display.await_args.args[2].inline_keyboard
+        entry = next(button for row in menu for button in row if "Новинки" in button.text)
+        self.msg.reset_mock()
+        await tg.handle_callback(self.msg, actor, entry.callback_data)
+        first = "\n".join(self.card_texts())
+        self.assertIn("последние 90 дней", first)
+        self.assertNotIn("Летняя премьера", first)
+
         self.msg.reset_mock()
         await tg.process_text(self.msg, actor, "Покажи еще")
         second = "\n".join(self.card_texts())
         self.assertIn("Дополнительный фильм 1", second)
         self.assertNotIn("Новый фильм", second)
+        self.assertNotIn("Летняя премьера", second)
+        self.assertEqual(len([url for url in self.requests if url.path == "/Items"]), 1)
+
+        markup = self.msg.answer_photo.await_args.kwargs["reply_markup"]
+        more = next(button.callback_data for row in markup.inline_keyboard for button in row
+                    if button.text == "Искать ещё")
+        self.msg.reply_markup = markup
+        tg.initial = AsyncMock(return_value=self.msg)
+        self.msg.reset_mock()
+        await tg.handle_callback(self.msg, actor, more)
+        summer = "\n".join(self.card_texts())
+        self.assertIn("10.06.2026 – 07.09.2026", summer)
+        self.assertIn("Летняя премьера", summer)
+        self.assertNotIn("Повтор из прошлого периода", summer)
+        self.assertNotIn("Весенняя премьера", summer)
+
+        self.msg.reset_mock()
+        await tg.handle_callback(self.msg, actor, more)
+        self.assertEqual(self.card_texts(), [])
+        await tg.process_text(self.msg, actor, "Покажи ещё")
+        spring = "\n".join(self.card_texts())
+        self.assertIn("12.03.2026 – 09.06.2026", spring)
+        self.assertIn("Весенняя премьера", spring)
+        self.assertNotIn("Летняя премьера", spring)
+
+    async def test_explicit_year_premieres_stop_at_the_selected_year(self):
+        tg, actor = await self.set_up_catalogs()
+        await tg.process_text(self.msg, actor, "Новинки 2026 года")
+        self.assertIn("Удалённый по давности", "\n".join(self.card_texts()))
         self.msg.reset_mock()
         await tg.process_text(self.msg, actor, "Покажи ещё")
         self.assertIn("Все подходящие новинки уже показаны.", self.card_texts()[0])
+        self.assertEqual(len([url for url in self.requests if url.path == "/Items"]), 1)
 
     async def test_assistant_premiere_result_stays_text(self):
         tg, actor = await self.set_up_catalogs()

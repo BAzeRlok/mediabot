@@ -15,7 +15,8 @@ from . import models as m
 from .acquisition import (DOWNLOAD_REPLY, YEAR_REPLY, ReleaseDetail, Request, refine, request_from_text,
                           same_title, season_selection)
 from .clients.http import ServiceError
-from .discovery import PROVIDERS, PremiereResults, discovery_request, premiere_countries, premiere_poster, recent_premieres
+from .discovery import (EARLIEST_PREMIERE, PROVIDERS, DiscoveryRequest, PremiereResults, discovery_request,
+                        premiere_countries, premiere_keys, premiere_poster, recent_premieres)
 from .notifications import CATEGORIES, LABELS
 from .security import RateLimit, magnet_link, torrent_file
 from .series import is_season_question, series_label
@@ -33,6 +34,7 @@ POSTER_REPLY = re.compile(r"(?:(?:покажи(?:те)?|пришли(?:те)?|о
                           r"(?:все\s+)?постеры?(?:\s+вариантов)?(?:,?\s+пожалуйста)?")
 MORE_PREMIERES = {"еще", "покажи еще", "искать еще", "найди еще", "следующая страница"}
 PREMIERE_PAGE_SIZE = 4
+PREMIERE_SESSION_SECONDS = 600
 DIRECT = {
     "movies": ("manage_catalog", {"kind": "movie", "view": "list"}, "Каталог фильмов", "movie"),
     "tv": ("manage_catalog", {"kind": "series", "view": "list"}, "Каталог сериалов", "series"),
@@ -96,10 +98,18 @@ class SearchDraft:
 
 @dataclass
 class PremierePager:
+    request: DiscoveryRequest
     results: PremiereResults
     expires: float
     offset: int = 0
+    page: int = 0
+    seen: set[tuple] = field(default_factory=set)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    @property
+    def can_expand(self):
+        start = self.results.period_start
+        return self.request.year is None and start is not None and start > EARLIEST_PREMIERE
 
 
 class Guard(BaseMiddleware):
@@ -191,6 +201,8 @@ class Telegram:
             return await self.display(msg, "MediaBot · напишите название фильма или сериала.", menu())
         if target == "help":
             return await self.display(msg, HELP, menu())
+        if target == "premieres":
+            return await self.show_premieres(msg, actor, DiscoveryRequest())
         if target == "assistant":
             return await self.display(msg, "Напишите запрос или пришлите голосовое сообщение. "
                                       "Например, «Что появилось в медиатеке за неделю?»", keys([[back()]]))
@@ -253,28 +265,45 @@ class Telegram:
 
     async def show_premieres(self, msg, actor, request):
         results = await recent_premieres(self.ops, actor, request)
-        if not results.items:
+        pager = PremierePager(request, results, time.monotonic() + PREMIERE_SESSION_SECONDS)
+        if not results.items and not pager.can_expand:
             self.premiere_pagers.pop(actor.key, None)
             return await self.display(msg, results.text(), keys([[back()]]))
-        pager = PremierePager(results, time.monotonic() + 600)
         self.premiere_pagers[actor.key] = pager
         return await self.next_premieres(msg, actor, pager)
 
-    async def next_premieres(self, msg, actor, pager, expected_offset=None):
+    def premiere_more(self, actor, pager, label="Искать ещё"):
+        return self.option(actor, label, "premiere-more", (pager, pager.page + 1))
+
+    async def next_premieres(self, msg, actor, pager, expected_page=None):
         async with pager.lock:
             current = self.premiere_pagers.get(actor.key)
             if current is not pager or time.monotonic() >= pager.expires:
-                if expected_offset is None:
+                if expected_page is None:
                     return await self.display(msg, "Подборка устарела. Спросите о новинках ещё раз.")
                 return
-            if expected_offset is not None and pager.offset != expected_offset:
+            if expected_page is not None and pager.page != expected_page:
                 return
-            if pager.offset >= len(pager.results.items):
+            exhausted = pager.page > 0 and pager.offset >= len(pager.results.items)
+            if exhausted and not pager.can_expand:
                 return await self.display(msg, "Все подходящие новинки уже показаны.", keys([[back()]]))
-            if expected_offset is not None:
+            if expected_page is not None:
                 msg = await self.initial(msg)
+            if exhausted:
+                older = await recent_premieres(self.ops, actor, pager.request, before=pager.results.period_start)
+                if older.period_start is None:
+                    more = self.premiere_more(actor, pager, "Повторить поиск")
+                    await self.display(msg, older.text(), keys([[more, back()]]))
+                    pager.page += 1
+                    pager.expires = time.monotonic() + PREMIERE_SESSION_SECONDS
+                    return
+                pager.seen.update(key for item in pager.results.items for key in premiere_keys(item))
+                new_items = tuple(item for item in older.items if pager.seen.isdisjoint(premiere_keys(item)))
+                pager.results = replace(older, items=new_items)
+                pager.offset = 0
             await self.premiere_page(msg, actor, pager)
-            pager.offset += PREMIERE_PAGE_SIZE
+            pager.page += 1
+            pager.expires = time.monotonic() + PREMIERE_SESSION_SECONDS
 
     def premiere_buttons(self, actor, item, *, details=True):
         trailer, link = item.trailer()
@@ -294,6 +323,9 @@ class Telegram:
     async def premiere_page(self, msg, actor, pager):
         results, offset = pager.results, pager.offset
         items = results.items[offset:offset + PREMIERE_PAGE_SIZE]
+        if not items:
+            rows = [[self.premiere_more(actor, pager)]] if pager.can_expand else []
+            return await self.display(msg, results.text(), keys(rows + [[back()]]))
         posters, countries, translations = await asyncio.gather(
             asyncio.gather(*(premiere_poster(self.ops, item) for item in items)),
             premiere_countries(self.ops.jelly.http, items),
@@ -304,7 +336,7 @@ class Telegram:
                            overview=translations.get(item.overview, item.overview))
             first = index == 0
             last = index == len(items) - 1
-            heading = f"{results.title} · стр. {offset // PREMIERE_PAGE_SIZE + 1}" if offset else results.title
+            heading = f"{results.title} · стр. {pager.page + 1}" if pager.page else results.title
             parts = [heading] if first else []
             parts.append("\n".join([item.label(), *item.facts()]))
             if item.overview:
@@ -313,8 +345,8 @@ class Telegram:
                 parts.append("\n".join(results.notes))
             caption = self.ai.redact.text("\n\n".join(parts))
             buttons = self.premiere_buttons(actor, item)
-            if last and offset + len(items) < len(results.items):
-                buttons.append([self.option(actor, "Искать ещё", "premiere-more", (pager, offset + PREMIERE_PAGE_SIZE))])
+            if last and (offset + len(items) < len(results.items) or pager.can_expand):
+                buttons.append([self.premiere_more(actor, pager)])
             markup = keys(buttons)
             if poster:
                 image = BufferedInputFile(poster, filename="poster.jpg")
@@ -323,14 +355,17 @@ class Telegram:
                         await msg.edit_media(InputMediaPhoto(media=image, caption=caption), reply_markup=markup)
                     else:
                         await msg.answer_photo(image, caption=caption, reply_markup=markup, disable_notification=True)
-                    continue
                 except TelegramAPIError as exc:
                     log.info("premiere_poster_delivery_failed type=%s", type(exc).__name__)
+                else:
+                    pager.offset += 1
+                    continue
             if first:
                 await self.display(msg, caption, markup)
             else:
                 await msg.answer(caption, reply_markup=markup, link_preview_options=NO_PREVIEW,
                                  disable_notification=True)
+            pager.offset += 1
 
     async def premiere_details(self, msg, actor, item):
         lines = [item.label(), *item.facts()]

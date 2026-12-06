@@ -3,8 +3,9 @@ from datetime import datetime
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 MENU = (
-    ("🔍 Найти и скачать", "search"), ("📥 Загрузки", "downloads"),
-    ("🍿 Медиатека", "library"), ("📊 Состояние", "status"), ("⚙️ Настройки", "settings"),
+    ("🔍 Найти и скачать", "search"), ("🆕 Новинки", "premieres"),
+    ("📥 Загрузки", "downloads"), ("🍿 Медиатека", "library"),
+    ("📊 Состояние", "status"), ("⚙️ Настройки", "settings"),
 )
 
 COMMANDS = {
