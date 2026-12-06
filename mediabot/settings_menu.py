@@ -46,7 +46,7 @@ def value_label(field, prefs):
     return f"{val:g} ГиБ" if val else "без лимита"
 
 
-def screen(prefs, section):
+def screen(prefs, section, *, tts_configured=False, default_voice=""):
     if section == "main":
         return "Настройки MediaBot", keys([
             [button("Качество и размер", "s:video"), button("Озвучка", "s:audio")],
@@ -69,10 +69,16 @@ def screen(prefs, section):
              [button("Доступные озвучки", "s:audio:list")],
              [button("‹ Настройки", "s:main")]])
     enabled = prefs.get("voice_reply", False)
-    return f"Голосовые ответы · {'включены' if enabled else 'выключены'}", keys([
-        [button("Выключить" if enabled else "Включить", "s:voice:toggle")],
-        [button("‹ Настройки", "s:main")],
-    ])
+    title = f"Голосовые ответы · {'включены' if enabled else 'выключены'}"
+    rows = [[button("Выключить" if enabled else "Включить", "s:voice:toggle")]]
+    if tts_configured:
+        voice = prefs.get("tts_voice") or default_voice or "по умолчанию"
+        title += f"\nГолос · {voice[:72]}"
+        rows.append([button("Выбрать голос", "s:voice:list")])
+    else:
+        title = "Синтез речи ещё не подключён"
+        rows = []
+    return title, keys(rows + [[button("‹ Настройки", "s:main")]])
 
 
 def wants_voiceover_list(text):

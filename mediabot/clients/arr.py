@@ -87,6 +87,9 @@ class Arr(API):
     async def roots(self):
         return await self.get("rootfolder")
 
+    async def disk_space(self):
+        return await self.get("diskspace")
+
     async def queue(self, page=1, *, page_size=25, include_unknown=False):
         params = dict(page=page, pageSize=page_size, sortKey="timeleft", sortDirection="ascending")
         if self.entity == "movie":

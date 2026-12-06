@@ -7,13 +7,14 @@ import unittest
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
 from pydantic import ValidationError
 
 from mediabot import files, models as m
-from mediabot.assistant import Assistant, Redactor
+from mediabot.assistant import Assistant, Redactor, Reply
 from mediabot.clients.http import API, ServiceError
 from mediabot.clients.prowlarr import filter_releases
 from mediabot.config import Endpoint, Settings
@@ -22,6 +23,7 @@ from mediabot.home import create_app
 from mediabot.notifications import Notifications, quiet
 from mediabot.operations import Actor, Operations
 from mediabot.security import RateLimit, magnet_link, torrent_file
+from mediabot.telegram import Telegram
 from mediabot.telegram_ui import disk_overview, disk_size, history_preview, render
 from mediabot.tracking import update_tracking
 from mediabot.views import arr_view
@@ -540,6 +542,47 @@ class PersistenceTests(Harness):
         self.assertIn("Музыка", categories)
         self.assertEqual({row["раздел"] for row in files.disk(self.root)}, set(files.ROOTS.values()))
 
+    async def test_disk_summary_from_catalogs_without_mounts(self):
+        requests = []
+        gb = 1000**3
+        main = {"totalSpace": 4000 * gb, "freeSpace": 1500 * gb}
+        second = {"totalSpace": 500 * gb, "freeSpace": 250 * gb}
+        unrelated = {"totalSpace": 1000 * gb, "freeSpace": 1000 * gb}
+        payloads = {
+            "radarr": {
+                "diskspace": [{"path": "/", **unrelated}, {"path": "/media", **main},
+                              {"path": "/media/second", **second}],
+                "rootfolder": [{"path": "/media/movies"}, {"path": "/media/second/Mult"},
+                               {"path": "/offline", "accessible": False}],
+                "movie": [{"path": "/media/movies/A", "sizeOnDisk": 190 * gb},
+                          {"path": "/media/second/Mult/B", "movieFile": {"size": 16 * gb}}],
+            },
+            "sonarr": {
+                "diskspace": [{"path": "/tv", **main}],
+                "rootfolder": [{"path": "/tv"}],
+                "series": [{"rootFolderPath": "/tv", "statistics": {"sizeOnDisk": 1700 * gb}}],
+            },
+        }
+
+        def handler(req):
+            self.assertEqual(req.method, "GET")
+            endpoint = req.url.path.rsplit("/", 1)[-1]
+            requests.append(endpoint)
+            return httpx.Response(200, json=payloads[req.url.host][endpoint])
+
+        ops = await self.ops(handler, replace(self.config, mount_root=self.root, radarr=Endpoint("http://radarr"),
+                                              sonarr=Endpoint("http://sonarr")))
+        summary = await ops.server(ops.actor(1), m.Server(view="disk_summary"))
+        text = disk_overview(summary)
+        self.assertIn("Диск 1\nСвободно - 1.5 ТБ из 4 ТБ\nФильмы 190 ГБ\nСериалы 1.7 ТБ", text)
+        self.assertIn("Диск 2\nСвободно - 250 ГБ из 500 ГБ\nМультфильмы 16 ГБ", text)
+        self.assertEqual(len(summary["disks"]), 2)
+
+        requests.clear()
+        rows = await ops.server(None, m.Server(view="disk"))
+        self.assertEqual([disk["раздел"] for disk in rows], ["Фильмы / Сериалы", "Мультфильмы"])
+        self.assertEqual(sorted(requests), ["diskspace", "diskspace", "rootfolder", "rootfolder"])
+
 
 class VoiceTests(Harness):
     @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg required")
@@ -562,6 +605,56 @@ class VoiceTests(Harness):
                                   ("-c:a", "libopus", "-f", "ogg"))
             settings = replace(self.config, stt_host="127.0.0.1", stt_port=server.sockets[0].getsockname()[1])
             self.assertEqual(await transcribe(settings, output), "Сколько осталось места?")
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg required")
+    async def test_voice_menu_uses_installed_wyoming_models(self):
+        spoken = []
+
+        async def wyoming(reader, writer):
+            try:
+                event, data, _ = await read_event(reader)
+                if event == "describe":
+                    await write_event(writer, "info", {"tts": [{"voices": [
+                        {"name": "aidar", "description": "Aidar (ru)", "installed": True},
+                        {"name": "baya", "description": "Baya (ru)", "installed": True},
+                        {"name": "external", "installed": False},
+                    ]}]})
+                else:
+                    spoken.append((event, data))
+                    fmt = {"rate": 16000, "width": 2, "channels": 1}
+                    await write_event(writer, "audio-start", fmt)
+                    await write_event(writer, "audio-chunk", fmt, b"\0" * 3200)
+                    await write_event(writer, "audio-stop")
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(wyoming, "127.0.0.1", 0)
+        async with server:
+            config = replace(self.config, telegram="12345:mock-token", tts_host="127.0.0.1",
+                             tts_port=server.sockets[0].getsockname()[1], tts_voice="aidar")
+            ops = await self.ops(settings=config)
+            assistant = SimpleNamespace(ask=AsyncMock(return_value=Reply("Тест голосового ответа.")))
+            tg = Telegram(ops, assistant)
+            self.addAsyncCleanup(tg.bot.session.close)
+            tg.display = AsyncMock()
+            message = SimpleNamespace(answer_voice=AsyncMock())
+            actor = ops.actor(1)
+
+            await tg.handle_callback(message, actor, "s:voice:toggle")
+            await tg.handle_callback(message, actor, "s:voice:list")
+            buttons = {row[0].text: row[0].callback_data for row in tg.display.await_args.args[2].inline_keyboard}
+            self.assertIn("Aidar (ru)", buttons)
+            self.assertFalse(any("external" in label for label in buttons))
+            await tg.handle_callback(message, actor, buttons["Baya (ru)"])
+            self.assertEqual((await self.db.preferences(actor.key))["tts_voice"], "baya")
+            self.assertEqual(await self.db.preferences(ops.actor(2).key), {})
+            await tg.ask_text(message, actor, "Привет", voice=True)
+            self.assertEqual(spoken[-1], ("synthesize", {"text": "Тест голосового ответа.", "voice": {"name": "baya"}}))
+
+            await tg.handle_callback(message, actor, buttons["✓ По умолчанию · aidar"])
+            await tg.ask_text(message, actor, "Привет", voice=True)
+            self.assertEqual(spoken[-1][1]["voice"], {"name": "aidar"})
+            self.assertEqual(message.answer_voice.await_count, 2)
 
 
 class Utilities(unittest.TestCase):

@@ -342,7 +342,10 @@ class Operations:
         if args.view == "status":
             return await self.status()
         if args.view == "disk":
-            return await asyncio.to_thread(files.disk, self.c.mount_root)
+            local = await asyncio.to_thread(files.disk, self.c.mount_root)
+            return local or files.catalog_disk_rows(await self.catalog_disks(with_sizes=False))
+        if args.view == "disk_summary" and not files.mounted(self.c.mount_root, files.CATEGORIES):
+            return await self.catalog_disks(with_sizes=True)
         if args.view == "indexers":
             config, health = await asyncio.gather(self.prowlarr.get("indexer"), self.prowlarr.get("health"))
             return {"индексаторы": [compact(row, "id name enable protocol priority") for row in config],
@@ -358,6 +361,24 @@ class Operations:
             return files.unimported(result)
         return {key: {k: v for k, v in row.items() if k not in {"media", "занято_байт"}}
                 if isinstance(row, dict) else row for key, row in result.items() if key != "общие_файлы"}
+
+    async def catalog_disks(self, *, with_sizes):
+        async def read(fetch):
+            try:
+                async with asyncio.timeout(5):
+                    rows = await fetch()
+                    if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
+                        return rows
+            except (ServiceError, TimeoutError):
+                return None
+
+        async def report(kind, arr):
+            roots, disks, *items = await asyncio.gather(read(arr.roots), read(arr.disk_space),
+                                                        *([read(arr.collection)] if with_sizes else []))
+            return kind, roots, disks, items[0] if items else None
+
+        reports = await asyncio.gather(*(report(kind, arr) for kind, arr in self.arr.items() if arr.endpoint.url))
+        return files.catalog_disk_summary(reports)
 
     async def propose(self, actor, operation, args, title, physical=False):
         if not (actor.admin and actor.telegram):

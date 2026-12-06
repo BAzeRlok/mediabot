@@ -23,7 +23,7 @@ from .settings_menu import (OPTIONS, parent as settings_parent, preference_input
 from .telegram_ui import (COMMANDS, back, button, disk_overview, disk_size, history_preview, keys, label, menu, preview,
                           release_summary, render, view_time)
 from .voiceovers import UnknownVoiceovers
-from .voice import MAX_AUDIO, MAX_SECONDS, synthesize, transcribe
+from .voice import MAX_AUDIO, MAX_SECONDS, available_voices, synthesize, transcribe
 
 log = logging.getLogger(__name__)
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
@@ -755,6 +755,11 @@ class Telegram:
             return await self.guided(msg, actor, replace(draft.request, season=selected, redownload=False), draft.selected)
         if action == "query":
             return await self.query(msg, actor, value)
+        if action == "voice-models":
+            return await self.voice_models(msg, actor, *value)
+        if action == "voice-model":
+            await self.ops.db.update_preferences(actor.key, m.Preferences(tts_voice=value).model_dump(exclude_unset=True))
+            return await self.settings(msg, actor, "voice")
         if action == "poster":
             item = m.Library(mode="detail", target=value).target
             data = await self.ops.jelly.poster(item)
@@ -843,8 +848,37 @@ class Telegram:
 
     async def settings(self, msg, actor, section):
         prefs = await self.ops.db.preferences(actor.key)
-        title, markup = settings_screen(prefs, section)
+        title, markup = settings_screen(prefs, section, tts_configured=bool(self.ops.c.tts_host),
+                                        default_voice=self.ops.c.tts_voice)
         return await self.display(msg, title, markup)
+
+    async def voice_models(self, msg, actor, models=None, page=0):
+        if not self.ops.c.tts_host:
+            return await self.settings(msg, actor, "voice")
+        notice = ""
+        if models is None:
+            try:
+                models = tuple((await available_voices(self.ops.c)).items())
+            except ServiceError:
+                models = ()
+                notice = "Список голосов сейчас недоступен."
+            if not models and not notice:
+                notice = "Сервер синтеза не сообщил установленные голоса."
+        selected = (await self.ops.db.preferences(actor.key)).get("tts_voice")
+        default = "По умолчанию" + (f" · {self.ops.c.tts_voice[:48]}" if self.ops.c.tts_voice else "")
+        rows = [[self.option(actor, ("✓ " if not selected else "") + default, "voice-model", None)]]
+        first = page * 12
+        rows.extend([self.option(actor, ("✓ " if name == selected else "") + label, "voice-model", name)]
+                    for name, label in models[first:first + 12])
+        nav = []
+        if page:
+            nav.append(self.option(actor, "‹", "voice-models", (models, page - 1)))
+        if first + 12 < len(models):
+            nav.append(self.option(actor, "›", "voice-models", (models, page + 1)))
+        if nav:
+            rows.append(nav)
+        rows.append([button("‹ Голос", "s:voice")])
+        return await self.display(msg, "Голос для ответов" + ("\n\n" + notice if notice else ""), keys(rows))
 
     async def change_setting(self, msg, actor, action):
         self.waiting.pop(actor.key, None)
@@ -855,6 +889,8 @@ class Telegram:
             return await self.prompt_for_setting(msg, actor, "preferred_voiceovers", show_voiceovers=True)
         if page == "audio" and value in {"ru", "original", "any"}:
             await self.ops.db.update_preferences(actor.key, {"audio_preference": value})
+        if page == "voice" and value == "list":
+            return await self.voice_models(msg, actor)
         if page == "voice" and value == "toggle":
             prefs = await self.ops.db.preferences(actor.key)
             await self.ops.db.update_preferences(actor.key, {"voice_reply": not prefs.get("voice_reply", False)})
@@ -1092,12 +1128,14 @@ class Telegram:
             token = self.ops.store(actor, "page", ("Найденные варианты", kind, result.results, None))
             rows.append([button("Подробнее", f"p:{token}:0")])
         await self.display(msg, result.text, keys(rows + [[back()]]))
-        if voice and self.ops.c.tts_host and (await self.ops.db.preferences(actor.key)).get("voice_reply"):
-            try:
-                audio = await synthesize(self.ops.c, result.text)
-                await msg.answer_voice(BufferedInputFile(audio, filename="reply.ogg"))
-            except (ServiceError, TimeoutError):
-                log.info("tts_failed")
+        if voice and self.ops.c.tts_host:
+            prefs = await self.ops.db.preferences(actor.key)
+            if prefs.get("voice_reply"):
+                try:
+                    audio = await synthesize(self.ops.c, result.text, voice=prefs.get("tts_voice"))
+                    await msg.answer_voice(BufferedInputFile(audio, filename="reply.ogg"))
+                except (ServiceError, TimeoutError):
+                    log.info("tts_failed")
 
     async def voice(self, message: Message, actor):
         if message.voice.duration > MAX_SECONDS or (message.voice.file_size or MAX_AUDIO+1) > MAX_AUDIO:

@@ -81,14 +81,14 @@ async def transcribe(settings, ogg):
     raise ServiceError("Whisper", "речь не распознана")
 
 
-async def synthesize(settings, text):
+async def synthesize(settings, text, *, voice=None):
     try:
         async with asyncio.timeout(30):
             reader, writer = await asyncio.open_connection(settings.tts_host, settings.tts_port)
             try:
                 args = {"text": text[:900]}
-                if settings.tts_voice:
-                    args["voice"] = {"name": settings.tts_voice}
+                if name := voice or settings.tts_voice:
+                    args["voice"] = {"name": name}
                 await write_event(writer, "synthesize", args)
                 audio, fmt = bytearray(), None
                 for _ in range(500):
@@ -114,12 +114,34 @@ async def synthesize(settings, text):
         raise ServiceError("Wyoming TTS", "не удалось синтезировать ответ") from None
 
 
-async def describe(host, port):
+async def service_info(host, port):
     async with asyncio.timeout(6):
         reader, writer = await asyncio.open_connection(host, port)
         try:
             await write_event(writer, "describe")
-            event, _, _ = await read_event(reader)
-            return event == "info"
+            event, data, _ = await read_event(reader)
+            return event, data
         finally:
             writer.close()
+
+
+async def describe(host, port):
+    event, _ = await service_info(host, port)
+    return event == "info"
+
+
+async def available_voices(settings):
+    try:
+        event, data = await service_info(settings.tts_host, settings.tts_port)
+        if event != "info":
+            raise ValueError
+        voices = {}
+        for program in data.get("tts") or []:
+            for row in program.get("voices") or []:
+                name = row.get("name")
+                if isinstance(name, str) and 0 < len(name) <= 128 and row.get("installed") is not False:
+                    label = row.get("description")
+                    voices[name] = " ".join(label.split())[:55] if isinstance(label, str) and label.strip() else name[:55]
+        return voices
+    except (OSError, EOFError, ValueError, KeyError, TypeError, AttributeError, TimeoutError):
+        raise ServiceError("Wyoming TTS", "список голосов сейчас недоступен") from None

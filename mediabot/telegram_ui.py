@@ -90,7 +90,9 @@ def disk_overview(result):
         notes.append("Файлы с общими жёсткими ссылками учтены один раз.")
     if any(c["partial"] for disk in result["disks"] for c in disk["categories"]):
         notes.append("* Размер категории рассчитан по доступной части каталога.")
-    return "\n\n".join(blocks + notes) or "Медиакаталоги не подключены."
+    if blocks and result.get("catalog"):
+        notes.append("По данным Sonarr и Radarr. Размеры категорий включают импортированные файлы.")
+    return "\n\n".join(blocks + notes) or "Данных о дисках медиатеки пока нет."
 
 
 def release_summary(release, number):

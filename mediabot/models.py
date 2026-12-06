@@ -165,6 +165,7 @@ class Preferences(Model):
     max_movie_gib: Annotated[float, Field(gt=0, le=5000)] | None = None
     max_episode_gib: Annotated[float, Field(gt=0, le=5000)] | None = None
     voice_reply: bool | None = None
+    tts_voice: Short | None = None
     notifications: list[Literal["downloads", "imports", "episodes", "library", "disk", "services",
                                 "indexers", "ai", "summary"]] | None = Field(default=None, max_length=9)
     quiet_from: Annotated[int, Field(ge=0, le=23)] | None = None
