@@ -84,7 +84,8 @@ class Jellyfin(API):
         first = datetime.combine(start, clock.min, zone).astimezone(timezone.utc)
         last = datetime.combine(end, clock.max, zone).astimezone(timezone.utc)
         response = await self.get("/Items", **self.user(user_id), recursive="true", limit=150,
-                                  includeItemTypes=",".join(types[kind] for kind in kinds), fields="ProviderIds",
+                                  includeItemTypes=",".join(types[kind] for kind in kinds),
+                                  fields="ProviderIds,Overview",
                                   minPremiereDate=first.isoformat(), maxPremiereDate=last.isoformat(),
                                   enableTotalRecordCount="false",
                                   sortBy="PremiereDate", sortOrder="Descending")

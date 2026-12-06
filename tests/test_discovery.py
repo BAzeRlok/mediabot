@@ -1,6 +1,6 @@
 from dataclasses import replace
 from datetime import datetime
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 
@@ -25,7 +25,8 @@ class PremiereTests(Harness):
     async def set_up_catalogs(self, *, discover_status=200):
         self.requests = []
         movies = [
-            movie("Новый фильм", "2026-11-28T00:00:00Z"),
+            movie("Новый фильм", "2026-11-28T00:00:00Z") |
+            {"remotePoster": "https://image.tmdb.org/t/p/original/movie.jpg"},
             movie("Удалённый по давности", "2026-01-02", tmdb=2),
             movie("Архивный фильм", "2005-01-01", tmdb=3, year=2005),
             movie("Скоро выйдет", "2026-12-10", tmdb=4),
@@ -35,15 +36,18 @@ class PremiereTests(Harness):
         ]
         shows = [
             {"title": "Новый сериал", "tvdbId": 10, "year": 2026, "firstAired": "2026-11-13",
-             "ratings": {"value": 8.3, "votes": 200}},
+             "ratings": {"value": 8.3, "votes": 200},
+             "overview": "<p>Короткое описание сериала.</p> " + "Продолжение сюжета. " * 25},
             {"title": "Старый сериал", "tvdbId": 11, "year": 2022, "firstAired": "2022-05-01",
              "ratings": {"value": 9.3, "votes": 200}},
         ]
         library = [
             {"Name": "Локальный сериал", "Type": "Series", "ProductionYear": 2026,
-             "PremiereDate": "2026-09-07T21:00:00.0000000Z", "CommunityRating": 8.0},
+             "PremiereDate": "2026-09-07T21:00:00.0000000Z", "CommunityRating": 8.0,
+             "Id": "local-series", "ImageTags": {"Primary": "poster"}, "Overview": "История из Jellyfin."},
             {"Name": "Дубликат из Jellyfin", "Type": "Movie", "ProductionYear": 2026,
-             "PremiereDate": "2026-11-28T00:00:00Z", "CommunityRating": 7.8, "ProviderIds": {"Tmdb": "1"}},
+             "PremiereDate": "2026-11-28T00:00:00Z", "CommunityRating": 7.8,
+             "ProviderIds": {"Tmdb": "1"}, "Overview": "Описание фильма из медиатеки."},
         ]
 
         def handler(req):
@@ -58,7 +62,10 @@ class PremiereTests(Harness):
             if path == "/api/v3/series":
                 return httpx.Response(200, json=shows)
             if path == "/Items":
+                self.assertEqual(req.url.params["fields"], "ProviderIds,Overview")
                 return httpx.Response(200, json={"Items": library})
+            if path in {"/t/p/w500/movie.jpg", "/Items/local-series/Images/Primary"}:
+                return httpx.Response(200, content=b"catalog poster", headers={"Content-Type": "image/jpeg"})
             self.fail(f"Unexpected catalog request {path}")
 
         conf = replace(self.config, timezone="Europe/Moscow", telegram="12345:mock-token",
@@ -69,18 +76,33 @@ class PremiereTests(Harness):
         ai.complete = AsyncMock(side_effect=AssertionError("Premieres went to AI"))
         ops.acquisition.lookup = AsyncMock(side_effect=AssertionError("Premieres went to title search"))
         tg = Telegram(ops, ai)
-        tg.display = AsyncMock()
+        self.msg = Mock(edit_media=AsyncMock(), answer_photo=AsyncMock(), answer=AsyncMock(), display=AsyncMock())
+        tg.display = self.msg.display
         self.addAsyncCleanup(tg.bot.session.close)
         self.enterContext(patch("mediabot.discovery.datetime", December2026))
         return tg, ops.actor(1)
+
+    def card_texts(self):
+        texts = []
+        for method, args, kwargs in self.msg.mock_calls:
+            if method == "edit_media":
+                texts.append(args[0].caption)
+            elif method == "answer_photo":
+                texts.append(kwargs["caption"])
+            elif method == "answer":
+                texts.append(args[0])
+            elif method == "display":
+                texts.append(args[1])
+        return texts
 
     async def test_reported_messages_use_premiere_dates_and_ratings(self):
         tg, actor = await self.set_up_catalogs()
         question = "Найди последние новинки с высоким рейтингом фильмы или сериалы неважно"
         for suffix, interval in (("", "последние 90 дней"), (" 2026 год", "2026 год")):
             with self.subTest(suffix=suffix):
-                await tg.process_text(None, actor, question + suffix)
-                reply = tg.display.await_args.args[1]
+                self.msg.reset_mock()
+                await tg.process_text(self.msg, actor, question + suffix)
+                reply = "\n".join(self.card_texts())
                 self.assertIn(f"Новинки · {interval} · от 7.5/10", reply)
                 self.assertIn("Новый фильм · фильм · 28.11.2026 · 8.2/10 (IMDb)", reply)
                 self.assertIn("Новый сериал · сериал · 13.11.2026 · 8.3/10 (TVDB)", reply)
@@ -92,16 +114,42 @@ class PremiereTests(Harness):
                 self.assertEqual("Удалённый по давности" in reply, bool(suffix))
         self.assertNotIn(actor.key, tg.guides)
 
+    async def test_premiere_cards_keep_descriptions_with_their_posters(self):
+        tg, actor = await self.set_up_catalogs()
+        await tg.process_text(self.msg, actor, "Новинки фильмов и сериалов")
+        first, second, third = self.card_texts()
+
+        self.msg.edit_media.assert_awaited_once()
+        self.assertIn("Новый фильм", first)
+        self.assertIn("Описание фильма из медиатеки.", first)
+        self.assertIn("Новый сериал", second)
+        self.assertIn("Короткое описание сериала.", second)
+        self.assertTrue(second.endswith("…"))
+        self.assertNotIn("<p>", second)
+        self.msg.answer.assert_awaited_once()
+        self.msg.answer_photo.assert_awaited_once()
+        self.assertIn("Локальный сериал", third)
+        self.assertIn("История из Jellyfin.", third)
+        self.assertIn("Проверено · Radarr Discover", third)
+        self.assertIsNotNone(self.msg.answer_photo.await_args.kwargs["reply_markup"])
+
+    async def test_home_assistant_premiere_result_stays_text(self):
+        tg, actor = await self.set_up_catalogs()
+        reply = await tg.ai.ask(actor, "Новинки 2026 года")
+        self.assertIn("• Новый фильм · фильм", reply.text)
+        self.assertNotIn("image.tmdb.org", [url.host for url in self.requests])
+
     async def test_unavailable_catalog_and_empty_interval_keep_discovery_flow(self):
         tg, actor = await self.set_up_catalogs(discover_status=404)
-        await tg.route(None, actor, "recommend", "Последние фильмы с высоким рейтингом")
-        reply = tg.display.await_args.args[1]
+        await tg.route(self.msg, actor, "recommend", "Последние фильмы с высоким рейтингом")
+        reply = "\n".join(self.card_texts())
         self.assertIn("Недоступно · Radarr Discover", reply)
         self.assertIn("Новый фильм", reply)
         self.assertTrue(all(url.host != "sonarr" for url in self.requests))
 
         self.requests.clear()
-        await tg.route(None, actor, "library-search", "Новинки 2025 года")
+        self.msg.reset_mock()
+        await tg.route(self.msg, actor, "library-search", "Новинки 2025 года")
         reply = tg.display.await_args.args[1]
         self.assertIn("подходящих премьер нет", reply)
         self.assertEqual([url.host for url in self.requests], ["jellyfin"])

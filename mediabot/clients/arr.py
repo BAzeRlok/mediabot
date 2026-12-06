@@ -11,6 +11,11 @@ def records(data):
     return data.get("records", []) if isinstance(data, dict) else (data or [])
 
 
+def poster_url(item):
+    return item.get("remotePoster") or next((image.get("remoteUrl", "") or "" for image in item.get("images") or []
+                                            if image.get("coverType") == "poster"), "")
+
+
 class Arr(API):
     def __init__(self, http, kind, endpoint):
         super().__init__(http, kind, endpoint)
@@ -38,10 +43,9 @@ class Arr(API):
         return result
 
     async def poster(self, item):
-        remote = item.get("remotePoster") or ""
-        if not remote:
-            remote = next((img.get("remoteUrl", "") or "" for img in item.get("images") or []
-                           if img.get("coverType") == "poster"), "")
+        return await self.poster_image(poster_url(item))
+
+    async def poster_image(self, remote):
         try:
             parsed = urlsplit(remote)
         except ValueError:
@@ -49,6 +53,9 @@ class Arr(API):
         if (parsed.scheme != "https" or parsed.netloc not in {"image.tmdb.org", "artworks.thetvdb.com"}
                 or parsed.query or parsed.fragment or not parsed.path.startswith("/") or len(remote) > 400):
             raise ServiceError(self.kind, "для этой позиции нет доступного постера")
+        if parsed.netloc == "image.tmdb.org" and parsed.path.startswith("/t/p/original/"):
+            path = parsed.path.replace("/t/p/original/", "/t/p/w500/", 1)
+            remote = parsed._replace(path=path).geturl()
         cached = self.posters.get(remote)
         if cached and cached[0] > time.monotonic():
             return cached[1]

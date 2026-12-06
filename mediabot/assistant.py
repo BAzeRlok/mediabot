@@ -119,7 +119,8 @@ class Assistant:
     async def ask(self, actor, text, progress=None):
         text = self.redact.text(text[:2400])
         if request := discovery_request(text):
-            return Reply(self.redact.text(await recent_premieres(self.ops, actor, request)))
+            premieres = await recent_premieres(self.ops, actor, request)
+            return Reply(self.redact.text(premieres.text()))
         question = season_question(text)
         if question is None and contextual_season_question(text):
             previous = await self.ops.db.last_series(actor.key)

@@ -14,7 +14,7 @@ from . import models as m
 from .acquisition import (DOWNLOAD_REPLY, YEAR_REPLY, ReleaseDetail, Request, refine, request_from_text,
                           same_title, season_selection)
 from .clients.http import ServiceError
-from .discovery import discovery_request, recent_premieres
+from .discovery import discovery_request, premiere_poster, recent_premieres
 from .notifications import CATEGORIES, LABELS
 from .security import RateLimit, magnet_link, torrent_file
 from .series import is_season_question, series_label
@@ -239,7 +239,36 @@ class Telegram:
         return await self.query(msg, actor, ("search_media", args, "Результаты поиска", "find-" + target, target))
 
     async def show_premieres(self, msg, actor, request):
-        return await self.display(msg, await recent_premieres(self.ops, actor, request), keys([[back()]]))
+        results = await recent_premieres(self.ops, actor, request)
+        if not results.items:
+            return await self.display(msg, results.text(), keys([[back()]]))
+        posters = await asyncio.gather(*(premiere_poster(self.ops, item) for item in results.items))
+        for index, (item, poster) in enumerate(zip(results.items, posters, strict=True)):
+            first = index == 0
+            last = index == len(results.items) - 1
+            parts = [results.title] if first else []
+            parts.append(item.label())
+            if item.overview:
+                parts.append(item.overview)
+            if last:
+                parts.append("\n".join(results.notes))
+            caption = self.ai.redact.text("\n\n".join(parts))
+            markup = keys([[back()]]) if last else None
+            if poster:
+                image = BufferedInputFile(poster, filename="poster.jpg")
+                try:
+                    if first:
+                        await msg.edit_media(InputMediaPhoto(media=image, caption=caption), reply_markup=markup)
+                    else:
+                        await msg.answer_photo(image, caption=caption, reply_markup=markup, disable_notification=True)
+                    continue
+                except TelegramAPIError as exc:
+                    log.info("premiere_poster_delivery_failed type=%s", type(exc).__name__)
+            if first:
+                await self.display(msg, caption, markup)
+            else:
+                await msg.answer(caption, reply_markup=markup, link_preview_options=NO_PREVIEW,
+                                 disable_notification=True)
 
     async def guided(self, msg, actor, request, selected=None):
         old = self.guides.get(actor.key)
