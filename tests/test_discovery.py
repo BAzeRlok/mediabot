@@ -207,7 +207,7 @@ class PremiereTests(Harness):
         self.assertIn("Дополнительный фильм 1", second_page)
         self.msg.edit_reply_markup.assert_awaited_once()
 
-    async def test_home_assistant_premiere_result_stays_text(self):
+    async def test_assistant_premiere_result_stays_text(self):
         tg, actor = await self.set_up_catalogs()
         reply = await tg.ai.ask(actor, "Новинки 2026 года")
         self.assertIn("• Новый фильм · фильм", reply.text)

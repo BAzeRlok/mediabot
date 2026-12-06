@@ -3,7 +3,6 @@
 import argparse
 import os
 import re
-import secrets
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -26,7 +25,6 @@ def options(path, directory):
     for name in ("JELLYFIN_API_KEY", "QB_USERNAME", "QB_PASSWORD", "TELEGRAM_BOT_TOKEN",
                  "TELEGRAM_ALLOWED_USERS", "TELEGRAM_ADMIN_USERS", "OPENAI_API_KEY"):
         options[name] = os.environ.get(name, "")
-    options["HOME_ASSISTANT_API_TOKEN"] = secrets.token_urlsafe(36)
     return options
 
 

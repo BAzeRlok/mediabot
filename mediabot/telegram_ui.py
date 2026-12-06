@@ -92,6 +92,10 @@ def disk_overview(result):
         notes.append("* Размер категории рассчитан по доступной части каталога.")
     if blocks and result.get("catalog"):
         notes.append("По данным Sonarr и Radarr. Размеры категорий включают импортированные файлы.")
+    if "torrent_bytes" in result:
+        downloaded = result["torrent_bytes"]
+        size = disk_size(downloaded) if downloaded is not None else "данные недоступны"
+        blocks.append(f"Загружено по qBittorrent · {size}")
     return "\n\n".join(blocks + notes) or "Данных о дисках медиатеки пока нет."
 
 

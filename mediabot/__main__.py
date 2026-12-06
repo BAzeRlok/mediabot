@@ -2,18 +2,18 @@ import argparse
 import asyncio
 import logging
 import os
-from contextlib import AsyncExitStack
+import signal
+from contextlib import AsyncExitStack, suppress
 from pathlib import Path
 
 import httpx
-import uvicorn
 from dotenv import load_dotenv
 
 from .assistant import Assistant
 from .clients.http import ServiceError
 from .config import Settings
 from .db import Database
-from .home import create_app
+from .health import HEARTBEAT, keep_healthy
 from .notifications import Notifications
 from .operations import Operations
 from .telegram import Telegram
@@ -45,6 +45,11 @@ async def probe(ops, assistant, include_ai):
 
 
 async def run(settings, args):
+    if not args.probe:
+        HEARTBEAT.unlink(missing_ok=True)
+        if not (settings.telegram and settings.allowed):
+            log.error("Telegram requires both token and allowed user IDs")
+            raise SystemExit(2)
     timeout = httpx.Timeout(18, connect=5, pool=5)
     limits = httpx.Limits(max_connections=18, max_keepalive_connections=12)
     async with AsyncExitStack() as stack:
@@ -60,46 +65,41 @@ async def run(settings, args):
         if args.probe:
             await probe(ops, assistant, args.ai)
             return
-        live = {"ready": True, "telegram": "disabled"}
-        tg = None
-        jobs = []
-        if settings.telegram and settings.allowed:
-            tg = Telegram(ops, assistant)
-            stack.push_async_callback(tg.bot.session.close)
-            try:
-                webhook = await tg.bot.get_webhook_info(request_timeout=12)
-                if webhook.url:
-                    raise RuntimeError("active webhook")
-            except Exception as exc:
-                log.error("telegram_preflight_failed type=%s", type(exc).__name__)
-                raise SystemExit(2) from None
-            live["telegram"] = "polling"
-            jobs = [asyncio.create_task(tg.start()),
-                    asyncio.create_task(Notifications(ops, tg.bot, assistant.redact).run())]
-        elif settings.telegram or settings.allowed:
-            log.warning("Telegram requires both token and allowed user IDs")
-        else:
-            log.info("Telegram disabled; local API available")
-        service = uvicorn.Server(uvicorn.Config(create_app(ops, assistant, live), host="0.0.0.0",
-                                               port=8077, access_log=False, log_level="warning"))
-        server = asyncio.create_task(service.serve())
+        tg = Telegram(ops, assistant)
+        stack.push_async_callback(tg.bot.session.close)
         try:
-            done, _ = await asyncio.wait([server, *jobs], return_when=asyncio.FIRST_COMPLETED)
-            if server not in done:
-                live["ready"] = False
-                service.should_exit = True
-                await server
+            webhook = await tg.bot.get_webhook_info(request_timeout=12)
+            if webhook.url:
+                raise RuntimeError("active webhook")
+        except Exception as exc:
+            log.error("telegram_preflight_failed type=%s", type(exc).__name__)
+            raise SystemExit(2) from None
+        loop = asyncio.get_running_loop()
+        stopping = asyncio.Event()
+        loop.add_signal_handler(signal.SIGTERM, stopping.set)
+        stop = asyncio.create_task(stopping.wait())
+        telegram = asyncio.create_task(tg.start(), name="telegram")
+        jobs = {telegram,
+                asyncio.create_task(Notifications(ops, tg.bot, assistant.redact).run(), name="notifications"),
+                asyncio.create_task(keep_healthy(), name="healthcheck")}
+        try:
+            done, _ = await asyncio.wait(jobs | {stop}, return_when=asyncio.FIRST_COMPLETED)
+            if stop not in done:
                 for task in done:
-                    result = task.exception()
-                    if result:
-                        log.error("background_exit type=%s", type(result).__name__)
+                    error = None if task.cancelled() else task.exception()
+                    log.error("background_exit task=%s type=%s", task.get_name(), type(error).__name__)
                 raise SystemExit(1)
-            await server
         finally:
-            live["ready"] = False
-            for job in jobs:
+            loop.remove_signal_handler(signal.SIGTERM)
+            for job in (jobs - {telegram}) | {stop}:
                 job.cancel()
-            await asyncio.gather(*jobs, return_exceptions=True)
+            HEARTBEAT.unlink(missing_ok=True)
+            if not telegram.done():
+                with suppress(RuntimeError, TimeoutError):
+                    async with asyncio.timeout(5):
+                        await tg.dp.stop_polling()
+                telegram.cancel()
+            await asyncio.gather(*jobs, stop, return_exceptions=True)
 
 
 def main():

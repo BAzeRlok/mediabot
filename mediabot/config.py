@@ -70,8 +70,6 @@ class Settings:
     tts_host: str = ""
     tts_port: int = 10200
     tts_voice: str = ""
-    ha_token: str = field(default="", repr=False)
-    ha_user: int = 0
     poll_seconds: int = 90
     low_disk_gib: int = 25
     confirmation_seconds: int = 300
@@ -97,15 +95,10 @@ class Settings:
         if not flag("REQUIRE_CONFIRMATION", "true"):
             raise ValueError("REQUIRE_CONFIRMATION должен быть включён")
         mapping = {int(k): v for k, v in json.loads(env("JELLYFIN_USERS_JSON", "{}")).items()}
-        ha_user = int(env("HOME_ASSISTANT_USER_ID", "0"))
-        if any((k not in allowed and k != ha_user) or not isinstance(v, str)
-               or not re.fullmatch(r"[a-fA-F0-9-]{32,36}", v) for k, v in mapping.items()):
+        if any(not isinstance(v, str) or not re.fullmatch(r"[a-fA-F0-9-]{32,36}", v) for v in mapping.values()):
             raise ValueError("JELLYFIN_USERS_JSON: требуется соответствие разрешённых ID и Jellyfin User ID")
         timezone = env("TZ", "Europe/Moscow")
         ZoneInfo(timezone)
-        token = env("HOME_ASSISTANT_API_TOKEN")
-        if token and len(token) < 32:
-            raise ValueError("HOME_ASSISTANT_API_TOKEN: минимальная длина 32 символа")
         prompt = env("AI_PROMPT_FILE")
         return cls(
             data=Path(env("DATA_DIR", "/data")), telegram=env("TELEGRAM_BOT_TOKEN"), allowed=allowed,
@@ -114,12 +107,13 @@ class Settings:
             prompt_file=Path(prompt) if prompt else None, language=env("LANGUAGE", "ru"), timezone=timezone,
             sonarr=endpoint("SONARR"), radarr=endpoint("RADARR"), prowlarr=endpoint("PROWLARR"),
             jellyfin=endpoint("JELLYFIN"), jellyfin_public=url(env("JELLYFIN_PUBLIC_URL")),
-            jellyfin_users=mapping, qb_url=url(env("QB_URL")),
+            jellyfin_users={key: value for key, value in mapping.items() if key in allowed},
+            qb_url=url(env("QB_URL")),
             qb_username=env("QB_USERNAME"), qb_password=env("QB_PASSWORD"), qb_upload=flag("QB_ALLOW_UPLOAD"),
             qb_trackers=frozenset(env("QB_ALLOWED_TRACKER_HOSTS").lower().replace(",", " ").split()),
             stt_host=env("WYOMING_STT_HOST"), stt_port=int(env("WYOMING_STT_PORT", "10300")),
             tts_host=env("WYOMING_TTS_HOST"), tts_port=int(env("WYOMING_TTS_PORT", "10200")),
-            tts_voice=env("WYOMING_TTS_VOICE"), ha_token=token, ha_user=ha_user,
+            tts_voice=env("WYOMING_TTS_VOICE"),
             poll_seconds=max(30, int(env("POLL_SECONDS", "90"))),
             low_disk_gib=max(1, int(env("LOW_DISK_GIB", "25"))),
             confirmation_seconds=min(900, max(30, int(env("CONFIRMATION_SECONDS", "300")))),
@@ -128,5 +122,5 @@ class Settings:
 
     def secrets(self) -> tuple[str, ...]:
         keys = (self.telegram, self.ai.key, self.sonarr.key, self.radarr.key, self.prowlarr.key,
-                self.jellyfin.key, self.qb_password, self.ha_token)
+                self.jellyfin.key, self.qb_password)
         return tuple(sorted({key for key in keys if key}, key=len, reverse=True))

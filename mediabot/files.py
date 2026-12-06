@@ -6,7 +6,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 ROOTS = {"movies": "Фильмы", "tv": "Сериалы", "downloads": "Загрузки"}
 CATEGORIES = {"movies": ROOTS["movies"], "tv": ROOTS["tv"], "animation": "Мультфильмы",
-              "music": "Музыка", "downloads": ROOTS["downloads"]}
+              "downloads": ROOTS["downloads"]}
 VIDEO = {".mkv", ".mp4", ".avi", ".mov", ".m4v", ".wmv", ".webm", ".ts"}
 ANIMATION_ROOTS = {"mult", "multfilm", "multfilmy", "multiki", "animation", "cartoons", "мультфильмы", "мультики"}
 

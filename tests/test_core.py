@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import shutil
 import tempfile
 import time
@@ -19,7 +20,7 @@ from mediabot.clients.http import API, ServiceError
 from mediabot.clients.prowlarr import filter_releases
 from mediabot.config import Endpoint, Settings
 from mediabot.db import Database
-from mediabot.home import create_app
+from mediabot.health import healthy
 from mediabot.notifications import Notifications, quiet
 from mediabot.operations import Actor, Operations
 from mediabot.security import RateLimit, magnet_link, torrent_file
@@ -37,8 +38,7 @@ class Harness(unittest.IsolatedAsyncioTestCase):
         self.root = Path(self.temp.name)
         self.db = await self.enterAsyncContext(Database(self.root / "bot.sqlite3"))
         self.config = Settings(data=self.root, allowed=frozenset({1, 2}), admins=frozenset({1}),
-                               ai=Endpoint("https://deepseek.invalid", "provider-key"),
-                               ha_token="h" * 36)
+                               ai=Endpoint("https://deepseek.invalid", "provider-key"))
 
     async def client(self, handler):
         return await self.enterAsyncContext(httpx.AsyncClient(transport=httpx.MockTransport(handler),
@@ -53,7 +53,7 @@ class ConfirmationTests(Harness):
     async def test_roles(self):
         ops = await self.ops()
         self.assertIsNone(ops.actor(42))
-        for actor in (ops.actor(2), Actor("ha:1", 1, True)):
+        for actor in (ops.actor(2), Actor("untrusted:1", 1, True)):
             with self.assertRaises(ServiceError):
                 await ops.call(actor, "scan_library", {}, can_propose=True)
         with self.assertRaises(ServiceError):
@@ -378,21 +378,6 @@ class AssistantTests(Harness):
         with self.assertRaises(ValidationError):
             await ops.call(ops.actor(1), "downloads", {"target": "all"})
 
-    async def test_ha_authorization_and_read_only_tools(self):
-        ops = await self.ops()
-        assistant = Assistant(ops, await self.client(lambda req: httpx.Response(
-            200, json={"choices": [{"message": {"content": "Ответ"}}]})))
-        app = create_app(ops, assistant, {"ready": True, "telegram": "disabled"})
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local") as http:
-            self.assertEqual((await http.get("/health")).json()["status"], "ok")
-            self.assertEqual((await http.get("/v1/disk")).status_code, 401)
-            headers = {"Authorization": "Bearer " + self.config.ha_token}
-            self.assertEqual((await http.get("/v1/disk", headers=headers)).json(), {"disks": []})
-            answer = await http.post("/v1/ask", headers=headers, json={"text": "Обнови медиатеку"})
-            self.assertEqual(answer.json(), {"text": "Ответ"})
-        self.assertEqual(await self.db.rows("SELECT id FROM proposals"), [])
-
-
 class PersistenceTests(Harness):
     async def test_guided_batch_resumes_only_unsent_steps_and_recovers_queue_results(self):
         ops = await self.ops()
@@ -526,6 +511,8 @@ class PersistenceTests(Harness):
     async def test_disk_summary_groups_roots_and_attributes_hardlinks_once(self):
         for folder in files.CATEGORIES:
             (self.root / folder).mkdir()
+        (self.root / "music").mkdir()
+        (self.root / "music" / "track.flac").write_bytes(b"sample")
         movie = self.root / "movies" / "film.mkv"
         movie.write_bytes(b"data" * 1024)
         (self.root / "downloads" / "same-file.mkv").hardlink_to(movie)
@@ -539,7 +526,7 @@ class PersistenceTests(Harness):
         self.assertEqual(categories["Фильмы"], movie.stat().st_blocks * 512)
         self.assertEqual(categories["Загрузки"], download.stat().st_blocks * 512)
         self.assertIn("Мультфильмы", categories)
-        self.assertIn("Музыка", categories)
+        self.assertNotIn("music", files.inventory(self.root))
         self.assertEqual({row["раздел"] for row in files.disk(self.root)}, set(files.ROOTS.values()))
 
     async def test_disk_summary_from_catalogs_without_mounts(self):
@@ -582,6 +569,24 @@ class PersistenceTests(Harness):
         rows = await ops.server(None, m.Server(view="disk"))
         self.assertEqual([disk["раздел"] for disk in rows], ["Фильмы / Сериалы", "Мультфильмы"])
         self.assertEqual(sorted(requests), ["diskspace", "diskspace", "rootfolder", "rootfolder"])
+
+    async def test_qb_download_size_without_local_mount(self):
+        ops = await self.ops(settings=replace(self.config, qb_url="http://qb", mount_root=self.root))
+        gb = 1000**3
+        ops.qb.list = AsyncMock(return_value=[
+            {"state": "uploading", "completed": 12 * gb, "size": 12 * gb, "downloaded": 20 * gb},
+            {"state": "stoppedDL", "completed": 3 * gb, "size": 10 * gb},
+            {"state": "missingFiles", "completed": 7 * gb},
+            {"state": "metaDL", "size": -1},
+            {"state": "downloading", "size": 10 * gb, "amount_left": 9 * gb},
+        ])
+        report = await ops.server(ops.actor(1), m.Server(view="disk_summary"))
+        self.assertEqual(disk_overview(report), "Загружено по qBittorrent · 16 ГБ")
+        ops.qb.list.assert_awaited_once()
+
+        ops.qb.list.side_effect = ServiceError("qBittorrent", "недоступен")
+        report = await ops.server(ops.actor(1), m.Server(view="disk_summary"))
+        self.assertEqual(disk_overview(report), "Загружено по qBittorrent · данные недоступны")
 
 
 class VoiceTests(Harness):
@@ -658,6 +663,15 @@ class VoiceTests(Harness):
 
 
 class Utilities(unittest.TestCase):
+    def test_healthcheck_requires_a_fresh_heartbeat(self):
+        with tempfile.TemporaryDirectory() as directory:
+            heartbeat = Path(directory) / "heartbeat"
+            self.assertFalse(healthy(heartbeat))
+            heartbeat.touch()
+            self.assertTrue(healthy(heartbeat))
+            os.utime(heartbeat, (1, 1))
+            self.assertFalse(healthy(heartbeat))
+
     def test_disk_capacity_chooses_compact_gigabytes_and_terabytes(self):
         gb = 1000**3
         self.assertEqual(disk_size(256 * gb), "256 ГБ")
@@ -672,10 +686,10 @@ class Utilities(unittest.TestCase):
         self.assertTrue(result.startswith("Свободно - 256 ГБ из 1.5 ТБ\nФильмы 512 ГБ\nСериалы 256 ГБ *"))
         self.assertIn("доступной части каталога", result)
         report["disks"].append({"total_bytes": 512 * gb, "free_bytes": 300 * gb, "categories": [
-            {"name": "Музыка", "bytes": 20 * gb, "partial": False},
+            {"name": "Мультфильмы", "bytes": 20 * gb, "partial": False},
         ]})
         self.assertTrue(disk_overview(report).startswith("Диск 1\nСвободно - 256 ГБ из 1.5 ТБ"))
-        self.assertIn("\n\nДиск 2\nСвободно - 300 ГБ из 512 ГБ\nМузыка 20 ГБ", disk_overview(report))
+        self.assertIn("\n\nДиск 2\nСвободно - 300 ГБ из 512 ГБ\nМультфильмы 20 ГБ", disk_overview(report))
 
     def test_release_evidence_and_preferences(self):
         rows = [{"title": "Name.1080p.WEB-DL.RUS.HEVC", "size": 2 * 1024**3, "seeders": 21},

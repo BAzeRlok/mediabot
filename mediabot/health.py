@@ -1,13 +1,22 @@
-import json
-from urllib.request import urlopen
+import asyncio
+import time
+from pathlib import Path
+
+HEARTBEAT = Path("/tmp/mediabot-heartbeat")
 
 
-def main():
-    with urlopen("http://127.0.0.1:8077/health", timeout=3) as response:
-        payload = json.load(response)
-    if payload.get("status") != "ok":
-        raise SystemExit(1)
+async def keep_healthy():
+    while True:
+        HEARTBEAT.touch()
+        await asyncio.sleep(10)
+
+
+def healthy(path=HEARTBEAT):
+    try:
+        return time.time() - path.stat().st_mtime < 45
+    except OSError:
+        return False
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(0 if healthy() else 1)

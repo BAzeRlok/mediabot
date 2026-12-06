@@ -66,6 +66,24 @@ class QBittorrent(API):
     async def list(self, **params):
         return await self.api("torrents/info", params=params)
 
+    async def downloaded_bytes(self):
+        rows = await self.list()
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise ServiceError(self.service, "неожиданный формат списка раздач")
+        total = 0
+        for row in rows:
+            if row.get("state") in {"missingFiles", "metaDL", "forcedMetaDL"}:
+                continue
+            completed = row.get("completed")
+            if type(completed) is int and completed >= 0:
+                total += completed
+                continue
+            size, left = row.get("size"), row.get("amount_left")
+            if type(size) is not int or type(left) is not int or not 0 <= left <= size:
+                raise ServiceError(self.service, "размер загруженных данных недоступен")
+            total += size - left
+        return total
+
     async def transfer(self):
         return await self.api("transfer/info")
 

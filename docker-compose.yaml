@@ -12,8 +12,6 @@ services:
       - shared-network
     extra_hosts:
       - host.docker.internal:host-gateway
-    ports:
-      - "127.0.0.1:8077:8077"
     volumes:
       - type: bind
         source: ./data
