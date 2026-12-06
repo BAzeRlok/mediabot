@@ -16,7 +16,7 @@ from .acquisition import (DOWNLOAD_REPLY, YEAR_REPLY, ReleaseDetail, Request, re
 from .clients.http import ServiceError
 from .notifications import CATEGORIES, LABELS
 from .security import RateLimit, magnet_link, torrent_file
-from .series import season_question, series_label
+from .series import is_season_question, series_label
 from .settings_menu import (OPTIONS, parent as settings_parent, preference_input, preference_prompt,
                             screen as settings_screen, wants_voiceover_list)
 from .telegram_ui import (COMMANDS, back, button, disk_overview, disk_size, history_preview, keys, label, menu, preview,
@@ -215,7 +215,7 @@ class Telegram:
         return await self.display(msg, "Команда недоступна. /help покажет список команд.", menu())
 
     async def search(self, msg, actor, target, value):
-        if season_question(value):
+        if is_season_question(value):
             return await self.ask_text(msg, actor, value)
         if target == "search":
             request = request_from_text(value, force=True)
@@ -918,7 +918,7 @@ class Telegram:
         waiting = self.waiting.get(actor.key)
         now = time.monotonic()
         target = waiting[0] if waiting and waiting[1] > now else None
-        if season_question(text) and not (target and target.startswith("pref:")):
+        if is_season_question(text) and not (target and target.startswith("pref:")):
             return await self.ask_text(msg, actor, text, voice=voice)
         self.waiting.pop(actor.key, None)
         if target and target.startswith("pref:"):
@@ -1018,7 +1018,7 @@ class Telegram:
         return await self.ask_text(msg, actor, text, voice=voice)
 
     async def ask_text(self, msg, actor, text, *, voice=False):
-        if not season_question(text) and not self.rate.allow("ai:" + actor.key, 6, 90):
+        if not is_season_question(text) and not self.rate.allow("ai:" + actor.key, 6, 90):
             raise ServiceError("AI", "лимит запросов исчерпан. Попробуйте через минуту")
         last, last_text = 0.0, ""
 

@@ -148,10 +148,29 @@ class Operations:
         return []
 
     async def series_file_counts(self, series):
+        sonarr = self.arr["series"]
+        path = series.get("path") or ""
+        if path.startswith("/tv/") and (tv := files.mounted(self.c.mount_root, ("tv",)).get("tv")):
+            episodes, file_rows = await asyncio.gather(sonarr.get("episode", seriesId=series["id"]),
+                                                       sonarr.get("episodefile", seriesId=series["id"]))
+            try:
+                present = await asyncio.to_thread(files.present_sonarr_files, tv, path, file_rows)
+            except (OSError, ValueError):
+                raise ServiceError("Sonarr", "не удалось сверить файлы на подключённом диске") from None
+            return episode_statistics(episodes, present)
         seasons = season_statistics(series.get("seasons") or [])
         if not seasons:
-            seasons = episode_statistics(await self.arr["series"].get("episode", seriesId=series["id"]))
+            seasons = episode_statistics(await sonarr.get("episode", seriesId=series["id"]))
         return seasons
+
+    async def series_season_complete(self, series, season):
+        stats = next((row.get("statistics") or {} for row in series.get("seasons") or []
+                      if row["seasonNumber"] == season), {})
+        total = stats.get("totalEpisodeCount")
+        if not total or total != stats.get("episodeFileCount"):
+            return False
+        return any(row["number"] == season and row["episodes_with_file"] == row["total_episodes"]
+                   for row in await self.series_file_counts(series))
 
     async def series_downloads(self, actor, args):
         matches = await self.find_library_series(args.query, args.year)

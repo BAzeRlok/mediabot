@@ -272,6 +272,28 @@ class AssistantTests(Harness):
         self.assertIn("6 из 11", (await self.db.history("tg:1"))[0]["answer"])
         self.assertEqual(arr_view(show)["seasons"][1]["episodeFileCount"], 24)
 
+    async def test_stale_sonarr_file_record_does_not_count_when_disk_is_mounted(self):
+        folder = self.root / "tv" / "The X-Files"
+        folder.mkdir(parents=True)
+        (folder / "present.mkv").write_bytes(b"test")
+        show = {"id": 17, "title": "The X-Files", "year": 1993, "tvdbId": 77398, "path": "/tv/The X-Files",
+                "seasons": [{"seasonNumber": n, "statistics": {"episodeFileCount": 1, "totalEpisodeCount": 1}}
+                            for n in (1, 2)]}
+        episodes = [{"seasonNumber": n, "hasFile": True, "episodeFileId": n} for n in (1, 2)]
+        file_rows = [{"id": 1, "path": "/tv/The X-Files/present.mkv"}, {"id": 2, "relativePath": "removed.mkv"}]
+
+        def handler(req):
+            route = req.url.path.rsplit("/", 1)[-1]
+            return httpx.Response(200, json={"series": [show], "episode": episodes, "episodefile": file_rows}[route])
+
+        ops = await self.ops(handler, replace(self.config, sonarr=Endpoint("http://sonarr"), mount_root=self.root))
+        result = await ops.series_downloads(ops.actor(1), m.SeriesDownloads(query="Секретные материалы"))
+        self.assertEqual(result["complete"], [1])
+        self.assertEqual(result["without_files"], [2])
+        self.assertFalse(await ops.series_season_complete(show, 2))
+        (folder / "removed.mkv").write_bytes(b"imported")
+        self.assertTrue(await ops.series_season_complete(show, 2))
+
     async def test_season_counts_fall_back_to_all_episodes(self):
         show = {"id": 17, "title": "The X-Files", "year": 1993, "tvdbId": 77398,
                 "alternateTitles": [{"title": "Секретные материалы"}],

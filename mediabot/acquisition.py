@@ -30,7 +30,8 @@ SEASON_NUMBER = r"[1-9]\d?"
 SEASON_TERM = rf"{SEASON_NUMBER}(?:\s*[-–—]\s*{SEASON_NUMBER})?"
 SEASON_SELECTION = re.compile(rf"(?:(сезон(?:ы|ов|а)?)\s*:?\s*)?({SEASON_TERM}"
                               rf"(?:\s*(?:[,;]|\bи\b)\s*{SEASON_TERM})*)(?:\s+(сезон(?:ы|ов|а)?))?", re.I)
-MISSING_SEASONS = re.compile(r"(?:все\s+)?(?:остальные|оставшиеся|недостающие|пропущенные)\s+сезоны"
+MISSING_SEASON_WORDS = r"(?:остальные|оставшиеся|недостающие|пропущенные|отсутствующие|нескачанные)"
+MISSING_SEASONS = re.compile(rf"(?:все\s+)?{MISSING_SEASON_WORDS}\s+сезоны"
                              r"(?:\s+(?:сериала\s+)?(.+))?", re.I)
 ALL_SEASONS = re.compile(r"все\s+сезоны(?:\s+(?:сериала\s+)?(.+))?", re.I)
 MONITOR_SEASONS = re.compile(r"(?:пожалуйста[, ]+)?(включи|включите|включить|отключи|отключите|отключить|"
@@ -130,7 +131,7 @@ def request_from_text(text, force=False):
     if DOWNLOAD_REPLY.fullmatch(text):
         return None
     auto = bool(re.search(r"\bавтоматически\b", text, re.I))
-    if auto and re.search(r"\b(?:все|остальные|оставшиеся|недостающие|пропущенные)\s+сезоны\b", text, re.I):
+    if auto and re.search(rf"\b(?:все|{MISSING_SEASON_WORDS})\s+сезоны\b", text, re.I):
         text = re.sub(r"\bавтоматически\b\s*", "", text, flags=re.I).strip()
     monitor = MONITOR_SEASONS.fullmatch(text)
     prefix = PREFIX.match(text)
@@ -271,13 +272,6 @@ def same_indexer(value):
 def season_pack(title, season):
     found = {int(next(group for group in match.groups() if group)) for match in PACK.finditer(title)}
     return found == {season} and not EPISODE.search(title) and not MULTISEASON.search(title)
-
-
-def season_complete(series, season):
-    stats = next((row.get("statistics") or {} for row in series.get("seasons") or []
-                  if row["seasonNumber"] == season), {})
-    total = stats.get("totalEpisodeCount")
-    return bool(total and total == stats.get("episodeFileCount"))
 
 
 def matching_release(row, media, kind, season):
@@ -565,7 +559,8 @@ class Acquisition:
         if existing:
             if kind == "movie" and existing.get("hasFile"):
                 return SearchResult(f"«{series_label(media)}» уже есть в {existing['path']}.")
-            if kind == "series" and not request.redownload and season_complete(existing, request.season):
+            if (kind == "series" and not request.redownload
+                    and await self.ops.series_season_complete(existing, request.season)):
                 return SearchResult(f"Сезон {request.season} «{series_label(media)}» уже скачан.", can_redownload=True)
         available = {same_indexer(r["name"]) for r in indexers if r.get("enableInteractiveSearch") is True
                      and r.get("protocol") == "torrent"}
@@ -819,7 +814,7 @@ class Acquisition:
             if existing and plan.kind == "movie" and existing.get("hasFile"):
                 raise ServiceError(service.kind, "файл уже импортирован")
             if (existing and plan.kind == "series" and plan.season is not None and not plan.redownload
-                    and season_complete(existing, plan.season)):
+                    and await self.ops.series_season_complete(existing, plan.season)):
                 return "Уже скачан."
             if existing and (existing.get("qualityProfileId") != plan.profile_id or
                              not PurePosixPath(existing.get("path") or "/").is_relative_to(plan.root_path)):

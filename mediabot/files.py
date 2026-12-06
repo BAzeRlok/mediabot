@@ -2,7 +2,7 @@ import os
 import shutil
 import stat
 from collections import defaultdict
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ROOTS = {"movies": "Фильмы", "tv": "Сериалы", "downloads": "Загрузки"}
 CATEGORIES = {"movies": ROOTS["movies"], "tv": ROOTS["tv"], "animation": "Мультфильмы",
@@ -12,6 +12,28 @@ VIDEO = {".mkv", ".mp4", ".avi", ".mov", ".m4v", ".wmv", ".webm", ".ts"}
 
 def mounted(root: Path, categories=ROOTS):
     return {name: root / name for name in categories if (root / name).is_dir() and not (root / name).is_symlink()}
+
+
+def present_sonarr_files(tv_mount: Path, series_path: str, records):
+    root = tv_mount.resolve(strict=True)
+    sonarr_root = PurePosixPath("/tv")
+    series = PurePosixPath(series_path)
+    ids = set()
+    for row in records:
+        filename = PurePosixPath(row["path"]) if row.get("path") else series / (row.get("relativePath") or "")
+        if filename == series or ".." in filename.parts or not filename.is_relative_to(series):
+            raise ValueError("файл за пределами каталога сериала")
+        local = root.joinpath(*filename.relative_to(sonarr_root).parts)
+        try:
+            resolved = local.resolve(strict=True)
+            if not resolved.is_relative_to(root):
+                raise ValueError("файл за пределами подключённого каталога")
+            info = resolved.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if stat.S_ISREG(info.st_mode) and info.st_size > 0:
+            ids.add(row["id"])
+    return ids
 
 
 def disk(root: Path):
