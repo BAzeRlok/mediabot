@@ -374,7 +374,7 @@ async def recent_premieres(ops, actor, request, *, before=None):
     return PremiereResults(title, selected, tuple(notes), start)
 
 
-async def wikidata_labels(http, indexed_items, body):
+async def wikidata_labels(http, indexed_items, body, *, timeout=4):
     indexed_items = dict(indexed_items)
     ids = {"P4947": [], "P4835": [], "P345": []}
     for index, item in indexed_items.items():
@@ -391,9 +391,10 @@ async def wikidata_labels(http, indexed_items, body):
         return {}
     query = "SELECT DISTINCT ?index ?name WHERE { " + " UNION ".join(branches) + " " + body + " } LIMIT 50"
     try:
-        async with asyncio.timeout(4):
+        async with asyncio.timeout(timeout):
             response = await http.get("https://query.wikidata.org/sparql", params={"query": query, "format": "json"},
-                                      headers={"User-Agent": "MediaBot/1.0 (https://github.com/BAzeRlok/mediabot)"})
+                                      headers={"User-Agent": "MediaBot/1.0 (https://github.com/BAzeRlok/mediabot)"},
+                                      timeout=timeout)
             response.raise_for_status()
             rows = response.json()["results"]["bindings"]
             names = {}
@@ -403,13 +404,13 @@ async def wikidata_labels(http, indexed_items, body):
                     names.setdefault(index, []).append(row["name"]["value"])
             return {index: text_values(labels) for index, labels in names.items()}
     except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError):
-        return {}
+        return None
 
 
 async def premiere_countries(http, items):
     missing = ((index, item) for index, item in enumerate(items) if not item.countries)
     return await wikidata_labels(http, missing,
-                                 '?item wdt:P495 ?country. ?country rdfs:label ?name. FILTER(LANG(?name) = "ru")')
+                                 '?item wdt:P495 ?country. ?country rdfs:label ?name. FILTER(LANG(?name) = "ru")') or {}
 
 
 async def premiere_poster(ops, item):

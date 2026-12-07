@@ -23,16 +23,18 @@ def movie(title, released, *, score=8.2, votes=100, tmdb=1, year=2026):
 
 
 class DescriptionSearchTests(Harness):
-    async def set_up_search(self, found):
+    async def set_up_search(self, found, *, cast_timeout=False):
         lookups = {
             "The Batman": [{"title": "Бэтмен", "originalTitle": "The Batman", "year": 2022, "tmdbId": 414906,
                             "overview": "Брюс Уэйн расследует преступления в Готэме."}],
             "Sherlock": [{"title": "Sherlock", "year": 2010, "tvdbId": 176941,
                           "overview": "Шерлок Холмс расследует загадочные преступления."}],
+            "The Witcher": [{"title": "The Witcher", "year": 2019, "tvdbId": 362696,
+                             "imdbId": "tt5180504", "overview": "Геральт из Ривии охотится на чудовищ."}],
             "Inception": [{"title": "Начало", "originalTitle": "Inception", "year": 2010, "tmdbId": 27205,
                            "overview": "Люди входят в чужие сны и похищают идеи."}],
         }
-        cast = {"P4947": "Robert Pattinson", "P4835": "Benedict Cumberbatch"}
+        cast = (("414906", "Robert Pattinson"), ("176941", "Benedict Cumberbatch"), ("362696", "Henry Cavill"))
 
         def handler(req):
             self.assertEqual(req.method, "GET")
@@ -47,8 +49,12 @@ class DescriptionSearchTests(Harness):
                 return httpx.Response(200, content=b"catalog poster", headers={"Content-Type": "image/jpeg"})
             if req.url.host == "query.wikidata.org":
                 query = req.url.params["query"]
+                if "P161" in query:
+                    self.assertGreater(req.extensions["timeout"]["read"], 7)
+                    if cast_timeout:
+                        raise httpx.ReadTimeout("catalog timeout")
                 rows = [{"index": {"value": "0"}, "name": {"value": actor}}
-                        for prop, actor in cast.items() if "P161" in query and prop in query and
+                        for provider_id, actor in cast if "P161" in query and provider_id in query and
                         actor.casefold() in query]
                 return httpx.Response(200, json={"results": {"bindings": rows}})
             self.fail(f"Unexpected catalog request {path}")
@@ -70,6 +76,8 @@ class DescriptionSearchTests(Harness):
             ("найди фильм бетман с патисонном", "The Batman", 2022, "Бэтмен", "Robert Pattinson", "Готэме"),
             ("найди сериал Шерлок Хомс с Камбербэтчем", "Sherlock", 2010, "Sherlock", "Benedict Cumberbatch",
              "преступления"),
+            ("найди сериал ведьмак с генри кевилом", "The Witcher", 2019, "The Witcher", "Henry Cavill",
+             "Геральт из Ривии"),
         )
         for request, title, year, expected, person, description in cases:
             with self.subTest(request=request):
@@ -87,6 +95,17 @@ class DescriptionSearchTests(Harness):
                 actions = msg.edit_media.await_args.kwargs["reply_markup"].inline_keyboard
                 self.assertEqual({button.text for row in actions for button in row},
                                  {"Подробнее", "Найти трейлер", "Добавить", "Найти релизы"})
+
+    async def test_timeout_keeps_verified_title_but_marks_cast_unconfirmed(self):
+        tg, actor, msg = await self.set_up_search({
+            "actors": ["Henry Cavill"], "matches": [{"title": "The Witcher", "year": 2019}]
+        }, cast_timeout=True)
+        await tg.process_text(msg, actor, "найди сериал ведьмак с генри кевилом")
+        msg.edit_media.assert_awaited_once()
+        card = msg.edit_media.await_args.args[0].caption
+        self.assertIn("The Witcher · сериал · 2019", card)
+        self.assertIn("актёрский состав пока не подтверждён", card)
+        self.assertNotIn("В ролях", card)
 
     async def test_plot_search_only_shows_titles_confirmed_by_catalog(self):
         tg, actor, msg = await self.set_up_search({"matches": [

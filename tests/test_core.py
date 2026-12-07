@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import os
 import shutil
@@ -9,7 +10,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 from pydantic import ValidationError
@@ -355,6 +356,68 @@ class AssistantTests(Harness):
         context = await ai.ask(ops.actor(1), "Сколько серий уже скачано?")
         self.assertIn("Breaking Bad (2008)", context.text)
         ai.complete.assert_awaited_once()
+
+    async def test_voice_season_question_rechecks_the_title_from_deepseek(self):
+        show = {"id": 108, "title": "Tulsa King", "year": 2022, "tvdbId": 413215}
+        item = {"Id": "c" * 32, "Name": "Tulsa King", "ProductionYear": 2022, "ProviderIds": {"Tvdb": "413215"}}
+        transcript = "Сколько скачено в сериале Король Талосы в сезонах?"
+
+        def handler(req):
+            self.assertEqual(req.method, "GET")
+            if req.url.path == "/api/v3/series":
+                return httpx.Response(200, json=[show])
+            if req.url.path == "/api/v3/series/lookup":
+                self.assertEqual(req.url.params["term"], "Король Талосы")
+                return httpx.Response(200, json=[])
+            if req.url.path == "/api/v3/episode":
+                self.assertEqual(req.url.params["seriesId"], "108")
+                return httpx.Response(200, json=[{"seasonNumber": 1, "hasFile": True},
+                                                 {"seasonNumber": 2, "hasFile": False}])
+            if req.url.path == "/Items":
+                found = req.url.params["searchTerm"] == "Tulsa King"
+                return httpx.Response(200, json={"Items": [item] if found else []})
+            self.assertEqual(req.url.path, f"/Shows/{item['Id']}/Episodes")
+            return httpx.Response(200, json={"Items": [{"ParentIndexNumber": 1, "IndexNumber": 1}]})
+
+        settings = replace(self.config, telegram="12345:mock-token", sonarr=Endpoint("http://sonarr"),
+                           jellyfin=Endpoint("http://jellyfin"))
+        ops = await self.ops(handler, settings)
+        ai = Assistant(ops, await self.client(handler))
+        ai.complete = AsyncMock(return_value={"content": '{"titles":["Tulsa King","Король Талсы"]}'})
+        bot = Telegram(ops, ai)
+        self.addAsyncCleanup(bot.bot.session.close)
+        bot.bot.download = AsyncMock(return_value=io.BytesIO(b"voice message"))
+        bot.display = AsyncMock()
+        with patch("mediabot.telegram.transcribe", AsyncMock(return_value=transcript)):
+            await bot.process_voice(Mock(), ops.actor(1), "audio-file-id")
+        ai.complete.assert_awaited_once()
+        payload = json.loads(ai.complete.await_args.args[0][-1]["content"])
+        self.assertEqual(payload["название"], "Король Талосы")
+        self.assertIn("Король Талсы", payload["близкие названия"])
+        answer = bot.display.await_args.args[1]
+        self.assertIn("Tulsa King (2022)", answer)
+        self.assertIn("Скачано полностью 1 из 2 сезонов.", answer)
+        self.assertIn("Jellyfin · доступно серий 1", answer)
+
+        await bot.process_text(Mock(), ops.actor(1), "сколько сезонов сериала король талсы скачано")
+        self.assertEqual(bot.display.await_args.args[1], answer)
+        ai.complete.assert_awaited_once()
+
+    async def test_freeform_download_tool_rechecks_a_corrected_title(self):
+        ops = await self.ops()
+        found = {"status": "found", "movie": {"title": "Inception", "year": 2010}, "has_file": True}
+        ops.movie_downloads = AsyncMock(side_effect=[{"status": "not_found"}, found])
+        ai = Assistant(ops, await self.client(lambda req: self.fail("unexpected request")))
+        ai.complete = AsyncMock(side_effect=[
+            {"tool_calls": [{"id": "download", "function": {"name": "movie_downloads",
+                                                           "arguments": '{"query":"Начяало"}'}}]},
+            {"content": '{"titles":["Inception"]}'},
+            {"content": "Фильм скачан."},
+        ])
+        await ai.ask(ops.actor(1), "Что известно о загрузке «Начяало»?")
+        self.assertEqual(ops.movie_downloads.await_args.kwargs["alternatives"], ("Inception",))
+        messages = ai.complete.await_args.args[0]
+        self.assertEqual(json.loads(messages[-1]["content"]), found)
 
     async def test_movie_typo_keeps_radarr_and_jellyfin_status_separate(self):
         movie = {"id": 40, "title": "Inception", "year": 2010, "tmdbId": 27205, "hasFile": False}

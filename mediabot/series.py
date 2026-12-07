@@ -6,16 +6,18 @@ from .models import SeriesDownloads
 
 
 REQUEST_PREFIX = r"(?:(?:скажи|подскажи|проверь)(?:\s*,\s*|\s+))?"
-TITLE = r"(?:(?:у\s+)?сериала?\s+)?(?P<title>[^?\r\n]+?)"
+SERIES_TYPE = r"(?:(?:у|в)\s+)?сериал(?:а|е)?\s+"
+TITLE = rf"(?:{SERIES_TYPE})?(?P<title>[^?\r\n]+?)"
 AMOUNT = r"(?P<unit>серий|эпизодов|сезонов)(?:\s*(?:и|/)\s*(?:серий|эпизодов|сезонов))?"
 WHICH = r"(?P<unit>серии|эпизоды|сезоны)"
-DOWNLOADED = r"(?:уже\s+)?(?:скачано|скачалось|загружено)"
-FOUND = r"(?:уже\s+)?(?:скачаны|загружены)"
+DOWNLOADED = r"(?:уже\s+)?(?:скач[ае]но|скачалось|загружено)"
+FOUND = r"(?:уже\s+)?(?:скач[ае]ны|загружены)"
 QUESTIONS = tuple(re.compile(REQUEST_PREFIX + question + r"\s*[?!.]*", re.I) for question in (
     rf"сколько\s+{DOWNLOADED}\s+{AMOUNT}\s+{TITLE}",
     rf"сколько\s+{AMOUNT}\s+{DOWNLOADED}\s+{TITLE}",
     rf"сколько\s+{AMOUNT}\s+{TITLE}\s+{DOWNLOADED}",
-    rf"(?:у\s+)?сериала?\s+(?P<title>[^?\r\n]+?)\s+сколько\s+{AMOUNT}\s+{DOWNLOADED}",
+    rf"{SERIES_TYPE}(?P<title>[^?\r\n]+?)\s+сколько\s+{AMOUNT}\s+{DOWNLOADED}",
+    rf"сколько\s+{DOWNLOADED}\s+{SERIES_TYPE}(?P<title>[^?\r\n]+?)(?:\s+в\s+(?P<unit>сериях|эпизодах|сезонах))?",
     rf"какие\s+{WHICH}\s+{TITLE}\s+{FOUND}",
     rf"какие\s+{FOUND}\s+{WHICH}\s+{TITLE}",
 ))
@@ -28,6 +30,7 @@ CONTEXT_QUESTION = tuple(re.compile(REQUEST_PREFIX + r"(?:а\s+)?" + question + 
 LOCALIZED_TITLES = {
     77398: ("Секретные материалы", "Секретных материалов"),
     426606: ("Квест Вижна", "Квест Вижена", "Вижин квест", "Вижен квест", "Вижн квест", "Vision Quest"),
+    413215: ("Король Талсы", "Короля Талсы"),
 }
 
 

@@ -64,7 +64,7 @@ def local_card(row, kind, external):
 
 async def checked_cast(http, cards, actors, local_people):
     if not actors:
-        return cards
+        return cards, True
     names = {title_key(name) for name in actors}
     confirmed = {}
     for index, card in enumerate(cards):
@@ -77,11 +77,12 @@ async def checked_cast(http, cards, actors, local_people):
     values = ", ".join(json.dumps(name.casefold(), ensure_ascii=False) for name in actors)
     body = (f"?item wdt:P161 ?actor. ?actor rdfs:label ?name. "
             f'FILTER(LANG(?name) IN ("en", "ru")) FILTER(LCASE(STR(?name)) IN ({values}))')
-    labels = await wikidata_labels(http, pending, body)
-    for index, found in labels.items():
+    labels = await wikidata_labels(http, pending, body, timeout=12)
+    for index, found in (labels or {}).items():
         if found:
             confirmed[index] = next((name for name in found if re.search(r"[а-яё]", name, re.I)), found[0])
-    return tuple(replace(card, cast_match=confirmed[index]) for index, card in enumerate(cards) if index in confirmed)
+    matches = tuple(replace(card, cast_match=confirmed[index]) for index, card in enumerate(cards) if index in confirmed)
+    return matches, labels is not None
 
 
 async def catalog_search_cards(ops, actor, request, suggestions):
@@ -126,8 +127,10 @@ async def catalog_search_cards(ops, actor, request, suggestions):
     catalog_rows = catalog or []
     cards = tuple(apply_catalog_status(cards[:8], catalog_rows if kind == "movie" else [],
                                        catalog_rows if kind == "series" else [], jelly_rows.values()))
-    cards = await checked_cast(ops.jelly.http, cards, suggestions.actors,
-                               {key: row.get("People") or [] for key, row in jelly_rows.items()})
-    if not cards:
-        return PremiereResults("В доступных каталогах не удалось подтвердить совпадение с этим актёром.")
-    return PremiereResults("Результаты поиска", cards)
+    matches, cast_available = await checked_cast(ops.jelly.http, cards, suggestions.actors,
+                                                 {key: row.get("People") or [] for key, row in jelly_rows.items()})
+    if matches:
+        return PremiereResults("Результаты поиска", matches)
+    if not cast_available:
+        return PremiereResults("Найденные варианты · актёрский состав пока не подтверждён", cards)
+    return PremiereResults("В доступных каталогах не удалось подтвердить совпадение с этим актёром.")
