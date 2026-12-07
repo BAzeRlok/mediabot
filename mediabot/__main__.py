@@ -4,6 +4,7 @@ import logging
 import os
 import signal
 from contextlib import AsyncExitStack, suppress
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 import httpx
@@ -74,6 +75,7 @@ async def run(settings, args):
         except Exception as exc:
             log.error("telegram_preflight_failed type=%s", type(exc).__name__)
             raise SystemExit(2) from None
+        log.info("telegram_preflight_ok")
         loop = asyncio.get_running_loop()
         stopping = asyncio.Event()
         loop.add_signal_handler(signal.SIGTERM, stopping.set)
@@ -102,6 +104,25 @@ async def run(settings, args):
             await asyncio.gather(*jobs, stop, return_exceptions=True)
 
 
+def configure_logging(settings, *, probe):
+    handlers = [logging.StreamHandler()]
+    file_error = None
+    if not probe:
+        log_dir = settings.data / "logs"
+        try:
+            log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            handlers.append(RotatingFileHandler(log_dir / "mediabot.log", encoding="utf-8",
+                                                maxBytes=5 * 1024 * 1024, backupCount=3))
+        except OSError as exc:
+            file_error = type(exc).__name__
+    logging.basicConfig(level=getattr(logging, settings.log_level.upper(), logging.INFO),
+                        format="%(asctime)s %(levelname)s %(name)s %(message)s", handlers=handlers)
+    for name in ("httpx", "httpcore", "aiohttp", "aiogram", "aiosqlite"):
+        logging.getLogger(name).setLevel(logging.CRITICAL + 1)
+    if file_error:
+        log.warning("log_file_unavailable type=%s", file_error)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--probe", action="store_true", help="Проверить интеграции запросами чтения")
@@ -116,10 +137,7 @@ def main():
     except Exception as exc:
         print(f"Некорректная конфигурация ({type(exc).__name__})")
         raise SystemExit(2) from None
-    logging.basicConfig(level=getattr(logging, settings.log_level.upper(), logging.INFO),
-                        format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    for name in ("httpx", "httpcore", "aiohttp", "aiogram", "aiosqlite"):
-        logging.getLogger(name).setLevel(logging.CRITICAL + 1)
+    configure_logging(settings, probe=args.probe)
     try:
         asyncio.run(run(settings, args))
     except KeyboardInterrupt:

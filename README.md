@@ -2,6 +2,41 @@
 
 Русскоязычный Telegram-бот для управления домашним медиасервером. Telegram использует Long Polling. Sonarr, Radarr, Prowlarr, Jellyfin и qBittorrent подключаются напрямую.
 
+## Публикация на Docker Hub
+
+Создайте репозиторий `mediabot` в Docker Hub. Выполните команды из каталога исходников, подставив свой Docker ID и тег версии.
+
+```bash
+docker login -u your-dockerhub-user
+docker build -t your-dockerhub-user/mediabot:1.0.0 .
+docker push your-dockerhub-user/mediabot:1.0.0
+```
+
+Для входа можно использовать персональный токен Docker Hub с правом записи. Сборка берёт исходники и зависимости из Git-каталога. Compose передаёт настройки, Telegram-токен и ключи сервисов при запуске. [Публикация образов в Docker Hub](https://docs.docker.com/docker-hub/repos/manage/hub-images/push/)
+
+## Установка готового образа через Compose
+
+Скопируйте [compose.hub.yaml](compose.hub.yaml) на Docker-хост как `compose.yaml`. В `image` укажите опубликованный образ и тег, а в `environment` заполните Telegram и нужные интеграции. Например, адрес Sonarr на общей Docker-сети может быть `http://sonarr:8989`. Файл `.env` для этого варианта не нужен. Храните заполненный `compose.yaml` с токенами только на Docker-хосте с правами `0600`. Этот же YAML можно вставить в редактор стека Portainer.
+
+```bash
+docker network inspect shared-network >/dev/null 2>&1 || docker network create shared-network
+docker compose pull
+docker compose up -d --wait
+```
+
+Контейнеры интеграций, к которым бот обращается по имени, должны быть подключены к той же сети. При необходимости измените `networks.shared-network.name` на имя существующей сети. Для приватного образа выполните `docker login` на Docker-хосте перед загрузкой.
+
+SQLite и журнал хранятся в постоянном томе `mediabot-data`. При переходе со старого развёртывания используйте прежний путь к каталогу данных как bind-mount в `volumes` и остановите прежний контейнер перед запуском нового с тем же токеном. Для обновления измените тег в `image` и повторите `docker compose pull` и `docker compose up -d --wait`.
+
+### Журнал
+
+MediaBot пишет сообщения в стандартный поток контейнера и в `/data/logs/mediabot.log`. Файловый журнал сохраняется при пересоздании контейнера с тем же томом. Файл ротируется по 5 МиБ, сохраняются три предыдущих файла. Уровень задаётся через `LOG_LEVEL` в Compose.
+
+```bash
+docker compose logs -f --tail=100 mediabot
+docker exec mediabot tail -n 100 /data/logs/mediabot.log
+```
+
 ## Установка в Docker
 
 Установите Docker Engine с плагином Docker Compose. Выполните команды на Docker-хосте из каталога проекта.
