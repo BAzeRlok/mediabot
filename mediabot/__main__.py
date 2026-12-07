@@ -12,13 +12,12 @@ from dotenv import load_dotenv
 
 from .assistant import Assistant
 from .clients.http import ServiceError
-from .config import Settings
+from .config import Settings, WyomingConfigError
 from .db import Database
 from .health import HEARTBEAT, keep_healthy
 from .notifications import Notifications
 from .operations import Operations
 from .telegram import Telegram
-from .voice import describe
 
 log = logging.getLogger("mediabot")
 
@@ -32,10 +31,7 @@ async def probe(ops, assistant, include_ai):
         except ServiceError as exc:
             data["qb_api"] = str(exc)
     if ops.c.stt_host:
-        try:
-            data["whisper"] = await describe(ops.c.stt_host, ops.c.stt_port)
-        except (OSError, EOFError, ValueError):
-            data["whisper"] = False
+        data["whisper"] = data["services"]["Whisper"] == "доступен"
     if include_ai:
         try:
             data["ai_tools"] = await assistant.probe()
@@ -51,6 +47,7 @@ async def run(settings, args):
         if not (settings.telegram and settings.allowed):
             log.error("Telegram requires both token and allowed user IDs")
             raise SystemExit(2)
+        log.info("mediabot_starting")
     timeout = httpx.Timeout(18, connect=5, pool=5)
     limits = httpx.Limits(max_connections=18, max_keepalive_connections=12)
     async with AsyncExitStack() as stack:
@@ -86,7 +83,9 @@ async def run(settings, args):
                 asyncio.create_task(keep_healthy(), name="healthcheck")}
         try:
             done, _ = await asyncio.wait(jobs | {stop}, return_when=asyncio.FIRST_COMPLETED)
-            if stop not in done:
+            if stop in done:
+                log.info("mediabot_stopping")
+            else:
                 for task in done:
                     error = None if task.cancelled() else task.exception()
                     log.error("background_exit task=%s type=%s", task.get_name(), type(error).__name__)
@@ -134,6 +133,9 @@ def main():
     os.umask(0o077)
     try:
         settings = Settings.load()
+    except WyomingConfigError as exc:
+        print(f"Некорректная конфигурация Wyoming. {exc}")
+        raise SystemExit(2) from None
     except Exception as exc:
         print(f"Некорректная конфигурация ({type(exc).__name__})")
         raise SystemExit(2) from None

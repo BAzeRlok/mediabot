@@ -21,6 +21,7 @@ from .guided_jobs import GuidedJobs
 from .recommendations import rank
 from .series import catalog_titles, episode_statistics, localized_series_id, matching_series, season_statistics, series_label
 from .views import arr_view, compact, jelly_view, qb_view
+from .voice import voice_status
 
 log = logging.getLogger(__name__)
 
@@ -402,17 +403,23 @@ class Operations:
             "Prowlarr": (self.c.prowlarr.url, lambda: self.prowlarr.get("system/status")),
             "Jellyfin": (self.c.jellyfin.url, lambda: self.jelly.get("/System/Info")),
             "qBittorrent": (self.c.qb_url, self.qb.status),
+            "Whisper": (self.c.stt_host, lambda: voice_status("Whisper", self.c.stt_host, self.c.stt_port, "asr")),
+            "Wyoming TTS": (self.c.tts_host,
+                            lambda: voice_status("Wyoming TTS", self.c.tts_host, self.c.tts_port, "tts")),
         }
 
         async def check(name, url, fn):
             if not url:
                 return name, "не настроен"
             try:
-                status = await fn()
+                async with asyncio.timeout(12):
+                    status = await fn()
                 version = (status.get("version") or status.get("Version")) if isinstance(status, dict) else status
                 return name, str(version)[:32] if version else "доступен"
             except ServiceError as exc:
                 return name, str(exc)
+            except TimeoutError:
+                return name, f"{name}: тайм-аут проверки"
 
         return dict(await asyncio.gather(*(check(name, *value) for name, value in checks.items())))
 

@@ -31,7 +31,9 @@ services:
       OPENAI_API_KEY: ""
 
       WYOMING_STT_HOST: ""
+      WYOMING_STT_PORT: "10300"
       WYOMING_TTS_HOST: ""
+      WYOMING_TTS_PORT: "10200"
       TZ: "Europe/Moscow"
       LOG_LEVEL: "INFO"
     networks:

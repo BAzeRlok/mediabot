@@ -187,6 +187,7 @@ class Telegram:
         try:
             await coro
         except ServiceError as exc:
+            log.debug("telegram_request_failed service=%s status=%s", exc.service, exc.status)
             await self.display(message, str(exc), keys([[back()]]))
         except (ValidationError, ValueError):
             await self.display(message, "Проверьте параметры запроса.", keys([[back()]]))
@@ -1290,8 +1291,10 @@ class Telegram:
                 try:
                     audio = await synthesize(self.ops.c, result.text, voice=prefs.get("tts_voice"))
                     await msg.answer_voice(BufferedInputFile(audio, filename="reply.ogg"))
-                except (ServiceError, TimeoutError):
-                    log.info("tts_failed")
+                except ServiceError as exc:
+                    log.warning("tts_failed service=%s reason=%s", exc.service, self.ai.redact.text(exc.reason))
+                except TimeoutError:
+                    log.warning("tts_failed service=Wyoming TTS reason=timeout")
 
     async def voice(self, message: Message, actor):
         if message.voice.duration > MAX_SECONDS or (message.voice.file_size or MAX_AUDIO+1) > MAX_AUDIO:

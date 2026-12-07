@@ -1,13 +1,18 @@
 import asyncio
+import logging
 
 import httpx
 
 from mediabot.config import Endpoint
 
+log = logging.getLogger(__name__)
+
 
 class ServiceError(Exception):
     def __init__(self, service: str, reason: str, status: int | None = None):
         super().__init__(f"{service}: {reason}")
+        self.service = service
+        self.reason = reason
         self.status = status
 
 
@@ -30,13 +35,18 @@ class API:
                 response = await self.http.request(
                     method, self.address(path), headers={**self.headers, **(headers or {})}, **kwargs
                 )
-            except httpx.RequestError:
+            except httpx.RequestError as exc:
+                level = logging.WARNING if not retry or attempt == 2 else logging.DEBUG
+                log.log(level, "http_connection_failed service=%s method=%s attempt=%s error=%s",
+                        self.service, method, attempt + 1, type(exc).__name__)
                 if not retry or attempt == 2:
                     raise ServiceError(self.service, "нет ответа вовремя или соединение прервано") from None
             else:
                 status = response.status_code
+                log.debug("http_response service=%s method=%s status=%s", self.service, method, status)
                 if status < 200 or status >= 300:
                     if not retry or status not in {429, 500, 502, 503, 504} or attempt == 2:
+                        log.warning("http_request_failed service=%s method=%s status=%s", self.service, method, status)
                         raise ServiceError(self.service, f"HTTP {status}", status)
                 elif raw:
                     return response
@@ -46,5 +56,6 @@ class API:
                     try:
                         return response.json()
                     except (ValueError, UnicodeError):
+                        log.warning("http_response_invalid service=%s method=%s", self.service, method)
                         raise ServiceError(self.service, "неожиданный формат ответа") from None
             await asyncio.sleep(0.35 * 2 ** attempt)

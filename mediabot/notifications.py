@@ -28,6 +28,7 @@ def quiet(prefs, hour):
 class Notifications:
     def __init__(self, ops, bot, redact):
         self.ops, self.bot, self.db, self.c, self.redact = ops, bot, ops.db, ops.c, redact
+        self.service_status = {}
 
     async def users(self, category):
         for uid in self.c.allowed:
@@ -62,6 +63,16 @@ class Notifications:
     async def poll_status(self):
         status = await self.ops.status()
         current = {name: not value.startswith(name + ":") for name, value in status.items() if value != "не настроен"}
+        for name, value in status.items():
+            state = "not_configured" if name not in current else "available" if current[name] else "unavailable"
+            if self.service_status.get(name) == value:
+                log.debug("service_status service=%s state=%s", name, state)
+            elif state == "unavailable":
+                log.warning("service_status service=%s state=%s reason=%s",
+                            name, state, self.redact.text(value.partition(": ")[2]))
+            else:
+                log.info("service_status service=%s state=%s", name, state)
+        self.service_status = status
         await self.changes("status", current, "services", lambda name, state, old:
                            f"{name} снова доступен" if state and old is False else
                            f"{name} недоступен" if not state else None)

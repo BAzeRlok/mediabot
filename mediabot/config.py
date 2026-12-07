@@ -2,6 +2,7 @@ import json
 import os
 import re
 from dataclasses import dataclass, field
+from ipaddress import IPv6Address
 from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -34,6 +35,30 @@ def url(value: str) -> str:
             or any(ord(char) <= 32 for char in value)):
         raise ValueError("URL сервиса должен содержать http(s), хост и необязательный базовый путь")
     return value.rstrip("/")
+
+
+class WyomingConfigError(ValueError):
+    pass
+
+
+def wyoming_address(prefix, default_port):
+    host = env(prefix + "_HOST")
+    port = env(prefix + "_PORT", str(default_port))
+    if host:
+        match = re.fullmatch(r"([a-zA-Z0-9._-]+|\[[a-zA-Z0-9._:%-]+\])(?::([0-9]+))?", host)
+        if match:
+            host = match[1].removeprefix("[").removesuffix("]")
+            port = match[2] or port
+        if not match or match[1].startswith("["):
+            try:
+                if not re.fullmatch(r"[a-zA-Z0-9._:%-]+", host):
+                    raise ValueError
+                IPv6Address(host)
+            except ValueError:
+                raise WyomingConfigError(f"{prefix}_HOST должен содержать имя хоста или IP-адрес") from None
+    if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+        raise WyomingConfigError(f"{prefix}_PORT должен быть числом от 1 до 65535")
+    return host, int(port)
 
 
 @dataclass(frozen=True)
@@ -99,6 +124,8 @@ class Settings:
         timezone = env("TZ", "Europe/Moscow")
         ZoneInfo(timezone)
         prompt = env("AI_PROMPT_FILE")
+        stt_host, stt_port = wyoming_address("WYOMING_STT", 10300)
+        tts_host, tts_port = wyoming_address("WYOMING_TTS", 10200)
         return cls(
             data=Path(env("DATA_DIR", "/data")), telegram=env("TELEGRAM_BOT_TOKEN"), allowed=allowed,
             admins=admins, ai_provider=provider, ai=Endpoint(url(env("OPENAI_BASE_URL") or providers[provider]),
@@ -110,8 +137,7 @@ class Settings:
             qb_url=url(env("QB_URL")),
             qb_username=env("QB_USERNAME"), qb_password=env("QB_PASSWORD"), qb_upload=flag("QB_ALLOW_UPLOAD"),
             qb_trackers=frozenset(env("QB_ALLOWED_TRACKER_HOSTS").lower().replace(",", " ").split()),
-            stt_host=env("WYOMING_STT_HOST"), stt_port=int(env("WYOMING_STT_PORT", "10300")),
-            tts_host=env("WYOMING_TTS_HOST"), tts_port=int(env("WYOMING_TTS_PORT", "10200")),
+            stt_host=stt_host, stt_port=stt_port, tts_host=tts_host, tts_port=tts_port,
             tts_voice=env("WYOMING_TTS_VOICE"),
             poll_seconds=max(30, int(env("POLL_SECONDS", "90"))),
             low_disk_gib=max(1, int(env("LOW_DISK_GIB", "25"))),

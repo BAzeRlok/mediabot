@@ -19,7 +19,7 @@ from mediabot import models as m
 from mediabot.assistant import Assistant, Redactor, Reply
 from mediabot.clients.http import API, ServiceError
 from mediabot.clients.prowlarr import filter_releases
-from mediabot.config import Endpoint, Settings
+from mediabot.config import Endpoint, Settings, WyomingConfigError
 from mediabot.db import Database
 from mediabot.health import healthy
 from mediabot.notifications import Notifications, quiet
@@ -112,6 +112,18 @@ class ConfirmationTests(Harness):
 
 
 class ClientTests(Harness):
+    async def test_http_failure_logs_service_without_url_or_credentials(self):
+        private_url = "https://private.example"
+        api = API(await self.client(lambda req: httpx.Response(403, text="private-server-response")),
+                  "Sonarr", Endpoint(private_url, "test-secret-key"))
+        with self.assertLogs("mediabot.clients.http", level="DEBUG") as records:
+            with self.assertRaises(ServiceError):
+                await api.request("GET", "/private-route")
+        log_text = "\n".join(records.output)
+        self.assertIn("service=Sonarr method=GET status=403", log_text)
+        for value in (private_url, "private-route", "test-secret-key", "private-server-response"):
+            self.assertNotIn(value, log_text)
+
     async def test_qb_login_rotation_204_and_csrf(self):
         logins = 0
 
@@ -683,6 +695,39 @@ class PersistenceTests(Harness):
 
 
 class VoiceTests(Harness):
+    def test_wyoming_ports_and_host_format(self):
+        with patch.dict(os.environ, {"WYOMING_STT_HOST": "host.docker.internal", "WYOMING_STT_PORT": "10300",
+                                    "WYOMING_TTS_HOST": "127.0.0.1:10202", "WYOMING_TTS_PORT": "10200"},
+                        clear=True):
+            settings = Settings.load()
+        self.assertEqual((settings.stt_host, settings.stt_port), ("host.docker.internal", 10300))
+        self.assertEqual((settings.tts_host, settings.tts_port), ("127.0.0.1", 10202))
+        with patch.dict(os.environ, {"WYOMING_TTS_HOST": "[::1]:10202"}, clear=True):
+            settings = Settings.load()
+        self.assertEqual((settings.tts_host, settings.tts_port), ("::1", 10202))
+        with patch.dict(os.environ, {"WYOMING_TTS_PORT": "99999"}, clear=True):
+            with self.assertRaisesRegex(WyomingConfigError, "WYOMING_TTS_PORT"):
+                Settings.load()
+
+    async def test_voice_diagnostics_log_startup_failure_and_recovery(self):
+        ops = await self.ops(settings=replace(self.config, stt_host="127.0.0.1", tts_host="host.docker.internal",
+                                             tts_port=10202))
+        log_watcher = Notifications(ops, None, Redactor(()))
+        responses = AsyncMock(side_effect=[
+            ServiceError("Whisper", "127.0.0.1:10300 — проверьте host.docker.internal"),
+            ("info", {"tts": [{"name": "silero"}]}),
+            ("info", {"asr": [{"name": "whisper"}]}),
+            ("info", {"tts": [{"name": "silero"}]}),
+        ])
+        with patch("mediabot.voice.service_info", responses):
+            with self.assertLogs("mediabot.notifications", level="INFO") as records:
+                await log_watcher.poll_status()
+                await log_watcher.poll_status()
+        log_text = "\n".join(records.output)
+        self.assertIn("service=Whisper state=unavailable reason=127.0.0.1:10300", log_text)
+        self.assertIn("service=Whisper state=available", log_text)
+        self.assertEqual(log_text.count("service=Wyoming TTS state=available"), 1)
+
     @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg required")
     async def test_voice_wire_and_russian_text(self):
         async def wyoming(reader, writer):

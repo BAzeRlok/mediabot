@@ -1,11 +1,34 @@
 import asyncio
 import json
+import logging
+import socket
 
 from .clients.http import ServiceError
 
 FORMAT = {"rate": 16000, "width": 2, "channels": 1}
 MAX_AUDIO = 3 * 1024**2
 MAX_SECONDS = 90
+log = logging.getLogger(__name__)
+
+
+async def connect_wyoming(service, host, port):
+    try:
+        async with asyncio.timeout(6):
+            return await asyncio.open_connection(host, port)
+    except (OSError, TimeoutError) as exc:
+        log.debug("wyoming_connection_failed service=%s host=%s port=%s error=%s",
+                  service, host, port, type(exc).__name__)
+        if host.casefold() in {"localhost", "127.0.0.1", "::1"}:
+            reason = "локальный адрес относится к контейнеру. Для сервиса на хосте проверьте host.docker.internal"
+        elif isinstance(exc, socket.gaierror):
+            reason = "имя хоста не найдено"
+        elif isinstance(exc, TimeoutError):
+            reason = "тайм-аут соединения"
+        elif isinstance(exc, ConnectionRefusedError):
+            reason = "порт отклонил соединение"
+        else:
+            reason = "соединение недоступно"
+        raise ServiceError(service, f"{host}:{port} — {reason}") from None
 
 
 async def write_event(writer, event, data=None, payload=b""):
@@ -58,7 +81,7 @@ async def transcribe(settings, ogg):
     try:
         pcm = await ffmpeg(ogg, ("-f", "ogg"), ("-t", str(MAX_SECONDS), "-f", "s16le", "-ac", "1", "-ar", "16000"))
         async with asyncio.timeout(75):
-            reader, writer = await asyncio.open_connection(settings.stt_host, settings.stt_port)
+            reader, writer = await connect_wyoming("Whisper", settings.stt_host, settings.stt_port)
             try:
                 await write_event(writer, "transcribe", {"language": settings.language})
                 await write_event(writer, "audio-start", FORMAT)
@@ -76,7 +99,10 @@ async def transcribe(settings, ogg):
                         break
             finally:
                 writer.close()
-    except (OSError, EOFError, ValueError, KeyError, TypeError):
+    except TimeoutError:
+        raise ServiceError("Whisper", "истекло время распознавания речи") from None
+    except (OSError, EOFError, ValueError, KeyError, TypeError) as exc:
+        log.info("wyoming_transcribe_failed error=%s", type(exc).__name__)
         raise ServiceError("Whisper", "не удалось обработать голосовое сообщение") from None
     raise ServiceError("Whisper", "речь не распознана")
 
@@ -84,7 +110,7 @@ async def transcribe(settings, ogg):
 async def synthesize(settings, text, *, voice=None):
     try:
         async with asyncio.timeout(30):
-            reader, writer = await asyncio.open_connection(settings.tts_host, settings.tts_port)
+            reader, writer = await connect_wyoming("Wyoming TTS", settings.tts_host, settings.tts_port)
             try:
                 args = {"text": text[:900]}
                 if name := voice or settings.tts_voice:
@@ -110,13 +136,16 @@ async def synthesize(settings, text, *, voice=None):
                                             "-ac", str(fmt["channels"])), ("-c:a", "libopus", "-f", "ogg"))
             finally:
                 writer.close()
-    except (OSError, EOFError, ValueError, KeyError, TypeError):
+    except TimeoutError:
+        raise ServiceError("Wyoming TTS", "истекло время синтеза речи") from None
+    except (OSError, EOFError, ValueError, KeyError, TypeError) as exc:
+        log.info("wyoming_synthesis_failed error=%s", type(exc).__name__)
         raise ServiceError("Wyoming TTS", "не удалось синтезировать ответ") from None
 
 
-async def service_info(host, port):
+async def service_info(host, port, *, service="Wyoming"):
     async with asyncio.timeout(6):
-        reader, writer = await asyncio.open_connection(host, port)
+        reader, writer = await connect_wyoming(service, host, port)
         try:
             await write_event(writer, "describe")
             event, data, _ = await read_event(reader)
@@ -125,14 +154,22 @@ async def service_info(host, port):
             writer.close()
 
 
-async def describe(host, port):
-    event, _ = await service_info(host, port)
-    return event == "info"
+async def voice_status(service, host, port, capability):
+    try:
+        event, data = await service_info(host, port, service=service)
+    except TimeoutError:
+        raise ServiceError(service, f"{host}:{port} — нет ответа Wyoming вовремя") from None
+    except (OSError, EOFError, ValueError, KeyError, TypeError, AttributeError):
+        raise ServiceError(service, f"{host}:{port} — некорректный ответ Wyoming") from None
+    if event != "info" or not isinstance(data, dict) or not data.get(capability):
+        raise ServiceError(service, f"{host}:{port} — сервис не объявил возможность {capability}")
+    log.debug("wyoming_status_ok service=%s host=%s port=%s", service, host, port)
+    return "доступен"
 
 
 async def available_voices(settings):
     try:
-        event, data = await service_info(settings.tts_host, settings.tts_port)
+        event, data = await service_info(settings.tts_host, settings.tts_port, service="Wyoming TTS")
         if event != "info":
             raise ValueError
         voices = {}
