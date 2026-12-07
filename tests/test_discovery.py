@@ -1,4 +1,5 @@
 import json
+import re
 from dataclasses import replace
 from datetime import datetime
 from unittest.mock import AsyncMock, Mock, patch
@@ -7,6 +8,7 @@ import httpx
 
 from mediabot.assistant import Assistant
 from mediabot.config import Endpoint
+from mediabot.semantic_search import description_search
 from mediabot.telegram import Telegram
 from test_core import Harness
 
@@ -27,6 +29,8 @@ class DescriptionSearchTests(Harness):
         lookups = {
             "The Batman": [{"title": "Бэтмен", "originalTitle": "The Batman", "year": 2022, "tmdbId": 414906,
                             "overview": "Брюс Уэйн расследует преступления в Готэме."}],
+            "The Dark Knight": [{"title": "Тёмный рыцарь", "originalTitle": "The Dark Knight", "year": 2008,
+                                 "tmdbId": 155, "overview": "Бэтмен защищает Готэм от Джокера."}],
             "Sherlock": [{"title": "Sherlock", "year": 2010, "tvdbId": 176941,
                           "overview": "Шерлок Холмс расследует загадочные преступления."}],
             "The Witcher": [{"title": "The Witcher", "year": 2019, "tvdbId": 362696,
@@ -34,7 +38,8 @@ class DescriptionSearchTests(Harness):
             "Inception": [{"title": "Начало", "originalTitle": "Inception", "year": 2010, "tmdbId": 27205,
                            "overview": "Люди входят в чужие сны и похищают идеи."}],
         }
-        cast = (("414906", "Robert Pattinson"), ("176941", "Benedict Cumberbatch"), ("362696", "Henry Cavill"))
+        cast = (("414906", "Robert Pattinson"), ("155", "Christian Bale"),
+                ("176941", "Benedict Cumberbatch"), ("362696", "Henry Cavill"))
 
         def handler(req):
             self.assertEqual(req.method, "GET")
@@ -42,7 +47,8 @@ class DescriptionSearchTests(Harness):
             if path in {"/api/v3/movie", "/api/v3/series", "/Items"}:
                 return httpx.Response(200, json={"Items": []} if path == "/Items" else [])
             if path in {"/api/v3/movie/lookup", "/api/v3/series/lookup"}:
-                rows = lookups.get(req.url.params["term"], [])
+                external = "tmdbId" if path == "/api/v3/movie/lookup" else "tvdbId"
+                rows = [row for row in lookups.get(req.url.params["term"], []) if row.get(external)]
                 return httpx.Response(200, json=[row | {
                     "remotePoster": "https://image.tmdb.org/t/p/w500/cast.jpg"} for row in rows])
             if path == "/t/p/w500/cast.jpg":
@@ -53,9 +59,9 @@ class DescriptionSearchTests(Harness):
                     self.assertGreater(req.extensions["timeout"]["read"], 7)
                     if cast_timeout:
                         raise httpx.ReadTimeout("catalog timeout")
-                rows = [{"index": {"value": "0"}, "name": {"value": actor}}
-                        for provider_id, actor in cast if "P161" in query and provider_id in query and
-                        actor.casefold() in query]
+                rows = [{"index": {"value": record[1]}, "name": {"value": actor}}
+                        for provider_id, actor in cast if "P161" in query and actor.casefold() in query
+                        and (record := re.search(rf'\("{provider_id}" (\d+)\)', query))]
                 return httpx.Response(200, json={"results": {"bindings": rows}})
             self.fail(f"Unexpected catalog request {path}")
 
@@ -106,6 +112,36 @@ class DescriptionSearchTests(Harness):
         self.assertIn("The Witcher · сериал · 2019", card)
         self.assertIn("актёрский состав пока не подтверждён", card)
         self.assertNotIn("В ролях", card)
+
+    async def test_movie_search_by_actor_works_with_and_without_media_type(self):
+        tg, actor, msg = await self.set_up_search({"actors": ["Christian Bale"], "matches": [
+            {"kind": "movie", "title": "The Batman", "year": 2022},
+            {"kind": "movie", "title": "The Dark Knight", "year": 2008},
+        ]})
+        for request, kind in (("найди бетмана с кристианом бейлом", None),
+                              ("найди фильм бетман с кристианом бейлом", "фильм")):
+            with self.subTest(request=request):
+                msg.reset_mock()
+                await tg.process_text(msg, actor, request)
+                self.assertEqual(json.loads(tg.ai.complete.await_args.args[0][-1]["content"])["тип"], kind)
+                msg.edit_media.assert_awaited_once()
+                caption = msg.edit_media.await_args.args[0].caption
+                self.assertIn("Тёмный рыцарь · фильм · 2008", caption)
+                self.assertIn("В ролях · Christian Bale", caption)
+                self.assertNotIn("2022", caption)
+                msg.answer_photo.assert_not_awaited()
+
+    async def test_series_search_by_actor_works_without_media_type(self):
+        tg, actor, msg = await self.set_up_search({"actors": ["Benedict Cumberbatch"], "matches": [
+            {"kind": "series", "title": "Sherlock", "year": 2010},
+        ]})
+        await tg.process_text(msg, actor, "найди шерлока с камбербэтчем")
+        self.assertIn("Sherlock · сериал · 2010", msg.edit_media.await_args.args[0].caption)
+
+    def test_title_and_download_requests_still_use_guided_search(self):
+        for request in ("найди Бэтмена", "найди Бэтмена с русской озвучкой",
+                        "найди и скачай Бэтмена с Кристианом Бейлом"):
+            self.assertIsNone(description_search(request), request)
 
     async def test_plot_search_only_shows_titles_confirmed_by_catalog(self):
         tg, actor, msg = await self.set_up_search({"matches": [
