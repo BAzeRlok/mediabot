@@ -2,7 +2,7 @@ name: mediabot
 
 services:
   mediabot:
-    image: your-dockerhub-user/mediabot:1.0.0
+    image: bazerlok/mediabot:1.0.0
     container_name: mediabot
     restart: unless-stopped
     environment:

@@ -2,21 +2,20 @@
 
 Русскоязычный Telegram-бот для управления домашним медиасервером. Telegram использует Long Polling. Sonarr, Radarr, Prowlarr, Jellyfin и qBittorrent подключаются напрямую.
 
-## Публикация на Docker Hub
+## Установка через Docker Compose
 
-Создайте репозиторий `mediabot` в Docker Hub. Выполните команды из каталога исходников, подставив свой Docker ID и тег версии.
+Готовый образ `bazerlok/mediabot:1.0.0` доступен для `linux/amd64`. Для установки достаточно Docker Engine с плагином Docker Compose и одного файла `compose.yaml`. [Образ MediaBot на Docker Hub](https://hub.docker.com/r/bazerlok/mediabot/tags)
+
+Скачайте [compose.hub.yaml](compose.hub.yaml) в каталог развёртывания под именем `compose.yaml`.
 
 ```bash
-docker login -u your-dockerhub-user
-docker build -t your-dockerhub-user/mediabot:1.0.0 .
-docker push your-dockerhub-user/mediabot:1.0.0
+mkdir -p mediabot
+cd mediabot
+curl -fsSL https://raw.githubusercontent.com/BAzeRlok/mediabot/main/compose.hub.yaml -o compose.yaml
+chmod 600 compose.yaml
 ```
 
-Для входа можно использовать персональный токен Docker Hub с правом записи. Сборка берёт исходники и зависимости из Git-каталога. Compose передаёт настройки, Telegram-токен и ключи сервисов при запуске. [Публикация образов в Docker Hub](https://docs.docker.com/docker-hub/repos/manage/hub-images/push/)
-
-## Установка готового образа через Compose
-
-Скопируйте [compose.hub.yaml](compose.hub.yaml) на Docker-хост как `compose.yaml`. В `image` укажите опубликованный образ и тег, а в `environment` заполните Telegram и нужные интеграции. Например, адрес Sonarr на общей Docker-сети может быть `http://sonarr:8989`. Файл `.env` для этого варианта не нужен. Храните заполненный `compose.yaml` с токенами только на Docker-хосте с правами `0600`. Этот же YAML можно вставить в редактор стека Portainer.
+В блоке `environment` заполните токен Telegram, разрешённые ID и настройки нужных интеграций. Адрес Sonarr на общей Docker-сети может быть `http://sonarr:8989`. Храните заполненный `compose.yaml` с токенами на Docker-хосте с правами `0600`.
 
 ```bash
 docker network inspect shared-network >/dev/null 2>&1 || docker network create shared-network
@@ -24,9 +23,9 @@ docker compose pull
 docker compose up -d --wait
 ```
 
-Контейнеры интеграций, к которым бот обращается по имени, должны быть подключены к той же сети. При необходимости измените `networks.shared-network.name` на имя существующей сети. Для приватного образа выполните `docker login` на Docker-хосте перед загрузкой.
+Контейнеры интеграций, к которым бот обращается по имени, должны быть подключены к той же сети. Если используется другая существующая сеть, укажите её имя в `networks.shared-network.name` и пропустите создание `shared-network`.
 
-SQLite и журнал хранятся в постоянном томе `mediabot-data`. При переходе со старого развёртывания используйте прежний путь к каталогу данных как bind-mount в `volumes` и остановите прежний контейнер перед запуском нового с тем же токеном. Для обновления измените тег в `image` и повторите `docker compose pull` и `docker compose up -d --wait`.
+SQLite и журнал хранятся в постоянном томе `mediabot-data`. При переносе текущего бота замените `mediabot-data:/data` в списке томов сервиса на абсолютный путь к прежнему каталогу данных, например `/srv/mediabot/data:/data`. В каталоге прежнего стека выполните `docker compose down`, затем запустите новый стек с тем же токеном. Для обновления измените тег в `image` и повторите `docker compose pull` и `docker compose up -d --wait`.
 
 ### Журнал
 
@@ -37,7 +36,7 @@ docker compose logs -f --tail=100 mediabot
 docker exec mediabot tail -n 100 /data/logs/mediabot.log
 ```
 
-## Установка в Docker
+## Сборка и установка из исходников
 
 Установите Docker Engine с плагином Docker Compose. Выполните команды на Docker-хосте из каталога проекта.
 
@@ -143,10 +142,11 @@ Whisper использует Wyoming. Если порт Whisper опублико
 
 ## Portainer
 
-1. На узле Docker Standalone соберите образ из каталога проекта командой `docker build -t mediabot:local .`. Создайте постоянный каталог для данных с владельцем `1000:1000` и правами `0700`. Если переносите существующий контейнер из Compose, перед развёртыванием стека выполните `docker compose down` из прежнего каталога проекта. Укажите тот же абсолютный путь к данным.
-2. Откройте **Stacks → Add stack**, назовите стек `mediabot` и вставьте [compose.portainer.yaml](compose.portainer.yaml).
-3. В разделе **Environment variables** задайте значения из [.env.example](.env.example) вручную или через **Load variables from .env file**. Добавьте `MEDIABOT_DATA_DIR` с абсолютным путём к каталогу данных на Docker-хосте. `stack.env` передаёт эти переменные в контейнер. [Документация Portainer](https://docs.portainer.io/user/docker/stacks/add)
-4. Нажмите **Deploy the stack** и проверьте состояние `healthy`. Для смены настроек измените переменные в стеке и выполните **Update the stack**.
+1. На узле Docker Standalone откройте **Stacks → Add stack**, назовите стек `mediabot` и вставьте [compose.hub.yaml](compose.hub.yaml) в **Web editor**.
+2. Заполните блок `environment` в самом YAML. Укажите имя общей Docker-сети и, если переносите текущий контейнер, прежний путь к `/data`, как в инструкции для Compose.
+3. Нажмите **Deploy the stack** и проверьте состояние `healthy`. Для смены настроек или тега образа измените YAML и выполните **Update the stack**. [Документация Portainer](https://docs.portainer.io/user/docker/stacks/add)
+
+Для локальной сборки доступен [compose.portainer.yaml](compose.portainer.yaml). Он использует образ `mediabot:local`. Передайте настройки из [.env.example](.env.example) через переменные стека и укажите абсолютный путь `MEDIABOT_DATA_DIR` к каталогу с владельцем `1000:1000`.
 
 ## Архитектура и ограничения
 
