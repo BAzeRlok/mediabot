@@ -36,11 +36,11 @@ class DiscoveryRequest:
 
 
 @dataclass(frozen=True)
-class Premiere:
+class MediaCard:
     kind: str
     title: str
-    released: date
-    rating: float
+    released: date | None
+    rating: float | None
     rating_source: str
     identity: str = ""
     overview: str = ""
@@ -55,10 +55,22 @@ class Premiere:
     trailer_id: str = ""
     in_catalog: bool = False
     has_files: bool = False
+    year: int | None = None
+    cast_match: str = ""
+
+    @property
+    def release_year(self):
+        return self.year or (self.released.year if self.released else None)
 
     def label(self):
-        return (f"{self.title[:185]} · {KIND_LABELS[self.kind]} · {self.released:%d.%m.%Y}"
-                f" · {self.rating:.1f}/10 ({self.rating_source})")
+        parts = [self.title[:185], KIND_LABELS[self.kind]]
+        if self.released:
+            parts.append(f"{self.released:%d.%m.%Y}")
+        elif self.year:
+            parts.append(str(self.year))
+        if self.rating is not None:
+            parts.append(f"{self.rating:.1f}/10 ({self.rating_source})")
+        return " · ".join(parts)
 
     def facts(self):
         country = ", ".join(self.countries)[:90] or "не указана"
@@ -70,19 +82,22 @@ class Premiere:
             lines.append("✓ Файл в Radarr" if self.kind == "movie" else "✓ Есть скачанные серии в Sonarr")
         elif self.in_catalog:
             lines.append(f"Добавлено в {service}")
+        if self.cast_match:
+            lines.append(f"В ролях · {self.cast_match}")
         return lines
 
     def trailer(self):
         if self.trailer_id:
             return "Трейлер", "https://www.youtube.com/watch?" + urlencode({"v": self.trailer_id})
-        query = f"{(self.original_title or self.title)[:185]} {self.released.year} трейлер"
+        year = str(self.release_year) if self.release_year else ""
+        query = " ".join(filter(None, ((self.original_title or self.title)[:185], year, "трейлер")))
         return "Найти трейлер", "https://www.youtube.com/results?" + urlencode({"search_query": query})
 
 
 @dataclass(frozen=True)
 class PremiereResults:
     title: str
-    items: tuple[Premiere, ...] = ()
+    items: tuple[MediaCard, ...] = ()
     notes: tuple[str, ...] = ()
     period_start: date | None = None
 
@@ -98,7 +113,7 @@ class PremiereResults:
 
 
 def premiere_keys(item):
-    keys = {(item.kind, "title", title_key(item.title), item.released.year)}
+    keys = {(item.kind, "title", title_key(item.title), item.release_year)}
     if item.identity:
         keys.add((item.kind, "provider", item.identity))
     if item.imdb_id:
@@ -137,7 +152,7 @@ def premiere(kind, title, released, year, rating, rating_source, identity=None, 
     if (isinstance(title, str) and title.strip() and released
             and (not year or released.year == year)
             and type(rating) in (float, int) and MIN_RATING <= rating <= 10):
-        return Premiere(kind, " ".join(title.split()), released, rating, rating_source,
+        return MediaCard(kind, " ".join(title.split()), released, rating, rating_source,
                         str(identity) if identity else "", clean_overview(overview), **metadata)
     return None
 
@@ -359,11 +374,10 @@ async def recent_premieres(ops, actor, request, *, before=None):
     return PremiereResults(title, selected, tuple(notes), start)
 
 
-async def premiere_countries(http, items):
+async def wikidata_labels(http, indexed_items, body):
+    indexed_items = dict(indexed_items)
     ids = {"P4947": [], "P4835": [], "P345": []}
-    for index, item in enumerate(items):
-        if item.countries:
-            continue
+    for index, item in indexed_items.items():
         if re.fullmatch(r"[1-9][0-9]{0,11}", item.identity):
             ids["P4947" if item.kind == "movie" else "P4835"].append((item.identity, index))
         if re.fullmatch(r"tt[0-9]{5,12}", item.imdb_id):
@@ -375,8 +389,7 @@ async def premiere_countries(http, items):
             branches.append(f"{{ VALUES (?id ?index) {{ {values} }} ?item wdt:{prop} ?id. }}")
     if not branches:
         return {}
-    query = ("SELECT DISTINCT ?index ?name WHERE { " + " UNION ".join(branches)
-             + ' ?item wdt:P495 ?country. ?country rdfs:label ?name. FILTER(LANG(?name) = "ru") } LIMIT 50')
+    query = "SELECT DISTINCT ?index ?name WHERE { " + " UNION ".join(branches) + " " + body + " } LIMIT 50"
     try:
         async with asyncio.timeout(4):
             response = await http.get("https://query.wikidata.org/sparql", params={"query": query, "format": "json"},
@@ -386,11 +399,17 @@ async def premiere_countries(http, items):
             names = {}
             for row in rows:
                 index = int(row["index"]["value"])
-                if 0 <= index < len(items):
+                if index in indexed_items:
                     names.setdefault(index, []).append(row["name"]["value"])
             return {index: text_values(labels) for index, labels in names.items()}
     except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError):
         return {}
+
+
+async def premiere_countries(http, items):
+    missing = ((index, item) for index, item in enumerate(items) if not item.countries)
+    return await wikidata_labels(http, missing,
+                                 '?item wdt:P495 ?country. ?country rdfs:label ?name. FILTER(LANG(?name) = "ru")')
 
 
 async def premiere_poster(ops, item):

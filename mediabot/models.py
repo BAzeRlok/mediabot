@@ -24,9 +24,13 @@ class Search(Model):
     year: Year | None = None
 
 
-class SeriesDownloads(Model):
+class MediaTitle(Model):
     query: Query
     year: Year | None = None
+
+
+class SeriesDownloads(MediaTitle):
+    unit: Literal["seasons", "episodes"] = "seasons"
 
 
 class ArrRead(Model):

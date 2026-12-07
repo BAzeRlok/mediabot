@@ -6,14 +6,24 @@ from .models import SeriesDownloads
 
 
 REQUEST_PREFIX = r"(?:(?:скажи|подскажи|проверь)(?:\s*,\s*|\s+))?"
-TITLE = r"(?:(?:у\s+)?сериала\s+)?(?P<title>[^?\r\n]+?)"
-QUESTIONS = tuple(re.compile(REQUEST_PREFIX + question + r"\s*\?*", re.I) for question in (
-    r"сколько\s+(?:уже\s+)?(?:скачано|загружено)\s+сезонов\s+" + TITLE,
-    r"сколько\s+сезонов\s+" + TITLE + r"\s+(?:уже\s+)?(?:скачано|загружено)",
-    r"какие\s+сезоны\s+" + TITLE + r"\s+(?:уже\s+)?(?:скачаны|загружены)",
+TITLE = r"(?:(?:у\s+)?сериала?\s+)?(?P<title>[^?\r\n]+?)"
+AMOUNT = r"(?P<unit>серий|эпизодов|сезонов)(?:\s*(?:и|/)\s*(?:серий|эпизодов|сезонов))?"
+WHICH = r"(?P<unit>серии|эпизоды|сезоны)"
+DOWNLOADED = r"(?:уже\s+)?(?:скачано|скачалось|загружено)"
+FOUND = r"(?:уже\s+)?(?:скачаны|загружены)"
+QUESTIONS = tuple(re.compile(REQUEST_PREFIX + question + r"\s*[?!.]*", re.I) for question in (
+    rf"сколько\s+{DOWNLOADED}\s+{AMOUNT}\s+{TITLE}",
+    rf"сколько\s+{AMOUNT}\s+{DOWNLOADED}\s+{TITLE}",
+    rf"сколько\s+{AMOUNT}\s+{TITLE}\s+{DOWNLOADED}",
+    rf"(?:у\s+)?сериала?\s+(?P<title>[^?\r\n]+?)\s+сколько\s+{AMOUNT}\s+{DOWNLOADED}",
+    rf"какие\s+{WHICH}\s+{TITLE}\s+{FOUND}",
+    rf"какие\s+{FOUND}\s+{WHICH}\s+{TITLE}",
 ))
-CONTEXT_QUESTION = re.compile(REQUEST_PREFIX + r"(?:какие(?:\s+сезоны)?\s+(?:уже\s+)?(?:скачаны|загружены)|"
-                              r"сколько\s+сезонов\s+(?:уже\s+)?(?:скачано|загружено))\s*[?!.]*", re.I)
+CONTEXT_QUESTION = tuple(re.compile(REQUEST_PREFIX + r"(?:а\s+)?" + question + r"\s*[?!.]*", re.I) for question in (
+    rf"сколько\s+{AMOUNT}(?:\s+{DOWNLOADED})?",
+    rf"сколько\s+{DOWNLOADED}\s+{AMOUNT}",
+    rf"какие(?:\s+{WHICH})?\s+{FOUND}",
+))
 # TVDB identity is stable even when Sonarr omits the localized titles.
 LOCALIZED_TITLES = {
     77398: ("Секретные материалы", "Секретных материалов"),
@@ -21,23 +31,37 @@ LOCALIZED_TITLES = {
 }
 
 
+def title_and_year(text):
+    query = text.strip(" ,.!?\"'«»“”")
+    match = re.fullmatch(r"(.+?)\s*\(([12]\d{3})\)", query)
+    if match and 1880 <= int(match[2]) <= 2200:
+        return match[1].strip(" \"'«»“”"), int(match[2])
+    return query, None
+
+
+def question_unit(value):
+    return "episodes" if value and not value.casefold().startswith("сезон") else "seasons"
+
+
 def season_question(text):
+    if contextual_season_question(text):
+        return None
     for pattern in QUESTIONS:
         match = pattern.fullmatch(text.strip())
         if match is None:
             continue
-        query = match["title"].strip(" .!\"'«»“”")
-        year = re.fullmatch(r"(.+?)\s+\(([12]\d{3})\)", query)
-        if year and 1880 <= int(year[2]) <= 2200:
-            return SeriesDownloads(query=year[1], year=int(year[2])) if len(year[1]) <= 220 else None
+        query, year = title_and_year(match["title"])
         if 0 < len(query) <= 220 and not re.fullmatch(
                 r"(?:(?:у меня|в медиатеке)|(?:этого|того|данного|сериала)(?:\s+сериала)?)", query, re.I):
-            return SeriesDownloads(query=query)
+            return SeriesDownloads(query=query, year=year, unit=question_unit(match["unit"]))
     return None
 
 
 def contextual_season_question(text):
-    return bool(CONTEXT_QUESTION.fullmatch(text.strip()))
+    for pattern in CONTEXT_QUESTION:
+        if match := pattern.fullmatch(text.strip()):
+            return question_unit(match["unit"])
+    return None
 
 
 def is_season_question(text):
@@ -94,7 +118,9 @@ def season_statistics(seasons):
 def episode_statistics(episodes):
     totals, files = Counter(), Counter()
     for episode in episodes:
-        season = episode["seasonNumber"]
+        season = episode.get("seasonNumber")
+        if type(season) is not int:
+            return []
         if season <= 0:
             continue
         has_file = episode.get("hasFile")
@@ -114,25 +140,50 @@ def series_label(row):
     return f'{row["title"]} ({row["year"]})' if row.get("year") else row["title"]
 
 
-def format_season_downloads(result):
+def format_availability_failure(result):
     if result["status"] == "not_found":
-        return "В Sonarr не нашёл сериал с таким названием. Попробуйте указать оригинальное название или год."
+        label = "фильм" if result.get("kind") == "movie" else "сериал"
+        return f"В доступных каталогах не нашёл {label}. Попробуйте указать оригинальное название или год."
     if result["status"] == "ambiguous":
         titles = "\n".join(f"• {series_label(row)}" for row in result["matches"])
-        return "Нашёл несколько сериалов. Укажите нужное название и год.\n" + titles
+        return "Нашёл несколько совпадений. Укажите нужное название и год.\n" + titles
+    return "Каталоги сейчас недоступны."
+
+
+def format_season_downloads(result, unit="seasons"):
+    if result["status"] != "found":
+        return format_availability_failure(result)
     title = series_label(result["series"])
-    if result["status"] == "unavailable":
-        return f"Для «{title}» в Sonarr пока нет данных об эпизодах."
     seasons = result["seasons"]
     completed = [str(n) for n in result["complete"]]
     empty = [str(n) for n in result["without_files"]]
     partial = [f'{s["number"]} ({s["episodes_with_file"]} из {s["total_episodes"]} серий)'
                for s in seasons if 0 < s["episodes_with_file"] < s["total_episodes"]]
-    lines = [f"{title}", f"Скачано полностью {len(completed)} из {len(seasons)} сезонов."]
+    lines = [title]
+    if seasons:
+        counts = (f"Sonarr · скачано {sum(s['episodes_with_file'] for s in seasons)} из "
+                  f"{sum(s['total_episodes'] for s in seasons)} серий.")
+        full = f"Скачано полностью {len(completed)} из {len(seasons)} сезонов."
+        lines.extend((counts, full) if unit == "episodes" else (full, counts))
+    elif result.get("catalog") == "not_found":
+        lines.append("Sonarr · сериала нет в коллекции.")
+    elif result.get("catalog") in {"found", "unavailable"}:
+        lines.append("Sonarr · количество серий сейчас недоступно.")
     if completed:
         lines.append("Полностью скачаны сезоны " + ", ".join(completed) + ".")
     if partial:
         lines.append("Частично скачаны сезоны " + ", ".join(partial) + ".")
     if empty:
         lines.append("Сезоны без файлов — " + ", ".join(empty) + ".")
+    if result.get("jellyfin") == "found":
+        available = result.get("jellyfin_seasons") or {}
+        if available:
+            numbers = ", ".join(map(str, available))
+            lines.append(f"Jellyfin · доступно серий {sum(available.values())}, сезоны с файлами — {numbers}.")
+        else:
+            lines.append("Jellyfin · сериал найден, нумерованных серий в обычных сезонах пока нет.")
+    elif result.get("jellyfin") == "not_found":
+        lines.append("Jellyfin · сериала в медиатеке нет.")
+    elif result.get("jellyfin") == "unavailable":
+        lines.append("Jellyfin · данные сейчас недоступны.")
     return "\n".join(lines)

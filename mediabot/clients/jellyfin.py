@@ -124,6 +124,29 @@ class Jellyfin(API):
                      any(key.casefold() == provider.casefold() and str(value) == str(external)
                          for key, value in (row.get("ProviderIds") or {}).items())), None)
 
+    async def find_title(self, user_id, kind, title):
+        types = {"movie": "Movie", "series": "Series"}
+        response = await self.get("/Items", **self.user(user_id), recursive="true",
+                                  includeItemTypes=types[kind], searchTerm=title, limit=25,
+                                  fields="ProviderIds,OriginalTitle", enableImages="false",
+                                  enableUserData="false", enableTotalRecordCount="false")
+        return response.get("Items") if isinstance(response, dict) else None
+
+    async def series_episodes(self, user_id, series_id):
+        episodes = []
+        size = 250
+        while True:
+            response = await self.get(f"/Shows/{series_id}/Episodes", **self.user(user_id), isMissing="false",
+                                      startIndex=len(episodes), limit=size, enableImages="false",
+                                      enableUserData="false", enableTotalRecordCount="true")
+            page = response.get("Items") if isinstance(response, dict) else None
+            if not isinstance(page, list) or not all(isinstance(row, dict) for row in page):
+                raise ServiceError(self.service, "неожиданный формат списка эпизодов")
+            episodes.extend(page)
+            total = response.get("TotalRecordCount")
+            if len(page) < size or type(total) is int and len(episodes) >= total:
+                return episodes
+
     async def episode_exists(self, user_id, series_id, season, number):
         rows = (await self.get(f"/Shows/{series_id}/Episodes", **self.user(user_id),
                                season=season, limit=500)).get("Items", [])

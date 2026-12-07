@@ -22,6 +22,86 @@ def movie(title, released, *, score=8.2, votes=100, tmdb=1, year=2026):
             "ratings": {"imdb": {"value": score, "votes": votes}}}
 
 
+class DescriptionSearchTests(Harness):
+    async def set_up_search(self, found):
+        lookups = {
+            "The Batman": [{"title": "Бэтмен", "originalTitle": "The Batman", "year": 2022, "tmdbId": 414906,
+                            "overview": "Брюс Уэйн расследует преступления в Готэме."}],
+            "Sherlock": [{"title": "Sherlock", "year": 2010, "tvdbId": 176941,
+                          "overview": "Шерлок Холмс расследует загадочные преступления."}],
+            "Inception": [{"title": "Начало", "originalTitle": "Inception", "year": 2010, "tmdbId": 27205,
+                           "overview": "Люди входят в чужие сны и похищают идеи."}],
+        }
+        cast = {"P4947": "Robert Pattinson", "P4835": "Benedict Cumberbatch"}
+
+        def handler(req):
+            self.assertEqual(req.method, "GET")
+            path = req.url.path
+            if path in {"/api/v3/movie", "/api/v3/series", "/Items"}:
+                return httpx.Response(200, json={"Items": []} if path == "/Items" else [])
+            if path in {"/api/v3/movie/lookup", "/api/v3/series/lookup"}:
+                rows = lookups.get(req.url.params["term"], [])
+                return httpx.Response(200, json=[row | {
+                    "remotePoster": "https://image.tmdb.org/t/p/w500/cast.jpg"} for row in rows])
+            if path == "/t/p/w500/cast.jpg":
+                return httpx.Response(200, content=b"catalog poster", headers={"Content-Type": "image/jpeg"})
+            if req.url.host == "query.wikidata.org":
+                query = req.url.params["query"]
+                rows = [{"index": {"value": "0"}, "name": {"value": actor}}
+                        for prop, actor in cast.items() if "P161" in query and prop in query and
+                        actor.casefold() in query]
+                return httpx.Response(200, json={"results": {"bindings": rows}})
+            self.fail(f"Unexpected catalog request {path}")
+
+        conf = replace(self.config, telegram="12345:mock-token", radarr=Endpoint("http://radarr"),
+                       sonarr=Endpoint("http://sonarr"), jellyfin=Endpoint("http://jellyfin"))
+        ops = await self.ops(handler, conf)
+        ai = Assistant(ops, await self.client(handler))
+        ai.complete = AsyncMock(return_value={"content": json.dumps(found)})
+        tg = Telegram(ops, ai)
+        msg = Mock(edit_media=AsyncMock(), answer_photo=AsyncMock(), answer=AsyncMock(), display=AsyncMock(),
+                   reply_markup=None, photo=None)
+        tg.display = msg.display
+        self.addAsyncCleanup(tg.bot.session.close)
+        return tg, ops.actor(1), msg
+
+    async def test_misspelled_actor_requests_return_poster_and_actions(self):
+        cases = (
+            ("найди фильм бетман с патисонном", "The Batman", 2022, "Бэтмен", "Robert Pattinson", "Готэме"),
+            ("найди сериал Шерлок Хомс с Камбербэтчем", "Sherlock", 2010, "Sherlock", "Benedict Cumberbatch",
+             "преступления"),
+        )
+        for request, title, year, expected, person, description in cases:
+            with self.subTest(request=request):
+                tg, actor, msg = await self.set_up_search({"actors": [person], "matches": [{"title": title, "year": year}]})
+                await tg.process_text(msg, actor, request)
+                tg.ai.complete.assert_awaited_once()
+                prompt = tg.ai.complete.await_args.args[0][-1]["content"]
+                self.assertIn(request.split(" ", 2)[-1], prompt)
+                msg.edit_media.assert_awaited_once()
+                card = msg.edit_media.await_args.args[0].caption
+                self.assertIn(f"{expected} ·", card)
+                self.assertIn(str(year), card)
+                self.assertIn(f"В ролях · {person}", card)
+                self.assertIn(description, card)
+                actions = msg.edit_media.await_args.kwargs["reply_markup"].inline_keyboard
+                self.assertEqual({button.text for row in actions for button in row},
+                                 {"Подробнее", "Найти трейлер", "Добавить", "Найти релизы"})
+
+    async def test_plot_search_only_shows_titles_confirmed_by_catalog(self):
+        tg, actor, msg = await self.set_up_search({"matches": [
+            {"title": "The Batman", "year": 1989}, {"title": "Unlisted Movie", "year": 2010},
+            {"title": "Inception", "alternate": "Начало", "year": 2010}]})
+        await tg.process_text(msg, actor, "Найди фильм по описанию, где люди входят в чужие сны")
+        msg.edit_media.assert_awaited_once()
+        card = msg.edit_media.await_args.args[0].caption
+        self.assertIn("Начало · фильм · 2010", card)
+        self.assertIn("Люди входят в чужие сны и похищают идеи.", card)
+        self.assertNotIn("Бэтмен", card)
+        self.assertNotIn("Unlisted Movie", card)
+        msg.answer_photo.assert_not_awaited()
+
+
 class PremiereTests(Harness):
     async def set_up_catalogs(self, *, discover_status=200, extended=False, older=False):
         self.requests = []

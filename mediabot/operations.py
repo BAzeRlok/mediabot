@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from . import files, models as m
 from .acquisition import Acquisition
+from .availability import jellyfin_episodes, jellyfin_title, nearby_titles, same_media
 from .clients.arr import Arr, records
 from .clients.http import ServiceError
 from .clients.jellyfin import Jellyfin, played_at
@@ -18,7 +19,7 @@ from .clients.qb import QBittorrent
 from .db import ACQUISITION_OPERATIONS
 from .guided_jobs import GuidedJobs
 from .recommendations import rank
-from .series import episode_statistics, localized_series_id, matching_series, season_statistics, series_label
+from .series import catalog_titles, episode_statistics, localized_series_id, matching_series, season_statistics, series_label
 from .views import arr_view, compact, jelly_view, qb_view
 
 log = logging.getLogger(__name__)
@@ -43,9 +44,10 @@ class Tool:
 TOOLS = {
     "search_media": Tool(m.Search, "Поиск каталога Radarr/Sonarr. Возвращает TMDB/TVDB ID, год и описание. "
                          "Для Русского названия попробуй также оригинальное как поисковый запрос.", "search"),
-    "series_downloads": Tool(m.SeriesDownloads, "Проверить скачанные сезоны сериала по файлам Sonarr. "
+    "series_downloads": Tool(m.SeriesDownloads, "Проверить скачанные серии и сезоны в Sonarr и Jellyfin. "
                              "Принимает название и необязательный год, проверяет все обычные сезоны. "
                              "Возвращает полные, частично скачанные и сезоны без файлов.", "series_downloads"),
+    "movie_downloads": Tool(m.MediaTitle, "Проверить наличие фильма в Radarr и Jellyfin по названию и году.", "movie_downloads"),
     "manage_catalog": Tool(m.ArrRead, "Показать локальную коллекцию, профили качества, корневые каталоги, "
                             "очередь, историю, пропущенные релизы или эпизоды. target — внутренний ID сервиса.", "catalog"),
     "calendar": Tool(m.Calendar, "Календарь фильмов и эпизодов. offset=1 для завтра.", "calendar"),
@@ -164,20 +166,107 @@ class Operations:
         return any(row["number"] == season and row["episodes_with_file"] == row["total_episodes"]
                    for row in await self.series_file_counts(series))
 
-    async def series_downloads(self, actor, args):
-        matches = await self.find_library_series(args.query, args.year)
+    async def series_downloads(self, actor, args, *, alternatives=()):
+        return await self.media_downloads(actor, args, "series", alternatives)
+
+    async def movie_downloads(self, actor, args, *, alternatives=()):
+        return await self.media_downloads(actor, args, "movie", alternatives)
+
+    @staticmethod
+    async def availability_rows(fetch, *args, **kwargs):
+        try:
+            async with asyncio.timeout(8):
+                rows = await fetch(*args, **kwargs)
+                if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
+                    return rows
+        except (ServiceError, TimeoutError):
+            pass
+        return None
+
+    async def media_downloads(self, actor, args, kind, alternatives):
+        service = self.arr[kind]
+        titles = tuple(dict.fromkeys((args.query, *alternatives)))
+
+        async def jelly_search(queries):
+            if not self.c.jellyfin.url:
+                return None
+            results = await asyncio.gather(*(self.availability_rows(self.jelly.find_title, actor.user, kind, query)
+                                             for query in queries))
+            if all(rows is None for rows in results):
+                return None
+            return list({record["Id"]: record for rows in results for row in rows or []
+                         if (record := jellyfin_title(row))}.values())
+
+        def exact(rows):
+            return [match for title in titles for match in matching_series(rows, title, args.year)]
+
+        catalog, library = await asyncio.gather(self.availability_rows(service.collection), jelly_search(titles))
+        if catalog is None and library is None:
+            return {"status": "unavailable", "kind": kind}
+        candidates = [*(catalog or []), *(library or [])]
+        matches = exact(candidates)
+        if not matches and catalog is not None:
+            terms = [f"tvdb:{external}" if kind == "series" and (external := localized_series_id(title)) else title
+                     for title in titles]
+            suggestions = await asyncio.gather(*(self.availability_rows(service.lookup, term) for term in terms))
+            known = exact([row for rows in suggestions for row in rows or []])
+            matches = [row for row in candidates if any(same_media(row, item, service.external) for item in known)]
         if not matches:
-            return {"status": "not_found"}
-        if len(matches) > 1:
-            return {"status": "ambiguous", "matches": [compact(row, "title year") for row in matches[:8]]}
-        row = matches[0]
-        series = compact(row, "title year")
-        seasons = await self.series_file_counts(row)
-        if not seasons:
-            return {"status": "unavailable", "series": series}
-        return {"status": "found", "series": series, "seasons": seasons,
-                "complete": [s["number"] for s in seasons if s["episodes_with_file"] == s["total_episodes"]],
-                "without_files": [s["number"] for s in seasons if not s["episodes_with_file"]]}
+            return {"status": "not_found", "kind": kind, "nearby": nearby_titles(candidates, args.query, args.year)}
+        anchors = []
+        for item in matches:
+            if not any(same_media(item, anchor, service.external) for anchor in anchors):
+                anchors.append(item)
+        if len(anchors) != 1:
+            return {"status": "ambiguous", "matches": [compact(row, "title year") for row in anchors[:8]]}
+        anchor = anchors[0]
+        arr_row = next((row for row in catalog or [] if same_media(row, anchor, service.external)), None)
+        jelly_row = next((row for row in library or [] if same_media(row, anchor, service.external)), None)
+        if not jelly_row and library is not None:
+            extra_titles = [title for title in dict.fromkeys(catalog_titles(arr_row or anchor)) if title not in titles]
+            if extra_titles:
+                extra = await jelly_search(extra_titles[:3])
+                jelly_row = next((row for row in extra or [] if same_media(row, anchor, service.external)), None)
+
+        def source_status(enabled, rows, match):
+            if match:
+                return "found"
+            if enabled:
+                return "not_found" if rows is not None else "unavailable"
+            return None
+
+        result = {"status": "found", kind: compact(arr_row or anchor, "title year"),
+                  "catalog": source_status(service.endpoint.url, catalog, arr_row),
+                  "jellyfin": source_status(self.c.jellyfin.url, library, jelly_row)}
+        if kind == "movie":
+            result["has_file"] = bool(arr_row and arr_row.get("hasFile", bool(arr_row.get("movieFile"))))
+            return result
+        return await self.series_source_counts(actor, result, arr_row, jelly_row)
+
+    async def series_source_counts(self, actor, result, arr_row, jelly_row):
+        async def sonarr_seasons():
+            if arr_row is None:
+                return []
+            episodes = None
+            if self.c.sonarr.url:
+                episodes = await self.availability_rows(self.arr["series"].get, "episode", seriesId=arr_row["id"])
+            return episode_statistics(episodes or []) or season_statistics(arr_row.get("seasons") or [])
+
+        async def library_episodes():
+            if jelly_row:
+                return await self.availability_rows(self.jelly.series_episodes, actor.user, jelly_row["Id"])
+            return None
+
+        seasons, episodes = await asyncio.gather(sonarr_seasons(), library_episodes())
+        result.update(seasons=seasons,
+                      complete=[s["number"] for s in seasons if s["episodes_with_file"] == s["total_episodes"]],
+                      without_files=[s["number"] for s in seasons if not s["episodes_with_file"]])
+        if jelly_row is not None:
+            if episodes is None:
+                result["jellyfin"] = "unavailable"
+            else:
+                result["jellyfin_seasons"] = jellyfin_episodes(episodes)
+        return result
 
     async def arr_poster(self, kind, external):
         service = self.arr[kind]

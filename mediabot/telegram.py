@@ -14,12 +14,14 @@ from pydantic import ValidationError
 from . import models as m
 from .acquisition import (DOWNLOAD_REPLY, YEAR_REPLY, ReleaseDetail, Request, refine, request_from_text,
                           same_title, season_selection)
+from .availability import is_availability_question
 from .clients.http import ServiceError
 from .discovery import (EARLIEST_PREMIERE, PROVIDERS, DiscoveryRequest, PremiereResults, discovery_request,
                         premiere_countries, premiere_keys, premiere_poster, recent_premieres)
 from .notifications import CATEGORIES, LABELS
 from .security import RateLimit, magnet_link, torrent_file
-from .series import is_season_question, series_label
+from .semantic_search import description_search
+from .series import series_label
 from .settings_menu import (OPTIONS, parent as settings_parent, preference_input, preference_prompt,
                             screen as settings_screen, wants_voiceover_list)
 from .telegram_ui import (COMMANDS, back, button, disk_overview, disk_size, history_preview, keys, label, menu, preview,
@@ -98,7 +100,7 @@ class SearchDraft:
 
 @dataclass
 class PremierePager:
-    request: DiscoveryRequest
+    request: DiscoveryRequest | None
     results: PremiereResults
     expires: float
     offset: int = 0
@@ -109,7 +111,7 @@ class PremierePager:
     @property
     def can_expand(self):
         start = self.results.period_start
-        return self.request.year is None and start is not None and start > EARLIEST_PREMIERE
+        return self.request is not None and self.request.year is None and start is not None and start > EARLIEST_PREMIERE
 
 
 class Guard(BaseMiddleware):
@@ -243,10 +245,12 @@ class Telegram:
         return await self.display(msg, "Команда недоступна. /help покажет список команд.", menu())
 
     async def search(self, msg, actor, target, value):
-        if is_season_question(value):
+        if is_availability_question(value):
             return await self.ask_text(msg, actor, value)
         if request := discovery_request(value, target):
             return await self.show_premieres(msg, actor, request)
+        if request := description_search(value, target):
+            return await self.show_description_search(msg, actor, request)
         if target == "search":
             request = request_from_text(value, force=True)
             if request:
@@ -265,6 +269,14 @@ class Telegram:
 
     async def show_premieres(self, msg, actor, request):
         results = await recent_premieres(self.ops, actor, request)
+        return await self.show_cards(msg, actor, results, request)
+
+    async def show_description_search(self, msg, actor, request):
+        await self.display(msg, "Уточняю название и проверяю каталоги…")
+        results = await self.ai.find_by_description(actor, request)
+        return await self.show_cards(msg, actor, results)
+
+    async def show_cards(self, msg, actor, results, request=None):
         pager = PremierePager(request, results, time.monotonic() + PREMIERE_SESSION_SECONDS)
         if not results.items and not pager.can_expand:
             self.premiere_pagers.pop(actor.key, None)
@@ -280,13 +292,17 @@ class Telegram:
             current = self.premiere_pagers.get(actor.key)
             if current is not pager or time.monotonic() >= pager.expires:
                 if expected_page is None:
-                    return await self.display(msg, "Подборка устарела. Спросите о новинках ещё раз.")
+                    notice = ("Подборка устарела. Спросите о новинках ещё раз." if pager.request else
+                              "Подборка устарела. Повторите запрос.")
+                    return await self.display(msg, notice)
                 return
             if expected_page is not None and pager.page != expected_page:
                 return
             exhausted = pager.page > 0 and pager.offset >= len(pager.results.items)
             if exhausted and not pager.can_expand:
-                return await self.display(msg, "Все подходящие новинки уже показаны.", keys([[back()]]))
+                notice = ("Все подходящие новинки уже показаны." if pager.request else
+                          "Все подходящие варианты уже показаны.")
+                return await self.display(msg, notice, keys([[back()]]))
             if expected_page is not None:
                 msg = await self.initial(msg)
             if exhausted:
@@ -341,7 +357,7 @@ class Telegram:
             parts.append("\n".join([item.label(), *item.facts()]))
             if item.overview:
                 parts.append(shorten(item.overview, width=280, placeholder="…"))
-            if last and offset == 0:
+            if last and offset == 0 and results.notes:
                 parts.append("\n".join(results.notes))
             caption = self.ai.redact.text("\n\n".join(parts))
             buttons = self.premiere_buttons(actor, item)
@@ -386,8 +402,8 @@ class Telegram:
         rows = await service.lookup(f"{PROVIDERS[item.kind]}:{item.identity}")
         match = next((row for row in rows if str(row.get(service.external)) == item.identity), None)
         if not match:
-            raise ServiceError(service.kind, "новинка не найдена в каталоге")
-        request = Request(item.title, item.kind, item.released.year)
+            raise ServiceError(service.kind, "позиция не найдена в каталоге")
+        request = Request(item.title, item.kind, item.release_year)
         return await self.guided(await self.initial(msg), actor, request, (item.kind, match))
 
     async def guided(self, msg, actor, request, selected=None):
@@ -1136,7 +1152,7 @@ class Telegram:
         waiting = self.waiting.get(actor.key)
         now = time.monotonic()
         target = waiting[0] if waiting and waiting[1] > now else None
-        if is_season_question(text) and not (target and target.startswith("pref:")):
+        if is_availability_question(text) and not (target and target.startswith("pref:")):
             return await self.ask_text(msg, actor, text, voice=voice)
         self.waiting.pop(actor.key, None)
         if target and target.startswith("pref:"):
@@ -1162,6 +1178,8 @@ class Telegram:
             return await self.guided(msg, actor, request)
         if request and (request.missing_seasons or request.monitor_seasons is not None):
             return await self.guided(msg, actor, request)
+        if description := description_search(text, target):
+            return await self.show_description_search(msg, actor, description)
         if target and target != "search":
             return await self.search(msg, actor, target, text)
         if draft and (draft.request.missing_seasons or draft.request.monitor_seasons is not None):
@@ -1240,7 +1258,7 @@ class Telegram:
         return await self.ask_text(msg, actor, text, voice=voice)
 
     async def ask_text(self, msg, actor, text, *, voice=False):
-        if not is_season_question(text) and not self.rate.allow("ai:" + actor.key, 6, 90):
+        if not is_availability_question(text) and not self.rate.allow("ai:" + actor.key, 6, 90):
             raise ServiceError("AI", "лимит запросов исчерпан. Попробуйте через минуту")
         last, last_text = 0.0, ""
 

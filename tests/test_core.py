@@ -261,6 +261,9 @@ class AssistantTests(Harness):
 
         def handler(req):
             requests.append(req.url.path)
+            if req.url.path.endswith("/episode"):
+                return httpx.Response(200, json=[{"seasonNumber": number, "hasFile": number <= 6}
+                                                 for number in range(1, 12) for _ in range(24)])
             self.assertEqual(req.url.path, "/sonarr/api/v3/series")
             return httpx.Response(200, json=[show, {"title": "The X-Files: The Aftershow"}])
 
@@ -271,7 +274,7 @@ class AssistantTests(Harness):
         self.assertIn("The X-Files (1993)", reply.text)
         self.assertIn("6 из 11 сезонов", reply.text)
         self.assertIn("сезоны 1, 2, 3, 4, 5, 6", reply.text)
-        self.assertEqual(requests, ["/sonarr/api/v3/series"])
+        self.assertEqual(requests, ["/sonarr/api/v3/series", "/sonarr/api/v3/episode"])
         progress.assert_awaited_once()
         self.assertIn("6 из 11", (await self.db.history("tg:1"))[0]["answer"])
         self.assertEqual(arr_view(show)["seasons"][1]["episodeFileCount"], 24)
@@ -311,6 +314,71 @@ class AssistantTests(Harness):
         reply = await ai.ask(ops.actor(1), "Сколько сезонов сериала Lost (2004) уже скачано?")
         self.assertIn("Lost (2004)", reply.text)
         self.assertIn("1 из 1", reply.text)
+
+    async def test_series_typo_is_corrected_and_counts_are_checked_in_both_services(self):
+        show = {"id": 20, "title": "Breaking Bad", "year": 2008, "tvdbId": 81189, "seasons": [
+            {"seasonNumber": 1, "statistics": {"episodeFileCount": 2, "totalEpisodeCount": 2}},
+        ]}
+        item = {"Id": "c" * 32, "Name": "Во все тяжкие", "ProductionYear": 2008, "ProviderIds": {"Tvdb": "81189"}}
+
+        def handler(req):
+            self.assertEqual(req.method, "GET")
+            if req.url.path == "/api/v3/series":
+                return httpx.Response(200, json=[show])
+            if req.url.path == "/api/v3/series/lookup":
+                return httpx.Response(200, json=[])
+            if req.url.path == "/api/v3/episode":
+                self.assertEqual(req.url.params["seriesId"], "20")
+                return httpx.Response(200, json=[{"seasonNumber": 1, "hasFile": True},
+                                                 {"seasonNumber": 1, "hasFile": False}])
+            if req.url.path == "/Items":
+                found = req.url.params["searchTerm"] in {"Во все тяжкие", "Breaking Bad"}
+                return httpx.Response(200, json={"Items": [item] if found else []})
+            self.assertEqual(req.url.path, f"/Shows/{item['Id']}/Episodes")
+            self.assertEqual(req.url.params["isMissing"], "false")
+            return httpx.Response(200, json={"Items": [
+                {"ParentIndexNumber": 1, "IndexNumber": 1, "IndexNumberEnd": 2},
+                {"ParentIndexNumber": 1, "IndexNumber": 2},
+                {"ParentIndexNumber": 1, "IndexNumber": 3, "LocationType": "Virtual"},
+                {"ParentIndexNumber": 0, "IndexNumber": 1},
+            ]})
+
+        settings = replace(self.config, sonarr=Endpoint("http://sonarr"), jellyfin=Endpoint("http://jellyfin"))
+        ops = await self.ops(handler, settings)
+        ai = Assistant(ops, await self.client(handler))
+        ai.complete = AsyncMock(return_value={"content": '{"titles":["Breaking Bad","Во все тяжкие"]}'})
+        reply = await ai.ask(ops.actor(1), "Сколько серий Во все тяжкые скачано?")
+        self.assertIn("Breaking Bad (2008)", reply.text)
+        self.assertIn("Sonarr · скачано 1 из 2 серий.", reply.text)
+        self.assertIn("Jellyfin · доступно серий 2", reply.text)
+        ai.complete.assert_awaited_once()
+        context = await ai.ask(ops.actor(1), "Сколько серий уже скачано?")
+        self.assertIn("Breaking Bad (2008)", context.text)
+        ai.complete.assert_awaited_once()
+
+    async def test_movie_typo_keeps_radarr_and_jellyfin_status_separate(self):
+        movie = {"id": 40, "title": "Inception", "year": 2010, "tmdbId": 27205, "hasFile": False}
+        item = {"Id": "d" * 32, "Name": "Начало", "ProductionYear": 2010, "ProviderIds": {"Tmdb": "27205"}}
+
+        def handler(req):
+            self.assertEqual(req.method, "GET")
+            if req.url.path == "/api/v3/movie":
+                return httpx.Response(200, json=[movie])
+            if req.url.path == "/api/v3/movie/lookup":
+                return httpx.Response(200, json=[])
+            self.assertEqual(req.url.path, "/Items")
+            self.assertEqual(req.url.params["includeItemTypes"], "Movie")
+            return httpx.Response(200, json={"Items": [item] if req.url.params["searchTerm"] == "Начало" else []})
+
+        settings = replace(self.config, radarr=Endpoint("http://radarr"), jellyfin=Endpoint("http://jellyfin"))
+        ops = await self.ops(handler, settings)
+        ai = Assistant(ops, await self.client(handler))
+        ai.complete = AsyncMock(return_value={"content": '{"titles":["Inception","Начало"]}'})
+        reply = await ai.ask(ops.actor(1), "Скачан ли фильм Начяало (2010)?")
+        self.assertIn("Inception (2010)", reply.text)
+        self.assertIn("Radarr · фильм добавлен, файл пока не импортирован.", reply.text)
+        self.assertIn("Jellyfin · фильм доступен в медиатеке.", reply.text)
+        ai.complete.assert_awaited_once()
 
     async def test_calling_grounding_safety_and_memory(self):
         sent = []
