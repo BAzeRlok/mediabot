@@ -722,15 +722,22 @@ class Telegram:
             nav.append(self.option(actor, "‹", "guided-releases", (draft, page - 1)))
         if start + page_size < len(draft.releases):
             nav.append(self.option(actor, "Дальше ›", "guided-releases", (draft, page + 1)))
-        buttons = [self.option(actor, f"Выбрать {n}", "guided-release", (draft, release.offer))
+        direct = actor.admin and (await self.ops.db.preferences(actor.key)).get("direct_release") is True
+        verb, action = ("Скачать №", "guided-release-now") if direct else ("Выбрать ", "guided-release")
+        buttons = [self.option(actor, f"{verb}{n}", action, (draft, release.offer))
                    for n, release in enumerate(releases, start + 1) if release.offer]
         rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
         return await self.display(msg, title + "\n\n" + body, keys(rows + [
             nav, [self.option(actor, "‹ Назад к результату", "guided-result", (draft, None))],
         ]))
 
-    async def choose_release(self, msg, actor, draft, offer):
+    async def choose_release(self, msg, actor, draft, offer, *, download=False):
+        download = download and actor.admin and (await self.ops.db.preferences(actor.key)).get("direct_release") is True
+        if self.guides.get(actor.key) is not draft:
+            return
         if draft.offer == offer.text and draft.proposal and draft.offer_expires > time.monotonic():
+            if download:
+                return await self.handle_callback(msg, actor, "c:" + draft.proposal)
             return await self.show_search_result(msg, actor, draft)
         previous = draft.proposal
         proposal = await self.ops.acquisition.confirm(actor, offer)
@@ -742,6 +749,8 @@ class Telegram:
         if previous:
             await self.ops.db.cancel(actor.key, previous)
         if self.guides.get(actor.key) is draft:
+            if download:
+                return await self.handle_callback(msg, actor, "c:" + proposal)
             await self.show_search_result(msg, actor, draft)
 
     async def query(self, msg, actor, plan):
@@ -871,6 +880,7 @@ class Telegram:
     async def ui(self, msg, actor, token):
         action, value = self.ops.resolve(actor, "ui", token)
         if action in {"guided-choice", "guided-season", "guided-releases", "guided-result", "guided-release",
+                      "guided-release-now",
                       "guided-auto", "guided-redownload"}:
             draft, selected = value
             if self.guides.get(actor.key) is not draft or draft.expires < time.monotonic():
@@ -883,8 +893,8 @@ class Telegram:
                 return await self.show_search_result(msg, actor, draft)
             if action == "guided-releases":
                 return await self.show_releases(msg, actor, draft, selected)
-            if action == "guided-release":
-                return await self.choose_release(msg, actor, draft, selected)
+            if action in {"guided-release", "guided-release-now"}:
+                return await self.choose_release(msg, actor, draft, selected, download=action == "guided-release-now")
             if action == "guided-auto":
                 return await self.find_all_seasons(msg, actor, draft)
             if action == "guided-redownload":
@@ -911,6 +921,13 @@ class Telegram:
         if action == "voice-model":
             await self.ops.db.update_preferences(actor.key, m.Preferences(tts_voice=value).model_dump(exclude_unset=True))
             return await self.settings(msg, actor, "voice")
+        if action == "jelly-profiles":
+            return await self.jelly_profiles(msg, actor, page=value)
+        if action == "jelly-profile":
+            if value != "default" and not any(uid == value for uid, _ in await self.ops.jelly.user_profiles(refresh=True)):
+                return await self.jelly_profiles(msg, actor, notice="Профиль больше недоступен.")
+            await self.ops.db.update_preferences(actor.key, {"jellyfin_user": value})
+            return await self.jelly_profiles(msg, actor)
         if action == "poster":
             item = m.Library(mode="detail", target=value).target
             data = await self.ops.jelly.poster(item)
@@ -1002,8 +1019,31 @@ class Telegram:
     async def settings(self, msg, actor, section):
         prefs = await self.ops.db.preferences(actor.key)
         title, markup = settings_screen(prefs, section, tts_configured=bool(self.ops.c.tts_host),
-                                        default_voice=self.ops.c.tts_voice)
+                                        default_voice=self.ops.c.tts_voice, stt_configured=bool(self.ops.c.stt_host),
+                                        language=self.ops.c.language, jellyfin_configured=bool(self.ops.c.jellyfin.url),
+                                        admin=actor.admin)
         return await self.display(msg, title, markup)
+
+    async def jelly_profiles(self, msg, actor, *, page=0, notice=""):
+        profiles = await self.ops.jelly.user_profiles()
+        if not profiles:
+            return await self.display(msg, "Нет активных пользователей Jellyfin.", keys([[button("‹ Настройки", "s:main")]]))
+        prefs = await self.ops.db.preferences(actor.key)
+        choice = prefs.get("jellyfin_user")
+        current = (await self.ops.jelly.user(actor.user)).get("userId")
+        auto = choice == "default" or (choice is None and not self.ops.c.jellyfin_users.get(actor.user))
+        rows = [[self.option(actor, ("✓ " if auto else "") + "По умолчанию · " + profiles[0][1][:45],
+                             "jelly-profile", "default")]]
+        first = page * 12
+        rows.extend([self.option(actor, ("✓ " if not auto and current == uid else "") + name[:60], "jelly-profile", uid)]
+                    for uid, name in profiles[first:first + 12])
+        nav = []
+        if page:
+            nav.append(self.option(actor, "‹", "jelly-profiles", page - 1))
+        if first + 12 < len(profiles):
+            nav.append(self.option(actor, "›", "jelly-profiles", page + 1))
+        rows.extend((nav, [button("‹ Настройки", "s:main")]))
+        return await self.display(msg, "Профиль Jellyfin" + ("\n\n" + notice if notice else ""), keys(rows))
 
     async def voice_models(self, msg, actor, models=None, page=0):
         if not self.ops.c.tts_host:
@@ -1047,7 +1087,16 @@ class Telegram:
         if page == "voice" and value == "toggle":
             prefs = await self.ops.db.preferences(actor.key)
             await self.ops.db.update_preferences(actor.key, {"voice_reply": not prefs.get("voice_reply", False)})
-        if page in {"main", "video", "schedule", "favorites", "audio", "voice"}:
+        if page == "voice" and value in {"ru", "en"}:
+            await self.ops.db.update_preferences(actor.key, {"stt_language": value})
+        if page == "jellyfin":
+            return await self.jelly_profiles(msg, actor)
+        if page == "confirmation":
+            if not (actor.telegram and actor.admin):
+                raise ServiceError("Бот", "подтверждения настраивает администратор")
+            if value in {"enable", "disable"}:
+                await self.ops.db.update_preferences(actor.key, {"direct_release": value == "disable"})
+        if page in {"main", "video", "schedule", "favorites", "audio", "voice", "assistant", "confirmation"}:
             return await self.settings(msg, actor, page)
         return await self.settings(msg, actor, "main")
 
@@ -1145,19 +1194,20 @@ class Telegram:
         await self.safe(msg, actor, self.process_text(msg, actor, message.text))
 
     async def process_text(self, msg, actor, text, voice=False):
+        waiting = self.waiting.get(actor.key)
+        now = time.monotonic()
+        target = waiting[0] if waiting and waiting[1] > now else None
+        if target and target.startswith("pref:"):
+            self.waiting.pop(actor.key, None)
+            return await self.setting_value(msg, actor, target.removeprefix("pref:"), text)
         if text.startswith("magnet:"):
             if not (actor.admin and self.ops.c.qb_upload):
                 raise ServiceError("qBittorrent", "прямое добавление доступно администратору после настройки источников")
             raw = magnet_link(text, self.ops.c.qb_trackers)
             return await self.confirmation(msg, await self.ops.prepare_upload(actor, {"magnet": raw}, "magnet-ссылка"))
-        waiting = self.waiting.get(actor.key)
-        now = time.monotonic()
-        target = waiting[0] if waiting and waiting[1] > now else None
-        if is_availability_question(text) and not (target and target.startswith("pref:")):
+        if is_availability_question(text):
             return await self.ask_text(msg, actor, text, voice=voice)
         self.waiting.pop(actor.key, None)
-        if target and target.startswith("pref:"):
-            return await self.setting_value(msg, actor, target.removeprefix("pref:"), text)
         answer = " ".join(text.strip(" .!?").casefold().split())
         if answer.replace("ё", "е") in MORE_PREMIERES and (pager := self.premiere_pagers.get(actor.key)):
             return await self.next_premieres(msg, actor, pager)
@@ -1304,7 +1354,9 @@ class Telegram:
 
     async def process_voice(self, msg, actor, file_id):
         f = await self.bot.download(file_id, destination=io.BytesIO(), timeout=12)
-        text = await transcribe(self.ops.c, f.getvalue())
+        prefs = await self.ops.db.preferences(actor.key)
+        language = prefs.get("stt_language") or self.ops.c.language
+        text = await transcribe(replace(self.ops.c, language=language), f.getvalue())
         await self.display(msg, "Распознано\n" + text)
         await self.process_text(msg, actor, text, voice=True)
 

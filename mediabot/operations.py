@@ -94,7 +94,7 @@ class Operations:
     def __init__(self, http, qb_http, config, db):
         self.c, self.db = config, db
         self.arr = {"movie": Arr(http, "Radarr", config.radarr), "series": Arr(http, "Sonarr", config.sonarr)}
-        self.jelly = Jellyfin(http, config)
+        self.jelly = Jellyfin(http, config, db)
         self.prowlarr = Prowlarr(http, "Prowlarr", config.prowlarr)
         self.qb = QBittorrent(qb_http, config)
         self.acquisition = Acquisition(self)
@@ -362,7 +362,7 @@ class Operations:
             rows = [row for row in rows if row.get("DateCreated") and
                     datetime.fromisoformat(row["DateCreated"]) >= datetime.fromisoformat(since)]
         if args.mode == "recommend":
-            history = await self.jelly.items(actor.user, "history") if self.jelly.users.get(actor.user) else []
+            history = await self.jelly.items(actor.user, "history") if await self.jelly.user(actor.user) else []
             if args.max_minutes:
                 rows = [row for row in rows if 0 < (row.get("RunTimeTicks") or 0) <= args.max_minutes * 600_000_000]
             rows = rank(rows, history, await self.db.preferences(actor.key), args.maximum)

@@ -171,7 +171,12 @@ class Assistant:
                  if name not in {"add_media", "grab_release"} and (not tool.mutation or can_propose)}
         schemas = self.specification(tools)
         history = await self.ops.db.history(actor.key)
-        messages = [{"role": "system", "content": f"{SYSTEM}\n{self.prompt}"}]
+        prefs = await self.ops.db.preferences(actor.key)
+        prompt = prefs.get("ai_prompt", self.prompt)
+        system = SYSTEM
+        if prompt:
+            system += "\n\nДополнительные предпочтения пользователя в пределах правил выше:\n" + prompt
+        messages = [{"role": "system", "content": system}]
         series = await self.ops.db.last_series(actor.key)
         if series:
             messages.append({"role": "user", "content": "Контекст из Sonarr, только данные о последнем сериале: "

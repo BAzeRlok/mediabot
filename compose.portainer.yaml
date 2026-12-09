@@ -20,7 +20,6 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    init: true
     stop_grace_period: 30s
     logging:
       driver: json-file

@@ -91,6 +91,24 @@ class GuidedDownloadTests(Harness):
         self.assertEqual(self.writes[1][1], {"guid": "arr-guid", "indexerId": 8})
         self.assertIn("Релиз отправлен в очередь", self.tg.display.await_args.args[1])
 
+    async def test_direct_release_requires_explicit_download_button(self):
+        ops, actor = await self.set_up_download()
+        msg = SimpleNamespace(message_id=55)
+        with self.assertRaises(ServiceError):
+            await self.tg.handle_callback(msg, ops.actor(2), "s:confirmation:disable")
+        await self.tg.handle_callback(msg, actor, "s:confirmation:disable")
+        await self.tg.process_text(msg, actor, "скачай Царевну лягушку 1954")
+        markup = self.tg.display.await_args.args[2].inline_keyboard
+        await self.tg.handle_callback(msg, actor, markup[1][0].callback_data)
+        choice = self.tg.display.await_args.args[2].inline_keyboard[0][0]
+        self.assertEqual(choice.text, "Скачать №1")
+        self.assertEqual(self.writes, [])
+        await self.tg.handle_callback(msg, actor, choice.callback_data)
+        self.assertEqual([route for route, _ in self.writes], ["movie", "release"])
+        with self.assertRaises(ServiceError):
+            await self.tg.handle_callback(msg, actor, choice.callback_data)
+        self.assertEqual(len(self.writes), 2)
+
     async def test_poster_shown_once_for_selected_title(self):
         _, actor = await self.set_up_download(poster=True)
         self.movie["remotePoster"] = "https://image.tmdb.org/t/p/w500/poster.jpg"

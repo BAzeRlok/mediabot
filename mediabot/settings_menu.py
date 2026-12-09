@@ -17,7 +17,25 @@ OPTIONS = {
     "avoid_groups": ("Исключённые релиз-группы", "Введите названия через запятую или «сброс»."),
     "favorite_genres": ("Любимые жанры", "Введите жанры через запятую или «сброс»."),
     "favorite_actors": ("Любимые актёры", "Введите имена через запятую или «сброс»."),
+    "ai_prompt": ("Изменить промпт", "Напишите дополнительные инструкции для ответов ассистента, до 3000 символов. "
+                  "«Сброс» возвращает стандартный промпт."),
 }
+VIDEO_HELP = (
+    "Разрешение",
+    "2160p — 4K UHD",
+    "1080p — Full HD",
+    "720p — HD",
+    "576p — DVD / SD",
+    "480p — SD",
+    "",
+    "Видеокодеки",
+    "H.264 — AVC, широкая совместимость",
+    "HEVC — H.265, лучшее сжатие при сходном качестве",
+    "AV1 — современный кодек с высокой степенью сжатия",
+    "VP9 — распространён в WebM",
+    "MPEG-4 — XviD и DivX, часто в AVI",
+    "MPEG-2 — DVD-Video и старые записи",
+)
 VIDEO = ("preferred", "min_seeds", "max_movie_gib", "max_episode_gib", "preferred_groups", "avoid_groups")
 SCHEDULE = ("quiet", "daily_hour", "weekly_hour")
 FAVORITES = ("favorite_genres", "favorite_actors")
@@ -27,6 +45,8 @@ VOICEOVER_LIST_REQUEST = re.compile(r"(?:какие(?: озвучки)?(?: ес�
 
 
 def parent(field):
+    if field == "ai_prompt":
+        return "assistant"
     if field == "preferred_voiceovers":
         return "audio"
     return "video" if field in VIDEO else "schedule" if field in SCHEDULE else "favorites"
@@ -46,13 +66,34 @@ def value_label(field, prefs):
     return f"{val:g} ГиБ" if val else "без лимита"
 
 
-def screen(prefs, section, *, tts_configured=False, default_voice=""):
+def screen(prefs, section, *, tts_configured=False, default_voice="", stt_configured=False, language="ru",
+           jellyfin_configured=False, admin=False):
     if section == "main":
-        return "Настройки MediaBot", keys([
+        rows = [
             [button("Качество и размер", "s:video"), button("Озвучка", "s:audio")],
             [button("Уведомления", "m:notifications"), button("Время уведомлений", "s:schedule")],
-            [button("Рекомендации", "s:favorites"), button("Голос", "s:voice")], [back()],
+            [button("Рекомендации", "s:favorites"), button("Голос", "s:voice")],
+            [button("Ассистент", "s:assistant")],
+        ]
+        if jellyfin_configured:
+            rows[-1].append(button("Профиль Jellyfin", "s:jellyfin"))
+        if admin:
+            rows.append([button("Подтверждения", "s:confirmation")])
+        return "Настройки MediaBot", keys(rows + [[back()]])
+    if section == "assistant":
+        value = prefs.get("ai_prompt") or "Стандартный"
+        return f"Дополнительный промпт ассистента\n\n{value}", keys([
+            [button(OPTIONS["ai_prompt"][0], "s:edit:ai_prompt")],
+            [button("‹ Настройки", "s:main")],
         ])
+    if section == "confirmation":
+        direct = prefs.get("direct_release", False)
+        text = ("Подтверждение выбранного релиза · " + ("выключено" if direct else "включено") +
+                "\n\nПри выключении кнопка «Скачать №» сразу запускает выбранный релиз. "
+                "Остальные действия требуют явного подтверждения.")
+        return text, keys([[button("Включить" if direct else "Выключить",
+                                  "s:confirmation:" + ("enable" if direct else "disable"))],
+                           [button("‹ Настройки", "s:main")]])
     if section in {"video", "schedule", "favorites"}:
         names = {"video": "Качество и размер", "schedule": "Время уведомлений", "favorites": "Предпочтения рекомендаций"}
         fields = {"video": VIDEO, "schedule": SCHEDULE, "favorites": FAVORITES}[section]
@@ -78,6 +119,11 @@ def screen(prefs, section, *, tts_configured=False, default_voice=""):
     else:
         title = "Синтез речи ещё не подключён"
         rows = []
+    if stt_configured:
+        selected = prefs.get("stt_language") or language
+        title += "\nЯзык распознавания"
+        rows.append([button(("✓ " if name == selected else "") + label, "s:voice:" + name)
+                     for name, label in (("ru", "Русский"), ("en", "English"))])
     return title, keys(rows + [[button("‹ Настройки", "s:main")]])
 
 
@@ -95,12 +141,16 @@ def preference_prompt(field, *, notice="", show_voiceovers=False):
         lines.extend(("Доступные озвучки", ", ".join(NAMES)))
     if notice:
         lines.append(notice)
+    if field == "preferred":
+        lines.append("\n".join(VIDEO_HELP))
     lines.append(OPTIONS[field][1])
     return "\n\n".join(lines), keys(rows)
 
 
 def preference_input(field, value):
     text = value.strip()
+    if field == "ai_prompt":
+        return Preferences(ai_prompt=None if text.casefold() == "сброс" else text).model_dump(exclude_unset=True)
     if field in LISTS:
         values = [] if text.casefold() == "сброс" else [s.strip() for s in text.split(",") if s.strip()]
         if field == "preferred_voiceovers":

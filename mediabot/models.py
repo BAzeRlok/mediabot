@@ -170,6 +170,10 @@ class Preferences(Model):
     max_episode_gib: Annotated[float, Field(gt=0, le=5000)] | None = None
     voice_reply: bool | None = None
     tts_voice: Short | None = None
+    stt_language: Literal["ru", "en"] | None = None
+    jellyfin_user: JellyID | Literal["default"] | None = None
+    ai_prompt: Annotated[str, Field(min_length=1, max_length=3000)] | None = None
+    direct_release: bool | None = None
     notifications: list[Literal["downloads", "imports", "episodes", "library", "disk", "services",
                                 "indexers", "ai", "summary"]] | None = Field(default=None, max_length=9)
     quiet_from: Annotated[int, Field(ge=0, le=23)] | None = None

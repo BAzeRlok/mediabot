@@ -116,8 +116,6 @@ class Settings:
         allowed, admins = ids("TELEGRAM_ALLOWED_USERS"), ids("TELEGRAM_ADMIN_USERS")
         if not admins <= allowed:
             raise ValueError("TELEGRAM_ADMIN_USERS должен быть подмножеством TELEGRAM_ALLOWED_USERS")
-        if not flag("REQUIRE_CONFIRMATION", "true"):
-            raise ValueError("REQUIRE_CONFIRMATION должен быть включён")
         mapping = {int(k): v for k, v in json.loads(env("JELLYFIN_USERS_JSON", "{}")).items()}
         if any(not isinstance(v, str) or not re.fullmatch(r"[a-fA-F0-9-]{32,36}", v) for v in mapping.values()):
             raise ValueError("JELLYFIN_USERS_JSON: требуется соответствие разрешённых ID и Jellyfin User ID")

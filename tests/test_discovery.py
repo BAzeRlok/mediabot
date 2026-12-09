@@ -44,6 +44,8 @@ class DescriptionSearchTests(Harness):
         def handler(req):
             self.assertEqual(req.method, "GET")
             path = req.url.path
+            if path == "/Users":
+                return httpx.Response(200, json=[])
             if path in {"/api/v3/movie", "/api/v3/series", "/Items"}:
                 return httpx.Response(200, json={"Items": []} if path == "/Items" else [])
             if path in {"/api/v3/movie/lookup", "/api/v3/series/lookup"}:
@@ -207,6 +209,8 @@ class PremiereTests(Harness):
             self.assertEqual(req.method, "GET")
             self.requests.append(req.url)
             path = req.url.path
+            if path == "/Users":
+                return httpx.Response(200, json=[])
             if path == "/api/v3/importlist/movie":
                 self.assertEqual(dict(req.url.params), {"includeTrending": "true", "includePopular": "true"})
                 return httpx.Response(discover_status, json=movies)

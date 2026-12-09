@@ -2,63 +2,37 @@ name: mediabot
 
 services:
   mediabot:
-    image: bazerlok/mediabot:1.0.1
+    image: bazerlok/mediabot:latest
     container_name: mediabot
     restart: unless-stopped
+    network_mode: host
     environment:
       TELEGRAM_BOT_TOKEN: "PUT_YOUR_TELEGRAM_BOT_TOKEN_HERE"
       TELEGRAM_ALLOWED_USERS: "123456789"
       TELEGRAM_ADMIN_USERS: "123456789"
 
-      # Для нужных интеграций укажите адрес и ключ.
-      SONARR_URL: ""
+      # Пустые адреса отключают интеграцию. Используйте опубликованные порты Docker-хоста.
+      SONARR_URL: "" # http://127.0.0.1:8989
       SONARR_API_KEY: ""
-      RADARR_URL: ""
+      RADARR_URL: "" # http://127.0.0.1:7878
       RADARR_API_KEY: ""
-      PROWLARR_URL: ""
+      PROWLARR_URL: "" # http://127.0.0.1:9696
       PROWLARR_API_KEY: ""
-      JELLYFIN_URL: ""
+      JELLYFIN_URL: "" # http://127.0.0.1:8096
       JELLYFIN_API_KEY: ""
       JELLYFIN_PUBLIC_URL: ""
-      JELLYFIN_USERS_JSON: '{}'
 
-      QB_URL: ""
+      QB_URL: "" # http://127.0.0.1:8080
       QB_USERNAME: ""
       QB_PASSWORD: ""
 
-      AI_PROVIDER: "deepseek"
-      MODEL: "deepseek-flash"
       OPENAI_API_KEY: ""
+      OPENAI_BASE_URL: "" # По умолчанию используется адрес провайдера.
 
-      WYOMING_STT_HOST: ""
-      WYOMING_STT_PORT: "10300"
-      WYOMING_TTS_HOST: ""
-      WYOMING_TTS_PORT: "10200"
-      TZ: "Europe/Moscow"
-      LOG_LEVEL: "INFO"
-    networks:
-      - shared-network
-    extra_hosts:
-      - host.docker.internal:host-gateway
+      WYOMING_STT_HOST: "" # Например, 127.0.0.1:10300.
+      WYOMING_TTS_HOST: "" # Например, 127.0.0.1:10202.
     volumes:
       - mediabot-data:/data
-    read_only: true
-    tmpfs:
-      - /tmp:rw,noexec,nosuid,nodev,size=64m
-    cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
-    init: true
-    stop_grace_period: 30s
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
 
 volumes:
   mediabot-data:
-
-networks:
-  shared-network:
-    name: shared-network
-    external: true

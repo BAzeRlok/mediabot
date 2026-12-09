@@ -1,3 +1,5 @@
+import asyncio
+import re
 import time
 from datetime import datetime, time as clock, timezone
 from urllib.parse import urlencode
@@ -5,6 +7,7 @@ from urllib.parse import urlencode
 from .http import API, ServiceError
 
 FIELDS = "Overview,Genres,People,MediaStreams,ProviderIds,DateCreated"
+PROFILE_ID = re.compile(r"(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})")
 
 
 def played_at(value):
@@ -18,19 +21,50 @@ def played_at(value):
 
 
 class Jellyfin(API):
-    def __init__(self, http, settings):
+    def __init__(self, http, settings, db):
         super().__init__(http, "Jellyfin", settings.jellyfin)
         key = settings.jellyfin.key
         if key and any(ord(c) < 33 or c in '"\\' for c in key):
             raise ValueError("Недопустимый формат ключа Jellyfin")
         self.headers = {"Authorization": f'MediaBrowser Token="{key}"'} if key else {}
         self.users, self.public = settings.jellyfin_users, settings.jellyfin_public
+        self.db = db
+        self.profiles = None
+        self.profile_lock = asyncio.Lock()
         self.posters = {}
 
-    def user(self, user_id, required=False):
-        value = self.users.get(user_id)
+    async def user_profiles(self, *, refresh=False):
+        async with self.profile_lock:
+            if not refresh and self.profiles and self.profiles[0] > time.monotonic():
+                return self.profiles[1]
+            rows = await self.get("/Users", isDisabled="false")
+            if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                raise ServiceError(self.service, "не удалось получить список пользователей")
+            profiles = tuple((row["Id"], row["Name"]) for row in rows
+                             if isinstance(row.get("Id"), str) and PROFILE_ID.fullmatch(row["Id"])
+                             and isinstance(row.get("Name"), str) and row["Name"].strip()
+                             and not (row.get("Policy") or {}).get("IsDisabled"))
+            self.profiles = time.monotonic() + 60, profiles
+            return profiles
+
+    async def user(self, user_id, required=False):
+        value = None
+        if user_id and self.endpoint.url:
+            choice = (await self.db.preferences(f"tg:{user_id}")).get("jellyfin_user")
+            value = self.users.get(user_id) if choice is None else None
+            if not value:
+                try:
+                    profiles = await self.user_profiles()
+                except ServiceError:
+                    if isinstance(choice, str) and PROFILE_ID.fullmatch(choice):
+                        return {"userId": choice}
+                    if required:
+                        raise
+                    profiles = ()
+                value = next((uid for uid, _ in profiles if uid == choice),
+                             profiles[0][0] if profiles else None)
         if required and not value:
-            raise ServiceError(self.service, "Jellyfin User ID для этого пользователя ещё не настроен")
+            raise ServiceError(self.service, "нет доступных пользователей Jellyfin")
         return {"userId": value} if value else {}
 
     async def get(self, path, **params):
@@ -38,7 +72,7 @@ class Jellyfin(API):
 
     async def items(self, user_id, mode="search", kind=None, query=None, genre=None, person=None):
         personal = mode in {"resume", "next", "history", "favorites"}
-        params = self.user(user_id, personal)
+        params = await self.user(user_id, personal)
         common = dict(limit=25, fields=FIELDS, enableTotalRecordCount="false")
         if kind:
             common["includeItemTypes"] = kind
@@ -77,13 +111,13 @@ class Jellyfin(API):
         return rows
 
     async def detail(self, user_id, item_id):
-        return await self.get(f"/Items/{item_id}", **self.user(user_id))
+        return await self.get(f"/Items/{item_id}", **await self.user(user_id))
 
     async def premieres(self, user_id, start, end, kinds, zone):
         types = {"movie": "Movie", "series": "Series"}
         first = datetime.combine(start, clock.min, zone).astimezone(timezone.utc)
         last = datetime.combine(end, clock.max, zone).astimezone(timezone.utc)
-        response = await self.get("/Items", **self.user(user_id), recursive="true", limit=150,
+        response = await self.get("/Items", **await self.user(user_id), recursive="true", limit=150,
                                   includeItemTypes=",".join(types[kind] for kind in kinds),
                                   fields="ProviderIds,Overview,Genres,ProductionLocations,RemoteTrailers,OriginalTitle",
                                   minPremiereDate=first.isoformat(), maxPremiereDate=last.isoformat(),
@@ -94,7 +128,7 @@ class Jellyfin(API):
         return response.get("Items", [])
 
     async def similar(self, user_id, item_id):
-        result = await self.get(f"/Items/{item_id}/Similar", **self.user(user_id), limit=12, fields=FIELDS)
+        result = await self.get(f"/Items/{item_id}/Similar", **await self.user(user_id), limit=12, fields=FIELDS)
         return result.get("Items", [])
 
     async def poster(self, item_id):
@@ -118,7 +152,7 @@ class Jellyfin(API):
     async def provider_item(self, user_id, kind, external, title):
         media_type = "Movie" if kind == "movie" else "Series"
         provider = "Tmdb" if kind == "movie" else "Tvdb"
-        result = await self.get("/Items", **self.user(user_id), recursive="true", includeItemTypes=media_type,
+        result = await self.get("/Items", **await self.user(user_id), recursive="true", includeItemTypes=media_type,
                                 searchTerm=title, fields="ProviderIds", limit=25)
         return next((row for row in result.get("Items", []) if
                      any(key.casefold() == provider.casefold() and str(value) == str(external)
@@ -126,7 +160,7 @@ class Jellyfin(API):
 
     async def find_title(self, user_id, kind, title):
         types = {"movie": "Movie", "series": "Series"}
-        response = await self.get("/Items", **self.user(user_id), recursive="true",
+        response = await self.get("/Items", **await self.user(user_id), recursive="true",
                                   includeItemTypes=types[kind], searchTerm=title, limit=25,
                                   fields="ProviderIds,OriginalTitle", enableImages="false",
                                   enableUserData="false", enableTotalRecordCount="false")
@@ -135,8 +169,9 @@ class Jellyfin(API):
     async def series_episodes(self, user_id, series_id):
         episodes = []
         size = 250
+        params = await self.user(user_id)
         while True:
-            response = await self.get(f"/Shows/{series_id}/Episodes", **self.user(user_id), isMissing="false",
+            response = await self.get(f"/Shows/{series_id}/Episodes", **params, isMissing="false",
                                       startIndex=len(episodes), limit=size, enableImages="false",
                                       enableUserData="false", enableTotalRecordCount="true")
             page = response.get("Items") if isinstance(response, dict) else None
@@ -148,7 +183,7 @@ class Jellyfin(API):
                 return episodes
 
     async def episode_exists(self, user_id, series_id, season, number):
-        rows = (await self.get(f"/Shows/{series_id}/Episodes", **self.user(user_id),
+        rows = (await self.get(f"/Shows/{series_id}/Episodes", **await self.user(user_id),
                                season=season, limit=500)).get("Items", [])
         return any(row.get("IndexNumber") == number for row in rows)
 
@@ -156,7 +191,7 @@ class Jellyfin(API):
         await self.request("POST", "/Library/Refresh")
 
     async def sessions(self, user_id):
-        params = self.user(user_id, True)
+        params = await self.user(user_id, True)
         result = await self.get("/Sessions")
         return [row for row in result if row.get("UserId") == params["userId"]]
 

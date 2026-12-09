@@ -174,6 +174,8 @@ class ClientTests(Harness):
         def handler(req):
             requests.append(req)
             if req.url.host == "jelly":
+                if req.url.path == "/Users":
+                    return httpx.Response(200, json=[])
                 return httpx.Response(200, json={"Items": [{"Id": "a" * 32, "Name": "Матрица"}]})
             if req.url.path.endswith("/lookup"):
                 return httpx.Response(200, json=[{"title": "Интерстеллар", "tmdbId": 157336, "year": 2014}])
@@ -196,7 +198,44 @@ class ClientTests(Harness):
         self.assertEqual(requests[3].headers["Authorization"], 'MediaBrowser Token="jk"')
         with self.assertRaises(ServiceError):
             await ops.library(ops.actor(2), m.Library(mode="history"))
-        self.assertEqual(len(requests), 4)
+        self.assertEqual([req.url.path for req in requests[4:]], ["/Users"])
+
+    async def test_jellyfin_telegram_profile_selection_and_default(self):
+        first, second = "a" * 32, "b" * 32
+        accounts = [{"Id": "0" * 32, "Name": "Отключённый", "Policy": {"IsDisabled": True}},
+                    {"Id": first, "Name": "Первый"}, {"Id": second, "Name": "Второй"}]
+        used = []
+
+        def handler(req):
+            self.assertEqual(req.method, "GET")
+            if req.url.path == "/Users":
+                self.assertEqual(req.url.params["isDisabled"], "false")
+                return httpx.Response(200, json=accounts)
+            self.assertEqual(req.url.path, "/Items")
+            used.append(req.url.params["userId"])
+            return httpx.Response(200, json={"Items": []})
+
+        settings = replace(self.config, telegram="12345:mock-token", jellyfin=Endpoint("http://jelly"))
+        ops = await self.ops(handler, settings)
+        actor = ops.actor(1)
+        bot = Telegram(ops, Assistant(ops, await self.client(handler)))
+        bot.display = AsyncMock()
+        self.addAsyncCleanup(bot.bot.session.close)
+        msg = Mock()
+        await ops.library(actor, m.Library(mode="history"))
+        await bot.handle_callback(msg, actor, "s:jellyfin")
+        markup = bot.display.await_args.args[2].inline_keyboard
+        self.assertEqual([row[0].text for row in markup[:3]], ["✓ По умолчанию · Первый", "Первый", "Второй"])
+        with self.assertRaises(ServiceError):
+            await bot.handle_callback(msg, ops.actor(2), markup[2][0].callback_data)
+        await bot.handle_callback(msg, actor, markup[2][0].callback_data)
+        restarted = await self.ops(handler, settings)
+        await restarted.library(actor, m.Library(mode="history"))
+        await restarted.library(ops.actor(2), m.Library(mode="history"))
+        default = bot.display.await_args.args[2].inline_keyboard[0][0]
+        await bot.handle_callback(msg, actor, default.callback_data)
+        await restarted.library(actor, m.Library(mode="history"))
+        self.assertEqual(used, [first, second, first, first])
 
     async def test_jellyfin_history_includes_latest_episode_and_local_time(self):
         rows = [
@@ -336,6 +375,8 @@ class AssistantTests(Harness):
 
         def handler(req):
             self.assertEqual(req.method, "GET")
+            if req.url.path == "/Users":
+                return httpx.Response(200, json=[])
             if req.url.path == "/api/v3/series":
                 return httpx.Response(200, json=[show])
             if req.url.path == "/api/v3/series/lookup":
@@ -376,6 +417,8 @@ class AssistantTests(Harness):
 
         def handler(req):
             self.assertEqual(req.method, "GET")
+            if req.url.path == "/Users":
+                return httpx.Response(200, json=[])
             if req.url.path == "/api/v3/series":
                 return httpx.Response(200, json=[show])
             if req.url.path == "/api/v3/series/lookup":
@@ -400,8 +443,10 @@ class AssistantTests(Harness):
         self.addAsyncCleanup(bot.bot.session.close)
         bot.bot.download = AsyncMock(return_value=io.BytesIO(b"voice message"))
         bot.display = AsyncMock()
-        with patch("mediabot.telegram.transcribe", AsyncMock(return_value=transcript)):
+        await bot.change_setting(Mock(), ops.actor(1), "voice:en")
+        with patch("mediabot.telegram.transcribe", AsyncMock(return_value=transcript)) as speech:
             await bot.process_voice(Mock(), ops.actor(1), "audio-file-id")
+        self.assertEqual(speech.await_args.args[0].language, "en")
         ai.complete.assert_awaited_once()
         payload = json.loads(ai.complete.await_args.args[0][-1]["content"])
         self.assertEqual(payload["название"], "Король Талосы")
@@ -437,6 +482,8 @@ class AssistantTests(Harness):
 
         def handler(req):
             self.assertEqual(req.method, "GET")
+            if req.url.path == "/Users":
+                return httpx.Response(200, json=[])
             if req.url.path == "/api/v3/movie":
                 return httpx.Response(200, json=[movie])
             if req.url.path == "/api/v3/movie/lookup":
@@ -454,6 +501,28 @@ class AssistantTests(Harness):
         self.assertIn("Radarr · фильм добавлен, файл пока не импортирован.", reply.text)
         self.assertIn("Jellyfin · фильм доступен в медиатеке.", reply.text)
         ai.complete.assert_awaited_once()
+
+    async def test_assistant_prompt_saved_and_reset_from_telegram(self):
+        ops = await self.ops(settings=replace(self.config, telegram="12345:mock-token"))
+        ai = Assistant(ops, await self.client(lambda req: self.fail("unexpected request")))
+        ai.complete = AsyncMock(return_value={"content": "Готово."})
+        bot = Telegram(ops, ai)
+        bot.display = AsyncMock()
+        self.addAsyncCleanup(bot.bot.session.close)
+        actor = ops.actor(1)
+        msg = Mock()
+        await bot.handle_callback(msg, actor, "s:edit:ai_prompt")
+        await bot.process_text(msg, actor, "Указывай год выпуска в ответах.")
+        await ai.ask(actor, "Как ведётся поиск?")
+        system = ai.complete.await_args.args[0][0]["content"]
+        self.assertIn("Указывай год выпуска в ответах.", system)
+        self.assertIn("подтверждения в Telegram", system)
+        await ai.ask(ops.actor(2), "Как ведётся поиск?")
+        self.assertNotIn("Указывай год выпуска", ai.complete.await_args.args[0][0]["content"])
+        await bot.handle_callback(msg, actor, "s:edit:ai_prompt")
+        await bot.process_text(msg, actor, "Сброс")
+        await ai.ask(actor, "Как ведётся поиск?")
+        self.assertNotIn("Указывай год выпуска", ai.complete.await_args.args[0][0]["content"])
 
     async def test_calling_grounding_safety_and_memory(self):
         sent = []

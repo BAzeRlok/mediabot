@@ -19,7 +19,8 @@ async def connect_wyoming(service, host, port):
         log.debug("wyoming_connection_failed service=%s host=%s port=%s error=%s",
                   service, host, port, type(exc).__name__)
         if host.casefold() in {"localhost", "127.0.0.1", "::1"}:
-            reason = "локальный адрес относится к контейнеру. Для сервиса на хосте проверьте host.docker.internal"
+            reason = ("проверьте опубликованный порт. В сети bridge укажите адрес Wyoming-сервиса "
+                      "или IP Docker-хоста")
         elif isinstance(exc, socket.gaierror):
             reason = "имя хоста не найдено"
         elif isinstance(exc, TimeoutError):
