@@ -1,6 +1,7 @@
 import re
 
 from .models import Preferences
+from .cloud_voice import priority as voice_priority
 from .telegram_ui import back, button, keys
 from .voiceovers import NAMES, voiceover_preferences
 
@@ -66,8 +67,8 @@ def value_label(field, prefs):
     return f"{val:g} ГиБ" if val else "без лимита"
 
 
-def screen(prefs, section, *, tts_configured=False, default_voice="", stt_configured=False, language="ru",
-           jellyfin_configured=False, admin=False):
+def screen(prefs, section, *, speech=None, active_voice="", language="ru",
+           jellyfin_configured=False, admin=False, upload_default=True):
     if section == "main":
         rows = [
             [button("Качество и размер", "s:video"), button("Озвучка", "s:audio")],
@@ -78,7 +79,7 @@ def screen(prefs, section, *, tts_configured=False, default_voice="", stt_config
         if jellyfin_configured:
             rows[-1].append(button("Профиль Jellyfin", "s:jellyfin"))
         if admin:
-            rows.append([button("Подтверждения", "s:confirmation")])
+            rows.append([button("Подтверждения", "s:confirmation"), button("Торренты", "s:torrents")])
         return "Настройки MediaBot", keys(rows + [[back()]])
     if section == "assistant":
         value = prefs.get("ai_prompt") or "Стандартный"
@@ -93,6 +94,13 @@ def screen(prefs, section, *, tts_configured=False, default_voice="", stt_config
                 "Остальные действия требуют явного подтверждения.")
         return text, keys([[button("Включить" if direct else "Выключить",
                                   "s:confirmation:" + ("enable" if direct else "disable"))],
+                           [button("‹ Настройки", "s:main")]])
+    if section == "torrents":
+        enabled = prefs.get("qb_upload", upload_default)
+        text = ("Прямое добавление торрентов · " + ("включено" if enabled else "выключено") +
+                "\n\nПришлите .torrent или magnet, выберите категорию qBittorrent и подтвердите отправку.")
+        return text, keys([[button("Выключить" if enabled else "Включить",
+                                  "s:torrents:" + ("disable" if enabled else "enable"))],
                            [button("‹ Настройки", "s:main")]])
     if section in {"video", "schedule", "favorites"}:
         names = {"video": "Качество и размер", "schedule": "Время уведомлений", "favorites": "Предпочтения рекомендаций"}
@@ -109,21 +117,34 @@ def screen(prefs, section, *, tts_configured=False, default_voice="", stt_config
         ] + [[button(OPTIONS["preferred_voiceovers"][0], "s:edit:preferred_voiceovers")],
              [button("Доступные озвучки", "s:audio:list")],
              [button("‹ Настройки", "s:main")]])
+    speech = speech or {}
+    stt, tts = speech.get("stt") or {}, speech.get("tts") or {}
     enabled = prefs.get("voice_reply", False)
     title = f"Голосовые ответы · {'включены' if enabled else 'выключены'}"
     rows = [[button("Выключить" if enabled else "Включить", "s:voice:toggle")]]
-    if tts_configured:
-        voice = prefs.get("tts_voice") or default_voice or "по умолчанию"
-        title += f"\nГолос · {voice[:72]}"
-        rows.append([button("Выбрать голос", "s:voice:list")])
+    if tts:
+        title += f"\nГолос · {(active_voice or 'по умолчанию')[:72]}"
+        if len(tts) == 1:
+            rows.append([button("Выбрать голос", "s:voice:list")])
+        else:
+            rows.extend([button(f"Голоса · {name}", f"s:voice:list-{backend}")] for backend, name in tts.items())
     else:
         title = "Синтез речи ещё не подключён"
         rows = []
-    if stt_configured:
+    if stt:
         selected = prefs.get("stt_language") or language
         title += "\nЯзык распознавания"
         rows.append([button(("✓ " if name == selected else "") + label, "s:voice:" + name)
                      for name, label in (("ru", "Русский"), ("en", "English"))])
+    for mode, configured, label in (("stt", stt, "Распознавание"), ("tts", tts, "Синтез")):
+        order = voice_priority(configured, prefs.get(mode + "_priority"))
+        if order:
+            title += "\n" + label + " · " + " → ".join(configured[backend] for backend in order)
+        if len(order) == 2:
+            rows.append([button(("✓ " if backend == order[0] else "") + f"{label} · {name}",
+                                f"s:voice:{mode}-{backend}") for backend, name in configured.items()])
+    if len(stt) == 2 or len(tts) == 2:
+        title += "\nПри сбое используется следующий источник."
     return title, keys(rows + [[button("‹ Настройки", "s:main")]])
 
 

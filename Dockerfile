@@ -15,3 +15,6 @@ STOPSIGNAL SIGTERM
 HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 CMD ["python", "-m", "mediabot.health"]
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["python", "-m", "mediabot"]
+ARG MEDIABOT_VERSION=dev
+LABEL org.opencontainers.image.version=${MEDIABOT_VERSION} \
+      org.opencontainers.image.source="https://github.com/BAzeRlok/mediabot"

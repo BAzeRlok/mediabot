@@ -1,5 +1,8 @@
+import asyncio
 import re
+import socket
 import time
+from ipaddress import ip_address
 from urllib.parse import parse_qs, urlsplit
 
 from .clients.http import ServiceError
@@ -19,34 +22,71 @@ class RateLimit:
         return tokens >= 1
 
 
-def magnet_link(raw, allowed):
+def magnet_link(raw):
     try:
         split = urlsplit(raw)
         query = parse_qs(split.query, max_num_fields=40)
         tokens = query.get("xt", [])
         if (len(raw) > 3500 or split.scheme != "magnet" or split.netloc or split.path or split.fragment
                 or any(c.isspace() or ord(c) < 32 for c in raw)
-                or set(query) - {"xt", "dn", "tr", "xl"}
+                or set(query) - {"xt", "dn", "tr", "xl", "ws"}
                 or not tokens or not all(re.fullmatch(r"urn:(?:btih:(?:[a-f0-9]{40}|[a-z2-7]{32})|btmh:1220[a-f0-9]{64})", t,
                                                        re.I) for t in tokens)):
             raise ValueError
-        validate_sources(query.get("tr", []), allowed)
+        hosts = source_hosts(query.get("tr", []), query.get("ws", []))
     except ValueError:
         raise ServiceError("qBittorrent", "ссылка magnet или её источники не разрешены") from None
-    return raw
+    return hosts
 
 
-def validate_sources(sources, allowed):
-    if not sources or len(sources) > 40:
+def public_address(address):
+    ip = ip_address(address)
+    return ip.is_global and not ip.is_multicast and not ip.is_reserved
+
+
+def source_hosts(trackers, seeds):
+    if len(trackers) + len(seeds) > 40:
         raise ValueError
-    for value in sources:
-        parsed = urlsplit(value)
-        if (parsed.scheme not in {"udp", "https", "http"} or parsed.hostname not in allowed
-                or parsed.username or parsed.password or any(ord(c) < 33 for c in value)):
-            raise ValueError
+    hosts = set()
+    for sources, schemes in ((trackers, {"udp", "https", "http"}), (seeds, {"https", "http"})):
+        for value in sources:
+            parsed = urlsplit(value)
+            host = (parsed.hostname or "").rstrip(".")
+            if (parsed.scheme not in schemes or not host or parsed.username is not None
+                    or parsed.port == 0 or parsed.fragment or "\\" in value
+                    or any(ord(c) < 33 for c in value)):
+                raise ValueError
+            try:
+                address = ip_address(host)
+            except ValueError:
+                domain = host.encode("idna").decode("ascii").lower()
+                if not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}", domain):
+                    raise ValueError
+                hosts.add(domain)
+            else:
+                if not public_address(address):
+                    raise ValueError
+    return tuple(sorted(hosts))
 
 
-def torrent_file(data, allowed):
+async def check_source_addresses(hosts):
+    loop = asyncio.get_running_loop()
+    try:
+        async with asyncio.timeout(6):
+            replies = await asyncio.gather(*(loop.getaddrinfo(host + ".", None, type=socket.SOCK_STREAM)
+                                             for host in hosts), return_exceptions=True)
+    except TimeoutError:
+        raise ServiceError("qBittorrent", "истекло время проверки адресов трекеров или веб-источников") from None
+    for result in replies:
+        if isinstance(result, OSError):
+            raise ServiceError("qBittorrent", "не удалось определить адрес трекера или веб-источника")
+        if isinstance(result, BaseException):
+            raise result
+        if not result or any(not public_address(row[4][0]) for row in result):
+            raise ServiceError("qBittorrent", "трекер или веб-источник указывает на непубличный адрес")
+
+
+def torrent_file(data):
     position, nodes = 0, 0
 
     def parse(depth=0):
@@ -109,10 +149,13 @@ def torrent_file(data, allowed):
         trackers = [item for level in torrent.get(b"announce-list", []) for item in level]
         if torrent.get(b"announce"):
             trackers.append(torrent[b"announce"])
-        for key in (b"url-list", b"httpseeds", b"nodes"):
-            if torrent.get(key):
-                raise ValueError
-        validate_sources([item.decode() for item in trackers], allowed)
-        return name.decode(errors="replace")[:110]
+        if torrent.get(b"nodes"):
+            raise ValueError
+        seeds = []
+        for key in (b"url-list", b"httpseeds"):
+            value = torrent.get(key, [])
+            seeds.extend([value] if isinstance(value, bytes) else value)
+        hosts = source_hosts([item.decode() for item in trackers], [item.decode() for item in seeds])
+        return name.decode(errors="replace")[:110], hosts
     except (ValueError, KeyError, AttributeError, TypeError, UnicodeError):
         raise ServiceError("qBittorrent", "файл .torrent или его источники не разрешены") from None

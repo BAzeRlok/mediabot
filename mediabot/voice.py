@@ -74,13 +74,18 @@ async def ffmpeg(data, input_args, output_args):
                 await proc.wait()
 
 
+async def speech_pcm(ogg):
+    return await ffmpeg(ogg, ("-f", "ogg"), ("-t", str(MAX_SECONDS), "-f", "s16le", "-ac", "1",
+                                            "-ar", str(FORMAT["rate"])))
+
+
 async def transcribe(settings, ogg):
     if not settings.stt_host:
         raise ServiceError("Whisper", "распознавание не настроено")
     if len(ogg) > MAX_AUDIO:
         raise ServiceError("Whisper", "голосовое сообщение слишком большое")
     try:
-        pcm = await ffmpeg(ogg, ("-f", "ogg"), ("-t", str(MAX_SECONDS), "-f", "s16le", "-ac", "1", "-ar", "16000"))
+        pcm = await speech_pcm(ogg)
         async with asyncio.timeout(75):
             reader, writer = await connect_wyoming("Whisper", settings.stt_host, settings.stt_port)
             try:

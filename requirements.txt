@@ -1,5 +1,6 @@
 aiogram==3.26.0
 aiosqlite==0.22.1
 httpx==0.28.1
+google-auth[requests]==2.63.3
 pydantic==2.12.5
 python-dotenv==1.2.2

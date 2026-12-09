@@ -19,6 +19,7 @@ from .clients.qb import QBittorrent
 from .db import ACQUISITION_OPERATIONS
 from .guided_jobs import GuidedJobs
 from .recommendations import rank
+from .security import check_source_addresses
 from .series import catalog_titles, episode_statistics, localized_series_id, matching_series, season_statistics, series_label
 from .views import arr_view, compact, jelly_view, qb_view
 from .voice import voice_status
@@ -604,11 +605,25 @@ class Operations:
         return await self.propose(actor, "playback", args.model_dump(),
                                   f"{title[args.command]} · Jellyfin «{session.get('DeviceName', 'клиент')}»")
 
-    async def prepare_upload(self, actor, payload, title):
-        if not self.c.qb_upload:
-            raise ServiceError("qBittorrent", "прямое добавление отключено настройкой QB_ALLOW_UPLOAD")
-        token = self.store(actor, "upload", payload)
-        return await self.propose(actor, "upload", {"token": token}, f"Добавить торрент «{title}» в qBittorrent")
+    async def upload_allowed(self, actor):
+        if not (actor.telegram and actor.admin):
+            return False
+        prefs = await self.db.preferences(actor.key)
+        return prefs.get("qb_upload", self.c.qb_upload) is True
+
+    async def upload_categories(self, actor):
+        if not await self.upload_allowed(actor):
+            raise ServiceError("qBittorrent", "передача торрентов доступна администратору и включается в настройках")
+        return await self.qb.categories()
+
+    async def prepare_upload(self, actor, draft, category):
+        if category not in await self.upload_categories(actor):
+            raise ServiceError("qBittorrent", "категория больше недоступна")
+        payload, title, hosts = self.resolve(actor, "upload-draft", draft)
+        self.refs.pop(draft)
+        token = self.store(actor, "upload", (payload, category, hosts))
+        return await self.propose(actor, "upload", {"token": token},
+                                  f"Добавить торрент «{title}» в qBittorrent\nКатегория · {category}")
 
     async def approve(self, actor, token, second=False, message_id=None):
         if not (actor.telegram and actor.admin):
@@ -679,13 +694,12 @@ class Operations:
                 await self.arr[args["source"]].write("POST", "release",
                                                       json={"indexerId": args["indexer"], "guid": args["guid"]})
         elif name == "upload":
-            if not self.c.qb_upload:
-                raise ServiceError("qBittorrent", "прямое добавление отключено")
-            payload = self.resolve(actor, "upload", args["token"])
-            if "magnet" in payload:
-                await self.qb.add(magnet=payload["magnet"])
-            else:
-                await self.qb.add(data=payload["data"])
+            payload, category, hosts = self.resolve(actor, "upload", args["token"])
+            if category not in await self.upload_categories(actor):
+                raise ServiceError("qBittorrent", "категория больше недоступна")
+            await check_source_addresses(hosts)
+            await self.qb.add(**payload, category=category)
+            return f"Торрент отправлен в qBittorrent · {category}."
         elif name == "torrent_action":
             p = m.TorrentAction.model_validate(args)
             field = {"delete": {"deleteFiles": str(p.delete_files).lower()},

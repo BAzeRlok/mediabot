@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import io
 import json
 import os
@@ -6,10 +7,12 @@ import shutil
 import tempfile
 import time
 import unittest
+import wave
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import parse_qs
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
@@ -19,12 +22,13 @@ from mediabot import models as m
 from mediabot.assistant import Assistant, Redactor, Reply
 from mediabot.clients.http import API, ServiceError
 from mediabot.clients.prowlarr import filter_releases
+from mediabot.cloud_voice import CloudVoice, speech_request
 from mediabot.config import Endpoint, Settings, WyomingConfigError
 from mediabot.db import Database
 from mediabot.health import healthy
 from mediabot.notifications import Notifications, quiet
 from mediabot.operations import Actor, Operations
-from mediabot.security import RateLimit, magnet_link, torrent_file
+from mediabot.security import RateLimit, check_source_addresses, magnet_link, torrent_file
 from mediabot.telegram import Telegram
 from mediabot.telegram_ui import disk_overview, disk_size, history_preview, render
 from mediabot.tracking import update_tracking
@@ -435,7 +439,7 @@ class AssistantTests(Harness):
             return httpx.Response(200, json={"Items": [{"ParentIndexNumber": 1, "IndexNumber": 1}]})
 
         settings = replace(self.config, telegram="12345:mock-token", sonarr=Endpoint("http://sonarr"),
-                           jellyfin=Endpoint("http://jellyfin"))
+                           jellyfin=Endpoint("http://jellyfin"), stt_host="whisper")
         ops = await self.ops(handler, settings)
         ai = Assistant(ops, await self.client(handler))
         ai.complete = AsyncMock(return_value={"content": '{"titles":["Tulsa King","Король Талсы"]}'})
@@ -868,6 +872,183 @@ class VoiceTests(Harness):
             self.assertEqual(spoken[-1][1]["voice"], {"name": "aidar"})
             self.assertEqual(message.answer_voice.await_count, 2)
 
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg required")
+    async def test_deepseek_speech_formats_and_russian_fallback(self):
+        source = io.BytesIO()
+        with wave.open(source, "wb") as wav:
+            wav.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+            wav.writeframes(b"\x00\x00" * 4800)
+        requests = []
+
+        def handler(req):
+            requests.append(req.url.path)
+            self.assertEqual(req.headers["Authorization"], "Bearer audio-key")
+            if req.url.path.endswith("/asr"):
+                self.assertIn(b'name="file"; filename="message.ogg"', req.content)
+                self.assertIn(b"OggS", req.content)
+                return httpx.Response(200, json={"text": " Голос. "})
+            self.assertEqual(json.loads(req.content), {"text": "Voice.", "voice_id": "tide", "format": "wav"})
+            return httpx.Response(200, content=source.getvalue())
+
+        settings = replace(self.config, stt_api_provider="deepseek", tts_api_provider="deepseek",
+                           deepseek_audio_key="audio-key")
+        cloud = CloudVoice(await self.client(handler), settings)
+        self.assertEqual(await cloud.transcribe(b"OggS", "ru"), "Голос.")
+        self.assertTrue((await cloud.synthesize("Voice.", "tide")).startswith(b"OggS"))
+        audio = await speech_request({"api": "DeepSeek", "local": "Wyoming"}, None,
+                                     AsyncMock(return_value=b"OggS from Wyoming"),
+                                     lambda: cloud.synthesize("Русский текст.", None))
+        self.assertEqual(audio, b"OggS from Wyoming")
+        self.assertEqual(requests, ["/v1/tools/asr", "/v1/tools/tts"])
+
+    async def test_google_speech_splits_long_audio_and_uses_google_voices(self):
+        sizes = []
+
+        def handler(req):
+            self.assertEqual(req.headers["Authorization"], "Bearer google-token")
+            if req.url.path.endswith(":recognize"):
+                request = json.loads(req.content)
+                self.assertEqual(request["config"]["languageCodes"], ["en-US"])
+                self.assertEqual(request["config"]["explicitDecodingConfig"]["encoding"], "LINEAR16")
+                sizes.append(len(base64.b64decode(request["content"])))
+                return httpx.Response(200, json={"results": [{"alternatives": [{"transcript": str(len(sizes))}]}]})
+            if req.url.path.endswith("voices"):
+                self.assertEqual(req.url.params["languageCode"], "ru-RU")
+                return httpx.Response(200, json={"voices": [{"name": "ru-RU-voice"}]})
+            request = json.loads(req.content)
+            self.assertEqual(request["voice"], {"name": "ru-RU-voice", "languageCode": "ru-RU"})
+            self.assertEqual(request["audioConfig"]["audioEncoding"], "OGG_OPUS")
+            return httpx.Response(200, json={"audioContent": base64.b64encode(b"OggS test").decode()})
+
+        cloud = CloudVoice(await self.client(handler),
+                           replace(self.config, stt_api_provider="google", tts_api_provider="google"))
+        cloud.google_headers = AsyncMock(return_value=({"Authorization": "Bearer google-token"}, "media-project"))
+        with patch("mediabot.cloud_voice.speech_pcm", AsyncMock(return_value=b"\0" * (32000 * 61))):
+            self.assertEqual(await cloud.transcribe(b"OggS input", "en"), "1 2")
+        self.assertEqual(sizes, [32000 * 55, 32000 * 6])
+        self.assertEqual(await cloud.voices("ru"), {"ru-RU-voice": "ru-RU-voice"})
+        self.assertEqual(await cloud.synthesize("Проверка.", "ru-RU-voice"), b"OggS test")
+
+    async def test_telegram_voice_priorities_and_local_fallback(self):
+        config = replace(self.config, telegram="12345:mock-token", stt_host="whisper", tts_host="silero",
+                         stt_api_provider="deepseek", tts_api_provider="google")
+        ops = await self.ops(settings=config)
+        bot = Telegram(ops, SimpleNamespace(ask=AsyncMock(return_value=Reply("Тест."))))
+        self.addAsyncCleanup(bot.bot.session.close)
+        actor = ops.actor(1)
+        msg = SimpleNamespace(answer_voice=AsyncMock())
+        bot.display = AsyncMock()
+        bot.process_text = AsyncMock()
+        bot.bot.download = AsyncMock(return_value=io.BytesIO(b"OggS"))
+        bot.cloud_voice.transcribe = AsyncMock(return_value="Внешний STT")
+        bot.cloud_voice.synthesize = AsyncMock(return_value=b"OggS api")
+        local_stt = AsyncMock(return_value="Локальный STT")
+        local_tts = AsyncMock(return_value=b"OggS local")
+        with patch("mediabot.telegram.transcribe", local_stt), patch("mediabot.telegram.synthesize", local_tts):
+            await bot.process_voice(msg, actor, "file")
+            bot.cloud_voice.transcribe.assert_awaited_once()
+            local_stt.assert_not_awaited()
+            await bot.handle_callback(msg, actor, "s:voice:stt-local")
+            await bot.process_voice(msg, actor, "file")
+            self.assertEqual(bot.process_text.await_args.args[2], "Локальный STT")
+            await bot.handle_callback(msg, actor, "s:voice:toggle")
+            await bot.ask_text(msg, actor, "Тест", voice=True)
+            bot.cloud_voice.synthesize.assert_awaited_once()
+            local_tts.assert_not_awaited()
+            await bot.handle_callback(msg, actor, "s:voice:tts-local")
+            await bot.ask_text(msg, actor, "Тест", voice=True)
+            local_tts.assert_awaited_once()
+            await bot.handle_callback(msg, actor, "s:voice:tts-api")
+            bot.cloud_voice.synthesize.side_effect = ServiceError("Google Cloud", "тайм-аут")
+            await bot.ask_text(msg, actor, "Тест", voice=True)
+            self.assertEqual(local_tts.await_count, 2)
+            self.assertEqual(msg.answer_voice.await_args.args[0].data, b"OggS local")
+
+    async def test_cloud_tts_without_stt_can_read_text_answers(self):
+        config = replace(self.config, telegram="12345:mock-token", tts_api_provider="google")
+        ops = await self.ops(settings=config)
+        bot = Telegram(ops, SimpleNamespace(ask=AsyncMock(return_value=Reply("Тест."))))
+        self.addAsyncCleanup(bot.bot.session.close)
+        actor = ops.actor(1)
+        msg = SimpleNamespace(answer_voice=AsyncMock())
+        bot.display = AsyncMock()
+        bot.cloud_voice.synthesize = AsyncMock(return_value=b"OggS api")
+        await bot.handle_callback(msg, actor, "s:voice:toggle")
+        await bot.ask_text(msg, actor, "Тест")
+        bot.cloud_voice.synthesize.assert_awaited_once_with("Тест.", None)
+        self.assertEqual(msg.answer_voice.await_args.args[0].data, b"OggS api")
+
+
+class DirectUploadTests(Harness):
+    async def setup_qb(self):
+        writes = []
+
+        def handler(req):
+            if req.url.path.endswith("/auth/login"):
+                return httpx.Response(200, text="Ok.", headers={"Set-Cookie": "SID=test; Path=/"})
+            self.assertEqual(req.headers.get("cookie"), "SID=test")
+            if req.url.path.endswith("/categories"):
+                return httpx.Response(200, json={"sonarr": {"name": "sonarr"}, "radarr": {"name": "radarr"},
+                                                 "manual": {"name": "manual"}})
+            self.assertTrue(req.url.path.endswith("/add"))
+            writes.append(req)
+            return httpx.Response(200, text="Ok.")
+
+        config = replace(self.config, telegram="12345:mock-token", qb_url="http://qb", qb_username="user",
+                         qb_password="pass")
+        ops = await self.ops(handler, config)
+        bot = Telegram(ops, Assistant(ops, await self.client(handler)))
+        bot.display = AsyncMock()
+        self.addAsyncCleanup(bot.bot.session.close)
+        return ops, bot, writes
+
+    async def test_magnet_and_file_use_the_chosen_category(self):
+        ops, bot, writes = await self.setup_qb()
+        actor = ops.actor(1)
+        msg = SimpleNamespace(message_id=55)
+        magnet = "magnet:?xt=urn:btih:" + "a" * 40
+        await bot.process_text(msg, actor, magnet)
+        self.assertEqual(writes, [])
+        buttons = {row[0].text: row[0].callback_data for row in bot.display.await_args.args[2].inline_keyboard}
+        await bot.handle_callback(msg, actor, buttons["sonarr"])
+        self.assertIn("Категория · sonarr", bot.display.await_args.args[1])
+        self.assertEqual(writes, [])
+        confirm = bot.display.await_args.args[2].inline_keyboard[0][0].callback_data
+        await bot.handle_callback(msg, actor, confirm)
+        self.assertEqual(parse_qs(writes[0].content.decode()), {"category": ["sonarr"], "urls": [magnet]})
+        torrent = b"d4:infod4:name5:a.mkvee"
+        bot.bot.download = AsyncMock(return_value=io.BytesIO(torrent))
+        await bot.process_document(msg, actor, "file")
+        buttons = {row[0].text: row[0].callback_data for row in bot.display.await_args.args[2].inline_keyboard}
+        await bot.handle_callback(msg, actor, buttons["radarr"])
+        confirm = bot.display.await_args.args[2].inline_keyboard[0][0].callback_data
+        await bot.handle_callback(msg, actor, confirm)
+        self.assertIn(b'name="category"\r\n\r\nradarr', writes[1].content)
+        self.assertIn(torrent, writes[1].content)
+
+    async def test_upload_toggle_is_admin_only_and_applies_to_pending_confirmation(self):
+        ops, bot, writes = await self.setup_qb()
+        actor = ops.actor(1)
+        msg = SimpleNamespace(message_id=55)
+        link = "magnet:?xt=urn:btih:" + "a" * 40
+        await bot.process_text(msg, actor, link)
+        await bot.handle_callback(msg, actor, bot.display.await_args.args[2].inline_keyboard[0][0].callback_data)
+        confirm = bot.display.await_args.args[2].inline_keyboard[0][0].callback_data
+        with self.assertRaises(ServiceError):
+            await bot.handle_callback(msg, ops.actor(2), "s:torrents:disable")
+        await bot.handle_callback(msg, actor, "s:torrents:disable")
+        with self.assertRaises(ServiceError):
+            await bot.handle_callback(msg, actor, confirm)
+        self.assertEqual(writes, [])
+        await bot.handle_callback(msg, actor, "s:torrents:enable")
+        self.assertTrue(await ops.upload_allowed(actor))
+
+    async def test_private_dns_result_is_rejected(self):
+        loop = asyncio.get_running_loop()
+        with patch.object(loop, "getaddrinfo", AsyncMock(return_value=[(2, 1, 6, "", ("127.0.0.1", 0))])):
+            with self.assertRaisesRegex(ServiceError, "непубличный"):
+                await check_source_addresses(("tracker.example",))
+
 
 class Utilities(unittest.TestCase):
     def test_healthcheck_requires_a_fresh_heartbeat(self):
@@ -909,16 +1090,17 @@ class Utilities(unittest.TestCase):
 
     def test_magnet_and_path_traversal(self):
         link = "magnet:?xt=urn:btih:" + "a" * 40 + "&tr=udp%3A%2F%2Ftracker.example%3A1234"
-        allowed = {"tracker.example"}
-        self.assertEqual(magnet_link(link, allowed), link)
+        self.assertEqual(magnet_link(link), ("tracker.example",))
+        self.assertEqual(magnet_link(link.split("&")[0]), ())
+        self.assertEqual(magnet_link(link + "&ws=https://mirror.example/item"), ("mirror.example", "tracker.example"))
         for value in (link + "&ws=https://invalid", link.replace("tracker.example", "127.0.0.1")):
             with self.assertRaises(ServiceError):
-                magnet_link(value, allowed)
+                magnet_link(value)
         uri = b"https://tracker.example/a"
         data = b"d8:announce" + str(len(uri)).encode() + b":" + uri + b"4:infod4:name5:a.mkvee"
-        self.assertEqual(torrent_file(data, allowed), "a.mkv")
+        self.assertEqual(torrent_file(data), ("a.mkv", ("tracker.example",)))
         with self.assertRaises(ServiceError):
-            torrent_file(data.replace(b"5:a.mkv", b"6:../bad"), allowed)
+            torrent_file(data.replace(b"5:a.mkv", b"6:../bad"))
 
     def test_rate_limit_and_quiet_hours(self):
         limit = RateLimit()

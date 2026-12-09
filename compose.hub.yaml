@@ -31,8 +31,14 @@ services:
 
       WYOMING_STT_HOST: "" # Например, 127.0.0.1:10300.
       WYOMING_TTS_HOST: "" # Например, 127.0.0.1:10202.
+      STT_API_PROVIDER: "" # deepseek, google или пусто для Wyoming.
+      TTS_API_PROVIDER: "" # deepseek, google или пусто для Wyoming.
+      # DEEPSEEK_AUDIO_API_KEY: ""
+      # GOOGLE_CLOUD_PROJECT: ""
+      # GOOGLE_APPLICATION_CREDENTIALS: "/run/secrets/google-credentials.json"
     volumes:
       - mediabot-data:/data
+      # - ./google-credentials.json:/run/secrets/google-credentials.json:ro
 
 volumes:
   mediabot-data:

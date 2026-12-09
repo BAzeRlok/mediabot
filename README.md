@@ -4,7 +4,7 @@
 
 ## Установка через Docker Compose
 
-Готовый образ `bazerlok/mediabot:latest` доступен для `linux/amd64`. Для установки на Linux достаточно Docker Engine с плагином Docker Compose и одного файла `compose.yaml`. [Образ MediaBot на Docker Hub](https://hub.docker.com/r/bazerlok/mediabot/tags)
+Готовый образ `bazerlok/mediabot:latest` доступен для `linux/amd64`. Текущая версия — **1.1.0**. Для установки на Linux достаточно Docker Engine с плагином Docker Compose и одного файла `compose.yaml`. Для закрепления версии укажите `bazerlok/mediabot:1.1.0` в поле `image`. [Образ MediaBot на Docker Hub](https://hub.docker.com/r/bazerlok/mediabot/tags)
 
 Скачайте [compose.hub.yaml](compose.hub.yaml) в каталог развёртывания под именем `compose.yaml`.
 
@@ -143,7 +143,11 @@ MediaBot распознаёт полный сезон по обозначени�
 
 ### Прямое добавление в qBittorrent
 
-`QB_ALLOW_UPLOAD` включает приём файла `.torrent` или ссылки magnet от администратора прямо в Telegram. Значение по умолчанию — `false`. При включении нужен `QB_ALLOWED_TRACKER_HOSTS` со списком точных имён трекеров через запятую, например `tracker.example.org,tracker2.example.org`. Бот проверяет, что указан хотя бы один трекер и все заявленные трекеры входят в список. Допускаются UDP, HTTPS и HTTP. Для `.torrent` также проверяются пути файлов. После отдельного подтверждения бот отправляет торрент напрямую в qBittorrent. Обычный поиск релизов в Sonarr, Radarr и Prowlarr работает независимо от этих двух параметров.
+Пришлите боту `.torrent` до 1 МБ или magnet до 3500 символов. Администратор увидит категории, которые уже созданы в qBittorrent, например `radarr`, `sonarr` или `manual`. Выберите категорию и подтвердите отправку. Бот передаёт категорию при добавлении, а папку загрузки определяют настройки qBittorrent. Автоматический импорт зависит от категории и от того, может ли Sonarr или Radarr сопоставить раздачу с записью.
+
+Приём включён по умолчанию. `QB_ALLOW_UPLOAD` задаёт начальное значение контейнера, а «Настройки → Торренты» позволяет администратору переопределить его для своего Telegram ID. Обычный поиск через Sonarr, Radarr и Prowlarr работает независимо от этой настройки.
+
+Бот принимает ссылки без трекера, публичные HTTP/HTTPS/UDP-трекеры и публичные HTTP/HTTPS-веб-источники. Домены проверяются перед отправкой. Непубличные адреса, неподдерживаемые параметры источника и небезопасные пути файлов отклоняются. Личные трекеры с публичным адресом можно использовать. Для раздачи без трекера поиск пиров зависит от DHT и настроек клиента. [Добавление торрентов через API qBittorrent](https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#add-new-torrent)
 
 ### Дополнительные параметры контейнера
 
@@ -169,12 +173,28 @@ Whisper и синтез речи используют протокол Wyoming. 
 
 Голос принимается в OGG/Opus до 90 секунд и 3 МиБ. FFmpeg конвертирует звук в PCM 16 кГц, mono. В «Настройки → Голос» выберите язык распознавания «Русский» или «English» и включите голосовые ответы при необходимости. «Выбрать голос» показывает модели, установленные на сервере синтеза.
 
-### Варианты облачного голоса
+### Облачный голос
 
-Для будущей интеграции провайдеров распознавания и синтеза можно выбирать независимо. Wyoming подходит как локальный вариант по умолчанию. При явном выборе облачного распознавания провайдер получает аудио, а при облачном синтезе — текст ответа.
+Задайте `STT_API_PROVIDER` для распознавания и `TTS_API_PROVIDER` для синтеза. Можно использовать разные провайдеры. Пустое поле оставляет соответствующее действие на Wyoming. Если оба источника подключены, первым по умолчанию используется внешний API. В «Настройки → Голос» можно отдельно изменить приоритет распознавания и синтеза. При сбое используется следующий подключённый источник. Синтез можно включить отдельно. При выключенном распознавании бот озвучивает ответы ассистента на текстовые сообщения. При обращении к облачному STT передаётся аудио, а при обращении к облачному TTS — текст ответа.
 
-- Google Cloud Speech-to-Text V2 может распознать OGG/Opus. Синхронный API ограничен 60 секундами и 10 МБ, поэтому более длинные сообщения требуют локального разбиения или другого режима. Cloud Text-to-Speech поддерживает русские голоса и может вернуть OGG/Opus. Для контейнера понадобится настроенная авторизация Google Cloud через ADC. [Распознавание и лимиты](https://docs.cloud.google.com/speech-to-text/docs/quotas) · [Синтез речи](https://docs.cloud.google.com/text-to-speech/docs/reference/rest/v1/text/synthesize) · [Голоса](https://docs.cloud.google.com/text-to-speech/docs/list-voices-and-types)
-- DeepSeek ASR принимает OGG/Opus и распознаёт русский и английский с автоматическим определением языка. DeepSeek TTS подходит для английского. В опубликованном перечне языков TTS русского нет. Синхронный TTS возвращает WAV или PCM, которые можно преобразовать в OGG/Opus для Telegram. [DeepSeek ASR](https://api-docs.deepseek.com/guides/asr/) · [DeepSeek TTS](https://api-docs.deepseek.com/guides/tts/)
+| Провайдер | Настройки контейнера |
+|---|---|
+| `deepseek` | `DEEPSEEK_AUDIO_API_KEY`. Если поле пустое, бот использует `OPENAI_API_KEY` только при подключении чата непосредственно к `api.deepseek.com`. `DEEPSEEK_TTS_VOICE` принимает `stella` или `tide`. |
+| `google` | `GOOGLE_CLOUD_PROJECT` и Google Application Default Credentials. Для файловых учётных данных установите `GOOGLE_APPLICATION_CREDENTIALS` и подключите файл в контейнер в режиме чтения. Проект должен иметь доступ к выбранному Speech API. `GOOGLE_TTS_VOICE` задаёт голос, например `ru-RU-Chirp3-HD-Aoede`. |
+
+DeepSeek ASR принимает OGG/Opus и автоматически определяет русский или английский. Русский синтез доступен в Google Cloud или локальном Wyoming. Для русского текста MediaBot пропускает DeepSeek TTS и использует Wyoming, если он настроен. Google STT использует выбранный язык и делит сообщения длиннее 55 секунд на части. Голос синтеза можно выбирать отдельно для локального и внешнего источников. [DeepSeek ASR](https://api-docs.deepseek.com/guides/asr/) · [DeepSeek TTS](https://api-docs.deepseek.com/guides/tts/) · [Лимиты Google STT](https://docs.cloud.google.com/speech-to-text/docs/quotas) · [Голоса Google](https://docs.cloud.google.com/text-to-speech/docs/list-voices-and-types)
+
+## Выпуск образа
+
+`latest` — тег, который при выпуске нужно назначить тому же образу, что и номер версии. Например, для версии `1.1.0` соберите образ один раз и отправьте оба тега. Номер для следующего выпуска задаётся в команде сборки и сохраняется в метаданных образа. [Теги Docker Hub](https://docs.docker.com/docker-hub/repos/manage/hub-images/tags/)
+
+```bash
+version=1.1.0 # Замените на новый номер выпуска.
+docker build --build-arg MEDIABOT_VERSION="$version" -t "bazerlok/mediabot:$version" .
+docker push "bazerlok/mediabot:$version"
+docker tag "bazerlok/mediabot:$version" bazerlok/mediabot:latest
+docker push bazerlok/mediabot:latest
+```
 
 ## Portainer
 

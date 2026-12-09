@@ -16,6 +16,7 @@ from .acquisition import (DOWNLOAD_REPLY, YEAR_REPLY, ReleaseDetail, Request, re
                           same_title, season_selection)
 from .availability import is_availability_question
 from .clients.http import ServiceError
+from .cloud_voice import CloudVoice, priority as voice_priority, sources as voice_sources, speech_request, voice_key
 from .discovery import (EARLIEST_PREMIERE, PROVIDERS, DiscoveryRequest, PremiereResults, discovery_request,
                         premiere_countries, premiere_keys, premiere_poster, recent_premieres)
 from .notifications import CATEGORIES, LABELS
@@ -137,6 +138,7 @@ class Guard(BaseMiddleware):
 class Telegram:
     def __init__(self, ops, assistant):
         self.ops, self.ai = ops, assistant
+        self.cloud_voice = CloudVoice(ops.jelly.http, ops.c)
         self.bot = Bot(ops.c.telegram)
         self.dp = Dispatcher()
         self.rate = RateLimit()
@@ -919,7 +921,12 @@ class Telegram:
         if action == "voice-models":
             return await self.voice_models(msg, actor, *value)
         if action == "voice-model":
-            await self.ops.db.update_preferences(actor.key, m.Preferences(tts_voice=value).model_dump(exclude_unset=True))
+            backend, voice = value
+            if backend not in voice_sources(self.ops.c, "tts"):
+                return await self.settings(msg, actor, "voice")
+            key = voice_key(self.ops.c, backend)
+            settings = m.Preferences.model_validate({key: voice})
+            await self.ops.db.update_preferences(actor.key, settings.model_dump(exclude_unset=True))
             return await self.settings(msg, actor, "voice")
         if action == "jelly-profiles":
             return await self.jelly_profiles(msg, actor, page=value)
@@ -928,6 +935,12 @@ class Telegram:
                 return await self.jelly_profiles(msg, actor, notice="Профиль больше недоступен.")
             await self.ops.db.update_preferences(actor.key, {"jellyfin_user": value})
             return await self.jelly_profiles(msg, actor)
+        if action == "upload-categories":
+            draft, offset = value
+            return await self.upload_categories(msg, actor, draft, offset)
+        if action == "upload-category":
+            draft, category = value
+            return await self.confirmation(msg, await self.ops.prepare_upload(actor, draft, category))
         if action == "poster":
             item = m.Library(mode="detail", target=value).target
             data = await self.ops.jelly.poster(item)
@@ -1018,10 +1031,14 @@ class Telegram:
 
     async def settings(self, msg, actor, section):
         prefs = await self.ops.db.preferences(actor.key)
-        title, markup = settings_screen(prefs, section, tts_configured=bool(self.ops.c.tts_host),
-                                        default_voice=self.ops.c.tts_voice, stt_configured=bool(self.ops.c.stt_host),
+        speech = {mode: voice_sources(self.ops.c, mode) for mode in ("stt", "tts")}
+        order = voice_priority(speech["tts"], prefs.get("tts_priority"))
+        backend = order[0] if order else "local"
+        default = self.cloud_voice.default_voice() if backend == "api" else self.ops.c.tts_voice
+        active = prefs.get(voice_key(self.ops.c, backend)) or default
+        title, markup = settings_screen(prefs, section, speech=speech, active_voice=active,
                                         language=self.ops.c.language, jellyfin_configured=bool(self.ops.c.jellyfin.url),
-                                        admin=actor.admin)
+                                        admin=actor.admin, upload_default=self.ops.c.qb_upload)
         return await self.display(msg, title, markup)
 
     async def jelly_profiles(self, msg, actor, *, page=0, notice=""):
@@ -1045,33 +1062,41 @@ class Telegram:
         rows.extend((nav, [button("‹ Настройки", "s:main")]))
         return await self.display(msg, "Профиль Jellyfin" + ("\n\n" + notice if notice else ""), keys(rows))
 
-    async def voice_models(self, msg, actor, models=None, page=0):
-        if not self.ops.c.tts_host:
+    async def voice_models(self, msg, actor, backend=None, models=None, page=0):
+        configured = voice_sources(self.ops.c, "tts")
+        prefs = await self.ops.db.preferences(actor.key)
+        if backend is None:
+            backend = next(iter(voice_priority(configured, prefs.get("tts_priority"))), None)
+        if backend not in configured:
             return await self.settings(msg, actor, "voice")
         notice = ""
         if models is None:
             try:
-                models = tuple((await available_voices(self.ops.c)).items())
+                language = prefs.get("stt_language") or self.ops.c.language
+                voices = await (self.cloud_voice.voices(language) if backend == "api" else available_voices(self.ops.c))
+                models = tuple(voices.items())
             except ServiceError:
                 models = ()
                 notice = "Список голосов сейчас недоступен."
             if not models and not notice:
                 notice = "Сервер синтеза не сообщил установленные голоса."
-        selected = (await self.ops.db.preferences(actor.key)).get("tts_voice")
-        default = "По умолчанию" + (f" · {self.ops.c.tts_voice[:48]}" if self.ops.c.tts_voice else "")
-        rows = [[self.option(actor, ("✓ " if not selected else "") + default, "voice-model", None)]]
+        selected = prefs.get(voice_key(self.ops.c, backend))
+        default = self.cloud_voice.default_voice() if backend == "api" else self.ops.c.tts_voice
+        label = "По умолчанию" + (f" · {default[:48]}" if default else "")
+        rows = [[self.option(actor, ("✓ " if not selected else "") + label, "voice-model", (backend, None))]]
         first = page * 12
-        rows.extend([self.option(actor, ("✓ " if name == selected else "") + label, "voice-model", name)]
+        rows.extend([self.option(actor, ("✓ " if name == selected else "") + label[:70], "voice-model", (backend, name))]
                     for name, label in models[first:first + 12])
         nav = []
         if page:
-            nav.append(self.option(actor, "‹", "voice-models", (models, page - 1)))
+            nav.append(self.option(actor, "‹", "voice-models", (backend, models, page - 1)))
         if first + 12 < len(models):
-            nav.append(self.option(actor, "›", "voice-models", (models, page + 1)))
+            nav.append(self.option(actor, "›", "voice-models", (backend, models, page + 1)))
         if nav:
             rows.append(nav)
         rows.append([button("‹ Голос", "s:voice")])
-        return await self.display(msg, "Голос для ответов" + ("\n\n" + notice if notice else ""), keys(rows))
+        text = f"Голос для ответов · {configured[backend]}"
+        return await self.display(msg, text + ("\n\n" + notice if notice else ""), keys(rows))
 
     async def change_setting(self, msg, actor, action):
         self.waiting.pop(actor.key, None)
@@ -1084,6 +1109,12 @@ class Telegram:
             await self.ops.db.update_preferences(actor.key, {"audio_preference": value})
         if page == "voice" and value == "list":
             return await self.voice_models(msg, actor)
+        if page == "voice" and value in {"list-local", "list-api"}:
+            return await self.voice_models(msg, actor, value.removeprefix("list-"))
+        if page == "voice" and (match := re.fullmatch(r"(stt|tts)-(local|api)", value)):
+            mode, backend = match.groups()
+            if len(voice_sources(self.ops.c, mode)) == 2:
+                await self.ops.db.update_preferences(actor.key, {mode + "_priority": backend})
         if page == "voice" and value == "toggle":
             prefs = await self.ops.db.preferences(actor.key)
             await self.ops.db.update_preferences(actor.key, {"voice_reply": not prefs.get("voice_reply", False)})
@@ -1096,7 +1127,12 @@ class Telegram:
                 raise ServiceError("Бот", "подтверждения настраивает администратор")
             if value in {"enable", "disable"}:
                 await self.ops.db.update_preferences(actor.key, {"direct_release": value == "disable"})
-        if page in {"main", "video", "schedule", "favorites", "audio", "voice", "assistant", "confirmation"}:
+        if page == "torrents":
+            if not (actor.telegram and actor.admin):
+                raise ServiceError("Бот", "прямую загрузку настраивает администратор")
+            if value in {"enable", "disable"}:
+                await self.ops.db.update_preferences(actor.key, {"qb_upload": value == "enable"})
+        if page in {"main", "video", "schedule", "favorites", "audio", "voice", "assistant", "confirmation", "torrents"}:
             return await self.settings(msg, actor, page)
         return await self.settings(msg, actor, "main")
 
@@ -1200,11 +1236,12 @@ class Telegram:
         if target and target.startswith("pref:"):
             self.waiting.pop(actor.key, None)
             return await self.setting_value(msg, actor, target.removeprefix("pref:"), text)
-        if text.startswith("magnet:"):
-            if not (actor.admin and self.ops.c.qb_upload):
-                raise ServiceError("qBittorrent", "прямое добавление доступно администратору после настройки источников")
-            raw = magnet_link(text, self.ops.c.qb_trackers)
-            return await self.confirmation(msg, await self.ops.prepare_upload(actor, {"magnet": raw}, "magnet-ссылка"))
+        raw_magnet = text.strip()
+        if raw_magnet[:7].casefold() == "magnet:":
+            if not await self.ops.upload_allowed(actor):
+                raise ServiceError("qBittorrent", "прямую загрузку может включить администратор в «Настройки → Торренты»")
+            hosts = magnet_link(raw_magnet)
+            return await self.show_upload(msg, actor, {"magnet": raw_magnet}, "magnet-ссылка", hosts)
         if is_availability_question(text):
             return await self.ask_text(msg, actor, text, voice=voice)
         self.waiting.pop(actor.key, None)
@@ -1335,16 +1372,21 @@ class Telegram:
             token = self.ops.store(actor, "page", ("Найденные варианты", kind, result.results, None))
             rows.append([button("Подробнее", f"p:{token}:0")])
         await self.display(msg, result.text, keys(rows + [[back()]]))
-        if voice and self.ops.c.tts_host:
+        configured = voice_sources(self.ops.c, "tts")
+        if configured and (voice or not voice_sources(self.ops.c, "stt")):
             prefs = await self.ops.db.preferences(actor.key)
             if prefs.get("voice_reply"):
                 try:
-                    audio = await synthesize(self.ops.c, result.text, voice=prefs.get("tts_voice"))
+                    audio = await speech_request(
+                        configured, prefs.get("tts_priority"),
+                        lambda: synthesize(self.ops.c, result.text, voice=prefs.get("tts_voice")),
+                        lambda: self.cloud_voice.synthesize(result.text, prefs.get(voice_key(self.ops.c, "api"))),
+                    )
                     await msg.answer_voice(BufferedInputFile(audio, filename="reply.ogg"))
                 except ServiceError as exc:
                     log.warning("tts_failed service=%s reason=%s", exc.service, self.ai.redact.text(exc.reason))
                 except TimeoutError:
-                    log.warning("tts_failed service=Wyoming TTS reason=timeout")
+                    log.warning("tts_failed reason=timeout")
 
     async def voice(self, message: Message, actor):
         if message.voice.duration > MAX_SECONDS or (message.voice.file_size or MAX_AUDIO+1) > MAX_AUDIO:
@@ -1353,16 +1395,24 @@ class Telegram:
         await self.safe(msg, actor, self.process_voice(msg, actor, message.voice.file_id))
 
     async def process_voice(self, msg, actor, file_id):
+        configured = voice_sources(self.ops.c, "stt")
+        if not configured:
+            raise ServiceError("Голос", "распознавание не настроено")
         f = await self.bot.download(file_id, destination=io.BytesIO(), timeout=12)
         prefs = await self.ops.db.preferences(actor.key)
         language = prefs.get("stt_language") or self.ops.c.language
-        text = await transcribe(replace(self.ops.c, language=language), f.getvalue())
+        ogg = f.getvalue()
+        text = await speech_request(configured, prefs.get("stt_priority"),
+                                    lambda: transcribe(replace(self.ops.c, language=language), ogg),
+                                    lambda: self.cloud_voice.transcribe(ogg, language))
         await self.display(msg, "Распознано\n" + text)
         await self.process_text(msg, actor, text, voice=True)
 
     async def document(self, message: Message, actor):
         doc = message.document
-        if not actor.admin or not self.ops.c.qb_upload:
+        if not await self.ops.upload_allowed(actor):
+            if actor.admin and (doc.file_name or "").casefold().endswith(".torrent"):
+                return await message.answer("Прямое добавление включается в «Настройки → Торренты».")
             return
         if not (doc.file_name or "").casefold().endswith(".torrent") or (doc.file_size or 1_000_001) > 1_000_000:
             return await message.answer("Поддерживаются файлы .torrent размером до 1 МБ.")
@@ -1374,5 +1424,26 @@ class Telegram:
         data = f.getvalue()
         if len(data) > 1_000_000:
             raise ServiceError("qBittorrent", "слишком большой файл")
-        title = torrent_file(data, self.ops.c.qb_trackers)
-        await self.confirmation(msg, await self.ops.prepare_upload(actor, {"data": data}, title))
+        title, hosts = torrent_file(data)
+        await self.show_upload(msg, actor, {"data": data}, title, hosts)
+
+    async def show_upload(self, msg, actor, payload, title, hosts):
+        draft = self.ops.store(actor, "upload-draft", (payload, title, hosts))
+        await self.upload_categories(msg, actor, draft)
+
+    async def upload_categories(self, msg, actor, draft, offset=0):
+        _, title, _ = self.ops.resolve(actor, "upload-draft", draft)
+        categories = await self.ops.upload_categories(actor)
+        if not categories:
+            return await self.display(msg, "В qBittorrent пока нет категорий. Создайте нужную категорию и повторите отправку.",
+                                      keys([[back()]]))
+        if offset >= len(categories):
+            offset = 0
+        rows = [[self.option(actor, category[:60], "upload-category", (draft, category))]
+                for category in categories[offset:offset + 12]]
+        nav = []
+        if offset:
+            nav.append(self.option(actor, "‹", "upload-categories", (draft, offset - 12)))
+        if offset + 12 < len(categories):
+            nav.append(self.option(actor, "›", "upload-categories", (draft, offset + 12)))
+        return await self.display(msg, f"«{title}»\nВыберите категорию qBittorrent.", keys(rows + [nav, [back()]]))

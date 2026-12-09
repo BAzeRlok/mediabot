@@ -105,9 +105,19 @@ class QBittorrent(API):
             route = fixed[action]
         await self.api("torrents/" + route, method="POST", raw=True, data={"hashes": hash_, **params})
 
-    async def add(self, *, magnet=None, data=None):
-        kwargs = {"files": {"torrents": ("upload.torrent", data, "application/x-bittorrent")}} if data else {
-            "data": {"urls": magnet}}
-        answer = await self.api("torrents/add", method="POST", raw=True, **kwargs)
-        if answer.text.strip().lower().startswith("fails"):
+    async def categories(self):
+        data = await self.api("torrents/categories")
+        if not isinstance(data, dict):
+            raise ServiceError(self.service, "неожиданный формат списка категорий")
+        return tuple(sorted((name for name in data if name.strip()), key=str.casefold))
+
+    async def add(self, *, magnet=None, data=None, category=None):
+        fields = {"category": category} if category is not None else {}
+        if data is not None:
+            kwargs = {"files": {"torrents": ("upload.torrent", data, "application/x-bittorrent")}}
+        else:
+            kwargs = {}
+            fields["urls"] = magnet
+        answer = await self.api("torrents/add", method="POST", raw=True, data=fields, **kwargs)
+        if answer.text.strip().casefold().startswith("fail"):
             raise ServiceError(self.service, "добавление отклонено")

@@ -61,6 +61,13 @@ def wyoming_address(prefix, default_port):
     return host, int(port)
 
 
+def speech_provider(name):
+    value = env(name).lower()
+    if value not in {"", "deepseek", "google"}:
+        raise ValueError(f"{name}: deepseek, google или пустое значение")
+    return value
+
+
 @dataclass(frozen=True)
 class Endpoint:
     url: str = ""
@@ -88,13 +95,18 @@ class Settings:
     qb_url: str = ""
     qb_username: str = field(default="", repr=False)
     qb_password: str = field(default="", repr=False)
-    qb_upload: bool = False
-    qb_trackers: frozenset[str] = frozenset()
+    qb_upload: bool = True
     stt_host: str = ""
     stt_port: int = 10300
     tts_host: str = ""
     tts_port: int = 10200
     tts_voice: str = ""
+    stt_api_provider: str = ""
+    tts_api_provider: str = ""
+    deepseek_audio_key: str = field(default="", repr=False)
+    google_cloud_project: str = ""
+    google_tts_voice: str = ""
+    deepseek_tts_voice: str = ""
     poll_seconds: int = 90
     low_disk_gib: int = 25
     confirmation_seconds: int = 300
@@ -133,10 +145,12 @@ class Settings:
             jellyfin=endpoint("JELLYFIN"), jellyfin_public=url(env("JELLYFIN_PUBLIC_URL")),
             jellyfin_users={key: value for key, value in mapping.items() if key in allowed},
             qb_url=url(env("QB_URL")),
-            qb_username=env("QB_USERNAME"), qb_password=env("QB_PASSWORD"), qb_upload=flag("QB_ALLOW_UPLOAD"),
-            qb_trackers=frozenset(env("QB_ALLOWED_TRACKER_HOSTS").lower().replace(",", " ").split()),
+            qb_username=env("QB_USERNAME"), qb_password=env("QB_PASSWORD"), qb_upload=flag("QB_ALLOW_UPLOAD", "true"),
             stt_host=stt_host, stt_port=stt_port, tts_host=tts_host, tts_port=tts_port,
             tts_voice=env("WYOMING_TTS_VOICE"),
+            stt_api_provider=speech_provider("STT_API_PROVIDER"), tts_api_provider=speech_provider("TTS_API_PROVIDER"),
+            deepseek_audio_key=env("DEEPSEEK_AUDIO_API_KEY"), google_cloud_project=env("GOOGLE_CLOUD_PROJECT"),
+            google_tts_voice=env("GOOGLE_TTS_VOICE"), deepseek_tts_voice=env("DEEPSEEK_TTS_VOICE"),
             poll_seconds=max(30, int(env("POLL_SECONDS", "90"))),
             low_disk_gib=max(1, int(env("LOW_DISK_GIB", "25"))),
             confirmation_seconds=min(900, max(30, int(env("CONFIRMATION_SECONDS", "300")))),
@@ -145,5 +159,5 @@ class Settings:
 
     def secrets(self) -> tuple[str, ...]:
         keys = (self.telegram, self.ai.key, self.sonarr.key, self.radarr.key, self.prowlarr.key,
-                self.jellyfin.key, self.qb_password)
+                self.jellyfin.key, self.qb_password, self.deepseek_audio_key)
         return tuple(sorted({key for key in keys if key}, key=len, reverse=True))
