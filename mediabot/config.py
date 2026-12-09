@@ -8,6 +8,25 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 
+DEFAULT_AI_PROVIDER = "deepseek"
+AI_DEFAULTS = {
+    "deepseek": ("https://api.deepseek.com", "deepseek-flash"),
+    "openai": ("https://api.openai.com/v1", "gpt-4.1-mini"),
+    "openrouter": ("https://openrouter.ai/api/v1", "openrouter/auto"),
+    "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-4-hydrogen"),
+    "anthropic": ("https://api.anthropic.com/v1", "claude-sonnet-4-6"),
+    "xai": ("https://api.x.ai/v1", "grok-4.7"),
+    "groq": ("https://api.groq.com/openai/v1", "llama-3.1-8b-instant"),
+    "mistral": ("https://api.mistral.ai/v1", "mistral-small-latest"),
+    "together": ("https://api.together.ai/v1", "Qwen/Qwen3.5-9B"),
+    "fireworks": ("https://api.fireworks.ai/inference/v1", "accounts/fireworks/models/kimi-k2-instruct-0905"),
+    "ollama": ("http://ollama:11434/v1", ""),
+    "lmstudio": ("http://127.0.0.1:1234/v1", ""),
+    "vllm": ("http://127.0.0.1:8000/v1", ""),
+    "compatible": ("", ""),
+}
+
+
 def env(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
 
@@ -80,9 +99,9 @@ class Settings:
     telegram: str = field(default="", repr=False)
     allowed: frozenset[int] = frozenset()
     admins: frozenset[int] = frozenset()
-    ai_provider: str = "deepseek"
+    ai_provider: str = DEFAULT_AI_PROVIDER
     ai: Endpoint = field(default_factory=Endpoint)
-    model: str = "deepseek-flash"
+    model: str = AI_DEFAULTS[DEFAULT_AI_PROVIDER][1]
     prompt_file: Path | None = None
     language: str = "ru"
     timezone: str = "Europe/Moscow"
@@ -117,14 +136,10 @@ class Settings:
         def endpoint(name: str) -> Endpoint:
             return Endpoint(url(env(name + "_URL")), env(name + "_API_KEY"))
 
-        providers = {
-            "deepseek": "https://api.deepseek.com", "openrouter": "https://openrouter.ai/api/v1",
-            "ollama": "http://ollama:11434/v1", "openai": "https://api.openai.com/v1",
-            "compatible": "",
-        }
-        provider = env("AI_PROVIDER", "deepseek").lower()
-        if provider not in providers:
-            raise ValueError("AI_PROVIDER: deepseek, openrouter, ollama, openai или compatible")
+        provider = env("AI_PROVIDER").lower() or DEFAULT_AI_PROVIDER
+        if provider not in AI_DEFAULTS:
+            raise ValueError("AI_PROVIDER: ожидается " + ", ".join(AI_DEFAULTS))
+        default_url, default_model = AI_DEFAULTS[provider]
         allowed, admins = ids("TELEGRAM_ALLOWED_USERS"), ids("TELEGRAM_ADMIN_USERS")
         if not admins <= allowed:
             raise ValueError("TELEGRAM_ADMIN_USERS должен быть подмножеством TELEGRAM_ALLOWED_USERS")
@@ -138,8 +153,8 @@ class Settings:
         tts_host, tts_port = wyoming_address("WYOMING_TTS", 10200)
         return cls(
             data=Path(env("DATA_DIR", "/data")), telegram=env("TELEGRAM_BOT_TOKEN"), allowed=allowed,
-            admins=admins, ai_provider=provider, ai=Endpoint(url(env("OPENAI_BASE_URL") or providers[provider]),
-            env("OPENAI_API_KEY")), model=env("MODEL") or ("deepseek-flash" if provider == "deepseek" else ""),
+            admins=admins, ai_provider=provider, ai=Endpoint(url(env("OPENAI_BASE_URL") or default_url),
+            env("OPENAI_API_KEY")), model=env("MODEL") or default_model,
             prompt_file=Path(prompt) if prompt else None, language=env("LANGUAGE", "ru"), timezone=timezone,
             sonarr=endpoint("SONARR"), radarr=endpoint("RADARR"), prowlarr=endpoint("PROWLARR"),
             jellyfin=endpoint("JELLYFIN"), jellyfin_public=url(env("JELLYFIN_PUBLIC_URL")),

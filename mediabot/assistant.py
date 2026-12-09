@@ -85,7 +85,9 @@ class Assistant:
 
     @property
     def configured(self):
-        return bool(self.c.ai.url and self.c.model and (self.c.ai.key or self.c.ai_provider in {"ollama", "compatible"}))
+        return bool(self.c.ai.url and self.c.model and (
+            self.c.ai.key or self.c.ai_provider in {"ollama", "lmstudio", "vllm", "compatible"}
+        ))
 
     @staticmethod
     def specification(tools):

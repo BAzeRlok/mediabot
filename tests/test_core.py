@@ -307,6 +307,47 @@ class ClientTests(Harness):
 
 
 class AssistantTests(Harness):
+    def test_chat_provider_defaults_and_overrides(self):
+        examples = (
+            ({}, ("deepseek", "https://api.deepseek.com", "deepseek-flash")),
+            ({"AI_PROVIDER": "", "MODEL": "", "OPENAI_BASE_URL": ""},
+             ("deepseek", "https://api.deepseek.com", "deepseek-flash")),
+            ({"AI_PROVIDER": " Mistral ", "MODEL": "", "OPENAI_BASE_URL": ""},
+             ("mistral", "https://api.mistral.ai/v1", "mistral-small-latest")),
+            ({"AI_PROVIDER": "openai", "MODEL": "my-deployment", "OPENAI_BASE_URL": "https://gateway.test/v1/"},
+             ("openai", "https://gateway.test/v1", "my-deployment")),
+            ({"AI_PROVIDER": "compatible"}, ("compatible", "", "")),
+        )
+        for values, expected in examples:
+            with self.subTest(values=values), patch.dict(os.environ, values, clear=True):
+                settings = Settings.load()
+                self.assertEqual((settings.ai_provider, settings.ai.url, settings.model), expected)
+
+    async def test_chat_provider_calls_with_cloud_and_local_credentials(self):
+        def handler(req):
+            payload = json.loads(req.content)
+            self.assertEqual(req.url, url + "/chat/completions")
+            self.assertEqual(req.headers.get("Authorization"), authorization)
+            self.assertEqual(payload["model"], model)
+            self.assertEqual(payload["tools"][0]["function"]["name"], "check_connection")
+            return httpx.Response(200, json={"choices": [{"message": {"tool_calls": [
+                {"function": {"name": "check_connection"}},
+            ]}}]})
+
+        examples = (
+            ("mistral", "", "provider-key", "https://api.mistral.ai/v1", "mistral-small-latest",
+             "Bearer provider-key"),
+            ("lmstudio", "qwen-local", "", "http://127.0.0.1:1234/v1", "qwen-local", None),
+        )
+        http = await self.client(handler)
+        for provider, configured_model, key, url, model, authorization in examples:
+            with self.subTest(provider=provider), patch.dict(os.environ, {
+                "AI_PROVIDER": provider, "MODEL": configured_model, "OPENAI_API_KEY": key,
+            }, clear=True):
+                settings = Settings.load()
+                assistant = Assistant(SimpleNamespace(c=settings), http)
+                self.assertTrue(await assistant.probe())
+
     async def test_downloaded_seasons_answer_uses_local_files_without_ai(self):
         seasons = [{"seasonNumber": number, "monitored": False, "statistics": {
             "totalEpisodeCount": 24, "episodeFileCount": 24 if number <= 6 else 0,

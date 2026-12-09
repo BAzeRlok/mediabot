@@ -7,17 +7,22 @@ services:
     restart: unless-stopped
     network_mode: host
     environment:
+      TZ: "Europe/Moscow"
+
       TELEGRAM_BOT_TOKEN: "PUT_YOUR_TELEGRAM_BOT_TOKEN_HERE"
       TELEGRAM_ALLOWED_USERS: "123456789"
       TELEGRAM_ADMIN_USERS: "123456789"
 
-      # Пустые адреса отключают интеграцию. Используйте опубликованные порты Docker-хоста.
-      SONARR_URL: "" # http://127.0.0.1:8989
+      # Пустые адреса отключают интеграцию. Путь добавьте, если настроен URL Base.
+      SONARR_URL: "" # Например, http://127.0.0.1:8989/sonarr
       SONARR_API_KEY: ""
-      RADARR_URL: "" # http://127.0.0.1:7878
+
+      RADARR_URL: "" # Например, http://127.0.0.1:7878/radarr
       RADARR_API_KEY: ""
+
       PROWLARR_URL: "" # http://127.0.0.1:9696
       PROWLARR_API_KEY: ""
+
       JELLYFIN_URL: "" # http://127.0.0.1:8096
       JELLYFIN_API_KEY: ""
       JELLYFIN_PUBLIC_URL: ""
@@ -26,8 +31,10 @@ services:
       QB_USERNAME: ""
       QB_PASSWORD: ""
 
-      OPENAI_API_KEY: ""
-      OPENAI_BASE_URL: "" # По умолчанию используется адрес провайдера.
+      AI_PROVIDER: "deepseek" # Все провайдеры перечислены в README.
+      MODEL: "" # Пусто = модель по умолчанию, например deepseek-flash.
+      OPENAI_API_KEY: "" # Ключ выбранного провайдера.
+      OPENAI_BASE_URL: "" # Пусто = адрес выбранного провайдера.
 
       WYOMING_STT_HOST: "" # Например, 127.0.0.1:10300.
       WYOMING_TTS_HOST: "" # Например, 127.0.0.1:10202.
