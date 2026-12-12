@@ -810,17 +810,17 @@ class PersistenceTests(Harness):
 
 class VoiceTests(Harness):
     def test_wyoming_ports_and_host_format(self):
-        with patch.dict(os.environ, {"WYOMING_STT_HOST": "host.docker.internal", "WYOMING_STT_PORT": "10300",
-                                    "WYOMING_TTS_HOST": "127.0.0.1:10202", "WYOMING_TTS_PORT": "10200"},
+        with patch.dict(os.environ, {"WYOMING_STT_HOST": "whisper", "WYOMING_TTS_HOST": "silero"}, clear=True):
+            settings = Settings.load()
+        self.assertEqual((settings.stt_host, settings.stt_port), ("whisper", 10300))
+        self.assertEqual((settings.tts_host, settings.tts_port), ("silero", 10200))
+        with patch.dict(os.environ, {"WYOMING_STT_HOST": "127.0.0.1:10301", "WYOMING_TTS_HOST": "[::1]:10202"},
                         clear=True):
             settings = Settings.load()
-        self.assertEqual((settings.stt_host, settings.stt_port), ("host.docker.internal", 10300))
-        self.assertEqual((settings.tts_host, settings.tts_port), ("127.0.0.1", 10202))
-        with patch.dict(os.environ, {"WYOMING_TTS_HOST": "[::1]:10202"}, clear=True):
-            settings = Settings.load()
+        self.assertEqual((settings.stt_host, settings.stt_port), ("127.0.0.1", 10301))
         self.assertEqual((settings.tts_host, settings.tts_port), ("::1", 10202))
-        with patch.dict(os.environ, {"WYOMING_TTS_PORT": "99999"}, clear=True):
-            with self.assertRaisesRegex(WyomingConfigError, "WYOMING_TTS_PORT"):
+        with patch.dict(os.environ, {"WYOMING_TTS_HOST": "[::1]:99999"}, clear=True):
+            with self.assertRaisesRegex(WyomingConfigError, "WYOMING_TTS_HOST.*65535"):
                 Settings.load()
 
     async def test_voice_diagnostics_log_startup_failure_and_recovery(self):

@@ -11,7 +11,7 @@ MediaBot — Telegram-бот для домашнего медиасервера.
 
 ## Установка
 
-Готовый образ для Linux `amd64` — `bazerlok/mediabot:latest`. Для закрепления версии укажите `bazerlok/mediabot:1.2.0` в поле `image`. [Теги на Docker Hub](https://hub.docker.com/r/bazerlok/mediabot/tags)
+Готовый образ для Linux `amd64` — `bazerlok/mediabot:latest`. Для закрепления версии укажите `bazerlok/mediabot:1.2.1` в поле `image`. [Теги на Docker Hub](https://hub.docker.com/r/bazerlok/mediabot/tags)
 
 ### Docker Compose
 
@@ -102,10 +102,8 @@ docker compose logs -f --tail=100 mediabot
 | Переменная | По умолчанию | Что указать |
 |---|---|---|
 | `LANGUAGE` | `ru` | Язык распознавания по умолчанию. Поддерживаются `ru` и `en`. Можно выбрать язык в Telegram. |
-| `WYOMING_STT_HOST` | `""` | Хост распознавания, например `127.0.0.1:10300`. Пустое поле оставляет локальное распознавание выключенным. |
-| `WYOMING_STT_PORT` | `10300` | Порт от 1 до 65535. Порт в `WYOMING_STT_HOST` имеет приоритет. |
-| `WYOMING_TTS_HOST` | `""` | Хост синтеза, например `127.0.0.1:10202`. Пустое поле оставляет локальный синтез выключенным. |
-| `WYOMING_TTS_PORT` | `10200` | Порт от 1 до 65535. Порт в `WYOMING_TTS_HOST` имеет приоритет. |
+| `WYOMING_STT_HOST` | `""` | Адрес распознавания в формате `хост:порт`, например `127.0.0.1:10300`. Для хоста без порта используется `10300`. Пустое поле отключает локальное распознавание. |
+| `WYOMING_TTS_HOST` | `""` | Адрес синтеза в формате `хост:порт`, например `127.0.0.1:10202`. Для хоста без порта используется `10200`. Пустое поле отключает локальный синтез. |
 | `WYOMING_TTS_VOICE` | `""` | ID голоса, установленного на сервере Wyoming, например `aidar`. При пустом значении используется голос сервера. Личный выбор в Telegram имеет приоритет. |
 | `STT_API_PROVIDER` | `""` | Внешнее распознавание. `deepseek`, `google` или пусто для Wyoming. |
 | `TTS_API_PROVIDER` | `""` | Внешний синтез. `deepseek`, `google` или пусто для Wyoming. |
@@ -245,7 +243,7 @@ python3 -m venv .venv
 Номерной тег и `latest` назначаются одной сборке.
 
 ```bash
-version=1.2.0
+version=1.2.1
 docker build --build-arg MEDIABOT_VERSION="$version" -t "bazerlok/mediabot:$version" -t bazerlok/mediabot:latest .
 docker push "bazerlok/mediabot:$version"
 docker push bazerlok/mediabot:latest

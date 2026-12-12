@@ -60,9 +60,9 @@ class WyomingConfigError(ValueError):
     pass
 
 
-def wyoming_address(prefix, default_port):
-    host = env(prefix + "_HOST")
-    port = env(prefix + "_PORT", str(default_port))
+def wyoming_address(name: str, default_port: int) -> tuple[str, int]:
+    host = env(name)
+    port = str(default_port)
     if host:
         match = re.fullmatch(r"([a-zA-Z0-9._-]+|\[[a-zA-Z0-9._:%-]+\])(?::([0-9]+))?", host)
         if match:
@@ -74,9 +74,9 @@ def wyoming_address(prefix, default_port):
                     raise ValueError
                 IPv6Address(host)
             except ValueError:
-                raise WyomingConfigError(f"{prefix}_HOST должен содержать имя хоста или IP-адрес") from None
+                raise WyomingConfigError(f"{name}: укажите имя хоста или IP-адрес с необязательным портом") from None
     if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
-        raise WyomingConfigError(f"{prefix}_PORT должен быть числом от 1 до 65535")
+        raise WyomingConfigError(f"{name}: порт должен быть целым числом от 1 до 65535")
     return host, int(port)
 
 
@@ -149,8 +149,8 @@ class Settings:
         timezone = env("TZ", "Europe/Moscow")
         ZoneInfo(timezone)
         prompt = env("AI_PROMPT_FILE")
-        stt_host, stt_port = wyoming_address("WYOMING_STT", 10300)
-        tts_host, tts_port = wyoming_address("WYOMING_TTS", 10200)
+        stt_host, stt_port = wyoming_address("WYOMING_STT_HOST", 10300)
+        tts_host, tts_port = wyoming_address("WYOMING_TTS_HOST", 10200)
         return cls(
             data=Path(env("DATA_DIR", "/data")), telegram=env("TELEGRAM_BOT_TOKEN"), allowed=allowed,
             admins=admins, ai_provider=provider, ai=Endpoint(url(env("OPENAI_BASE_URL") or default_url),
