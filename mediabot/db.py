@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS preferences (actor TEXT PRIMARY KEY, data TEXT NOT NU
 CREATE TABLE IF NOT EXISTS snapshots (kind TEXT PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS outbox (
     id INTEGER PRIMARY KEY, actor TEXT NOT NULL, category TEXT NOT NULL,
-    message TEXT NOT NULL, at INTEGER NOT NULL, sent INTEGER NOT NULL DEFAULT 0
+    message TEXT NOT NULL, at INTEGER NOT NULL, sent INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS digests (actor TEXT NOT NULL, period TEXT NOT NULL, PRIMARY KEY(actor, period));
 CREATE TABLE IF NOT EXISTS tracking (
@@ -57,6 +57,15 @@ class Database:
         self.conn = await aiosqlite.connect(self.path, isolation_level=None)
         self.conn.row_factory = aiosqlite.Row
         await self.conn.executescript("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;" + SCHEMA)
+        try:
+            await self.conn.execute("BEGIN IMMEDIATE")
+            if not any(row["name"] == "retry_at" for row in await self.rows("PRAGMA table_info(outbox)")):
+                await self.conn.execute("ALTER TABLE outbox ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0")
+            await self.conn.execute("CREATE INDEX IF NOT EXISTS outbox_pending ON outbox(id) WHERE sent=0")
+            await self.conn.commit()
+        except BaseException:
+            await self.conn.close()
+            raise
         self.path.chmod(0o600)
         return self
 
@@ -204,12 +213,14 @@ class Database:
             await self.conn.execute("INSERT INTO outbox(actor,category,message,at) VALUES (?,?,?,?)",
                                     (actor, tag, message, int(time.time())))
 
-    async def claim_event(self, event_id):
-        rows = await self.rows("UPDATE outbox SET sent=1 WHERE sent=0 AND id=? RETURNING id", (event_id,))
-        return bool(rows)
+    async def pending_events(self, now):
+        return await self.rows("SELECT * FROM outbox WHERE sent=0 AND retry_at<=? ORDER BY id LIMIT 250", (now,))
 
-    async def requeue_event(self, event_id):
-        await self.conn.execute("UPDATE outbox SET sent=0 WHERE id=?", (event_id,))
+    async def finish_event(self, event_id):
+        await self.conn.execute("UPDATE outbox SET sent=1 WHERE id=?", (event_id,))
+
+    async def defer_event(self, event_id, after):
+        await self.conn.execute("UPDATE outbox SET retry_at=? WHERE id=? AND sent=0", (after, event_id))
 
     async def track(self, actor, message_id, data):
         await self.conn.execute("INSERT OR REPLACE INTO tracking VALUES (?,?,?,'',?)",

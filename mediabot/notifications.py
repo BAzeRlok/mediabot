@@ -1,9 +1,11 @@
 import asyncio
 import logging
+import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from aiogram.exceptions import TelegramRetryAfter
+from aiogram.exceptions import (TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError,
+                                TelegramRetryAfter, TelegramServerError)
 
 from . import models as m
 from .clients.arr import records
@@ -29,6 +31,8 @@ class Notifications:
     def __init__(self, ops, bot, redact):
         self.ops, self.bot, self.db, self.c, self.redact = ops, bot, ops.db, ops.c, redact
         self.service_status = {}
+        self.delivery_lock = asyncio.Lock()
+        self.delivery_paused_until = 0.0
 
     async def users(self, category):
         for uid in self.c.allowed:
@@ -113,10 +117,11 @@ class Notifications:
                            lambda _, value, old: f"Вышла серия · {value}" if old is None else None)
 
     async def poll_disk(self):
-        status = await self.ops.server(None, m.Server(view="disk"))
-        current = {row["раздел"]: row["свободно_ГиБ"] < self.c.low_disk_gib for row in status}
-        await self.changes("disk", current, "disk", lambda name, low, old:
-                           f"Мало места · {name}, ниже {self.c.low_disk_gib} ГиБ" if low else None)
+        report = await self.ops.catalog_disks(with_sizes=False)
+        names = {disk["id"]: disk["label"] for disk in report["disks"]}
+        current = {disk["id"]: disk["free_bytes"] < self.c.low_disk_gib * 1024**3 for disk in report["disks"]}
+        await self.changes("disk:v2", current, "disk", lambda key, low, old:
+                           f"Мало места · {names[key]}, ниже {self.c.low_disk_gib} ГиБ" if low else None)
 
     async def poll_indexers(self):
         if not self.c.prowlarr.url:
@@ -150,28 +155,40 @@ class Notifications:
                 await self.db.digest(actor, key, self.redact.text(text))
 
     async def deliver(self, hour):
-        rows = await self.db.rows("SELECT * FROM outbox WHERE sent=0 ORDER BY id LIMIT 250")
-        per_user = {}
-        for row in rows:
-            actor, category = row["actor"], row["category"]
-            uid = int(actor.removeprefix("tg:"))
-            prefs = await self.db.preferences(actor)
-            if uid not in self.c.allowed or category not in prefs.get("notifications", []):
-                await self.db.claim_event(row["id"])
-                continue
-            if quiet(prefs, hour) or per_user.get(uid, 0) >= 5:
-                continue
-            if not await self.db.claim_event(row["id"]):
-                continue
-            try:
-                await self.bot.send_message(uid, row["message"])
-                per_user[uid] = per_user.get(uid, 0) + 1
-                await asyncio.sleep(0.35)
-            except TelegramRetryAfter:
-                await self.db.requeue_event(row["id"])
+        async with self.delivery_lock:
+            if time.monotonic() < self.delivery_paused_until:
                 return
-            except Exception as exc:
-                log.info("notification_failed type=%s", type(exc).__name__)
+            rows = await self.db.pending_events(int(time.time()))
+            per_user, preferences = {}, {}
+            for row in rows:
+                actor, category, event_id = row["actor"], row["category"], row["id"]
+                uid = int(actor.removeprefix("tg:"))
+                if actor not in preferences:
+                    preferences[actor] = await self.db.preferences(actor)
+                prefs = preferences[actor]
+                if uid not in self.c.allowed or category not in prefs.get("notifications", []):
+                    await self.db.finish_event(event_id)
+                    continue
+                if quiet(prefs, hour) or per_user.get(uid, 0) >= 5:
+                    continue
+                try:
+                    await self.bot.send_message(uid, row["message"])
+                except TelegramRetryAfter as exc:
+                    delay = max(1, exc.retry_after)
+                    self.delivery_paused_until = time.monotonic() + delay
+                    await self.db.defer_event(event_id, int(time.time()) + delay)
+                    return
+                except (TelegramNetworkError, TelegramServerError, TimeoutError, OSError) as exc:
+                    await self.db.defer_event(event_id, int(time.time()) + 60)
+                    log.info("notification_retry type=%s", type(exc).__name__)
+                    return
+                except (TelegramBadRequest, TelegramForbiddenError) as exc:
+                    await self.db.finish_event(event_id)
+                    log.info("notification_undeliverable type=%s", type(exc).__name__)
+                else:
+                    await self.db.finish_event(event_id)
+                    per_user[uid] = per_user.get(uid, 0) + 1
+                    await asyncio.sleep(0.35)
 
     async def run(self):
         cycle = 0

@@ -9,12 +9,12 @@ from datetime import datetime, time as wall_time, timedelta
 from zoneinfo import ZoneInfo
 
 from . import files, models as m
-from .acquisition import Acquisition
+from .acquisition import Acquisition, release_metadata
 from .availability import jellyfin_episodes, jellyfin_title, nearby_titles, same_media
 from .clients.arr import Arr, records
 from .clients.http import ServiceError
 from .clients.jellyfin import Jellyfin, played_at
-from .clients.prowlarr import Prowlarr, filter_releases
+from .clients.prowlarr import Prowlarr, filter_releases, qb_client_categories
 from .clients.qb import QBittorrent
 from .db import ACQUISITION_OPERATIONS
 from .guided_jobs import GuidedJobs
@@ -332,7 +332,7 @@ class Operations:
         if args.kind == "series":
             args = args.model_copy(update={"episode": True})
         prefs = await self.db.preferences(actor.key)
-        matches = filter_releases(rows, args, prefs)
+        matches = filter_releases(rows, args, prefs, proof_for=release_metadata)
         output = []
         for raw, view in matches[:24]:
             if actor.admin and actor.telegram and not raw.get("rejected") and raw.get("approved") is not False and raw.get("guid") and raw.get("indexerId"):
@@ -483,7 +483,7 @@ class Operations:
             return kind, roots, disks, items[0] if items else None
 
         reports = await asyncio.gather(*(report(kind, arr) for kind, arr in self.arr.items() if arr.endpoint.url))
-        return files.catalog_disk_summary(reports)
+        return files.catalog_disk_summary(reports, self.c.media_disk_aliases)
 
     async def propose(self, actor, operation, args, title, physical=False):
         if not (actor.admin and actor.telegram):
@@ -615,6 +615,36 @@ class Operations:
         if not await self.upload_allowed(actor):
             raise ServiceError("qBittorrent", "передача торрентов доступна администратору и включается в настройках")
         return await self.qb.categories()
+
+    async def import_choices(self, kind):
+        service = self.arr[kind]
+        rows, clients = await asyncio.gather(service.get("downloadclient"), self.prowlarr.import_clients())
+        field = "tvCategory" if kind == "series" else "movieCategory"
+        tracked = qb_client_categories(rows, field)
+        return {category: client_id for category, client_id in clients.items() if category in tracked}
+
+    async def import_client(self, kind, expected_category=None):
+        choices = await self.import_choices(kind)
+        service = self.arr[kind].kind
+        if expected_category is not None:
+            if expected_category not in choices:
+                raise ServiceError("Prowlarr", f"категория «{expected_category}» больше не совпадает с настройками {service}")
+            return expected_category, choices[expected_category]
+        saved = (await self.db.preferences("app:import")).get(kind)
+        if saved in choices:
+            return saved, choices[saved]
+        if len(choices) == 1:
+            return next(iter(choices.items()))
+        if not choices:
+            raise ServiceError("Prowlarr", f"задайте одинаковую категорию qBittorrent в {service} и Prowlarr")
+        raise ServiceError("Prowlarr", f"выберите категорию {service} в «Настройки → Торренты»")
+
+    async def set_import_category(self, actor, kind, category):
+        if not (actor.telegram and actor.admin):
+            raise ServiceError("Бот", "категории импорта настраивает администратор")
+        if category not in await self.import_choices(kind):
+            raise ServiceError("Prowlarr", "категория больше недоступна для импорта")
+        await self.db.update_preferences("app:import", {kind: category})
 
     async def prepare_upload(self, actor, draft, category):
         if category not in await self.upload_categories(actor):

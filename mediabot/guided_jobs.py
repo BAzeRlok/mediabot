@@ -9,6 +9,7 @@ from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, Teleg
 from .acquisition import ALREADY_DOWNLOADED, SubmissionUncertain
 from .clients.arr import records
 from .clients.http import ServiceError
+from .clients.prowlarr import LEGACY_IMPORT_CATEGORY
 from .models import AcquisitionPlan
 
 log = logging.getLogger(__name__)
@@ -63,7 +64,9 @@ def torrent_for(plan, step, torrents):
     if expected:
         return next((row for row in torrents if row_id(row) == expected.casefold()), None)
     titles = names(plan)
-    matches = [row for row in torrents if (row.get("name") or "").casefold() in titles and row_id(row)]
+    category = (plan.import_category or LEGACY_IMPORT_CATEGORY[plan.kind]) if plan.prowlarr_query else None
+    matches = [row for row in torrents if (row.get("name") or "").casefold() in titles and row_id(row)
+               and (category is None or row.get("category") == category)]
     return matches[0] if len(matches) == 1 else None
 
 
@@ -181,7 +184,7 @@ class GuidedJobs:
             return "imported", "Импортировано.", download_id
         if torrent and plan.queue_title and torrent.get("name") == plan.release_title and step["started"]:
             if ((torrent.get("added_on") or 0) >= step["started"] and plan.prowlarr_query
-                    and torrent.get("category") == "sonarr"):
+                    and torrent.get("category") == (plan.import_category or LEGACY_IMPORT_CATEGORY["series"])):
                 try:
                     await self.ops.acquisition.normalize_queued_season(plan, row_id(torrent))
                 except ServiceError:

@@ -396,6 +396,9 @@ class PremiereTests(Harness):
         self.assertIn("12.03.2026 – 09.06.2026", spring)
         self.assertIn("Весенняя премьера", spring)
         self.assertNotIn("Летняя премьера", spring)
+        for path in ("/api/v3/importlist/movie", "/api/v3/movie", "/api/v3/series"):
+            self.assertEqual(sum(url.path == path for url in self.requests), 1)
+        self.assertEqual(sum(url.path == "/Items" for url in self.requests), 3)
 
     async def test_explicit_year_premieres_stop_at_the_selected_year(self):
         tg, actor = await self.set_up_catalogs()

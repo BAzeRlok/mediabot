@@ -37,10 +37,13 @@ VIDEO_HELP = (
     "MPEG-4 — XviD и DivX, часто в AVI",
     "MPEG-2 — DVD-Video и старые записи",
 )
-VIDEO = ("preferred", "min_seeds", "max_movie_gib", "max_episode_gib", "preferred_groups", "avoid_groups")
+VIDEO = ("preferred", "max_movie_gib", "max_episode_gib")
+ADVANCED = ("min_seeds", "preferred_groups", "avoid_groups")
 SCHEDULE = ("quiet", "daily_hour", "weekly_hour")
 FAVORITES = ("favorite_genres", "favorite_actors")
 LISTS = {"preferred", "preferred_voiceovers", "preferred_groups", "avoid_groups", "favorite_genres", "favorite_actors"}
+PRESETS = {"preferred": ("2160p", "1080p", "720p", "576p", "480p", "H.264", "HEVC", "AV1", "VP9", "MPEG-4", "MPEG-2"),
+           "preferred_voiceovers": tuple(NAMES)[:10]}
 VOICEOVER_LIST_REQUEST = re.compile(r"(?:какие(?: озвучки)?(?: есть| доступны)?|какие (?:есть|доступны) озвучки|"
                                    r"(?:покажи(?:те)? )?(?:список(?: озвучек)?|доступные(?: озвучки)?))")
 
@@ -50,6 +53,8 @@ def parent(field):
         return "assistant"
     if field == "preferred_voiceovers":
         return "audio"
+    if field in ADVANCED:
+        return "advanced"
     return "video" if field in VIDEO else "schedule" if field in SCHEDULE else "favorites"
 
 
@@ -68,11 +73,11 @@ def value_label(field, prefs):
 
 
 def screen(prefs, section, *, speech=None, active_voice="", language="ru",
-           jellyfin_configured=False, admin=False, upload_default=True):
+           jellyfin_configured=False, admin=False, upload_default=True, import_kinds=()):
     if section == "main":
         rows = [
             [button("Качество и размер", "s:video"), button("Озвучка", "s:audio")],
-            [button("Уведомления", "m:notifications"), button("Время уведомлений", "s:schedule")],
+            [button("Уведомления", "m:notifications")],
             [button("Рекомендации", "s:favorites"), button("Голос", "s:voice")],
             [button("Ассистент", "s:assistant")],
         ]
@@ -99,22 +104,26 @@ def screen(prefs, section, *, speech=None, active_voice="", language="ru",
         enabled = prefs.get("qb_upload", upload_default)
         text = ("Прямое добавление торрентов · " + ("включено" if enabled else "выключено") +
                 "\n\nПришлите .torrent или magnet, выберите категорию qBittorrent и подтвердите отправку.")
-        return text, keys([[button("Выключить" if enabled else "Включить",
-                                  "s:torrents:" + ("disable" if enabled else "enable"))],
-                           [button("‹ Настройки", "s:main")]])
-    if section in {"video", "schedule", "favorites"}:
-        names = {"video": "Качество и размер", "schedule": "Время уведомлений", "favorites": "Предпочтения рекомендаций"}
-        fields = {"video": VIDEO, "schedule": SCHEDULE, "favorites": FAVORITES}[section]
-        return names[section], keys([
-            [button(f"{OPTIONS[f][0]} · {value_label(f, prefs)}", "s:edit:" + f)] for f in fields
-        ] + [[button("‹ Настройки", "s:main")]])
+        rows = [[button("Выключить" if enabled else "Включить", "s:torrents:" + ("disable" if enabled else "enable"))]]
+        for kind, label in (("series", "Импорт сериалов"), ("movie", "Импорт фильмов")):
+            if kind in import_kinds:
+                rows.append([button(label, "s:import:" + kind)])
+        return text, keys(rows + [[button("‹ Настройки", "s:main")]])
+    if section in {"video", "advanced", "favorites"}:
+        names = {"video": "Качество и размер", "advanced": "Дополнительные параметры", "favorites": "Предпочтения рекомендаций"}
+        fields = {"video": VIDEO, "advanced": ADVANCED, "favorites": FAVORITES}[section]
+        rows = [[setting_button(f, prefs)] for f in fields]
+        if section == "video":
+            rows.append([button("Дополнительно", "s:advanced")])
+        nav = button("‹ Качество и размер", "s:video") if section == "advanced" else button("‹ Настройки", "s:main")
+        return names[section], keys(rows + [[nav]])
     if section == "audio":
         current = prefs.get("audio_preference", "ru")
         priority = " → ".join(prefs.get("preferred_voiceovers") or []) or "не задан"
         return "Озвучка\n\nПриоритет — " + priority, keys([
             [button(("✓ " if name == current else "") + label, "s:audio:" + name)]
             for name, label in (("ru", "Русская"), ("original", "Оригинал"), ("any", "Любая"))
-        ] + [[button(OPTIONS["preferred_voiceovers"][0], "s:edit:preferred_voiceovers")],
+        ] + [[button(OPTIONS["preferred_voiceovers"][0], "s:presets:preferred_voiceovers")],
              [button("Доступные озвучки", "s:audio:list")],
              [button("‹ Настройки", "s:main")]])
     speech = speech or {}
@@ -150,6 +159,27 @@ def screen(prefs, section, *, speech=None, active_voice="", language="ru",
 
 def wants_voiceover_list(text):
     return bool(VOICEOVER_LIST_REQUEST.fullmatch(" ".join(text.strip(" .!?").casefold().split())))
+
+
+def setting_button(field, prefs):
+    action = "presets" if field in PRESETS else "edit"
+    return button(f"{OPTIONS[field][0]} · {value_label(field, prefs)}", f"s:{action}:{field}")
+
+
+def preset_screen(field, prefs):
+    selected = prefs.get(field) or []
+    separator = " → " if field == "preferred_voiceovers" else ", "
+    title = OPTIONS[field][0] + "\n\n" + (separator.join(selected) or "Не задано")
+    values = PRESETS[field]
+    choices = [button(("✓ " if item in selected else "") + item, f"s:pick:{field}:{index}")
+               for index, item in enumerate(values)]
+    rows = [choices[index:index + 2] for index in range(0, len(choices), 2)]
+    edit = "s:audio:list" if field == "preferred_voiceovers" else "s:edit:" + field
+    edit_title = "Все озвучки и ручной ввод" if field == "preferred_voiceovers" else "Ввести вручную"
+    rows.append([button(edit_title, edit)])
+    if selected:
+        rows.append([button("Сбросить", f"s:pick:{field}:clear")])
+    return title, keys(rows + [[button("‹ Назад", "s:" + parent(field))]])
 
 
 def preference_prompt(field, *, notice="", show_voiceovers=False):

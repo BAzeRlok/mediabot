@@ -23,8 +23,9 @@ from .notifications import CATEGORIES, LABELS
 from .security import RateLimit, magnet_link, torrent_file
 from .semantic_search import description_search
 from .series import series_label
-from .settings_menu import (OPTIONS, parent as settings_parent, preference_input, preference_prompt,
-                            screen as settings_screen, wants_voiceover_list)
+from .settings_menu import (OPTIONS, PRESETS, SCHEDULE, parent as settings_parent, preference_input,
+                            preference_prompt, preset_screen, screen as settings_screen, setting_button,
+                            wants_voiceover_list)
 from .telegram_ui import (COMMANDS, back, button, disk_overview, disk_size, history_preview, keys, label, menu, preview,
                           release_summary, render, view_time)
 from .voiceovers import UnknownVoiceovers
@@ -108,6 +109,7 @@ class PremierePager:
     page: int = 0
     seen: set[tuple] = field(default_factory=set)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    catalogs: dict = field(default_factory=dict)
 
     @property
     def can_expand(self):
@@ -271,16 +273,17 @@ class Telegram:
         return await self.query(msg, actor, ("search_media", args, "Результаты поиска", "find-" + target, target))
 
     async def show_premieres(self, msg, actor, request):
-        results = await recent_premieres(self.ops, actor, request)
-        return await self.show_cards(msg, actor, results, request)
+        catalogs = {}
+        results = await recent_premieres(self.ops, actor, request, catalogs=catalogs)
+        return await self.show_cards(msg, actor, results, request, catalogs=catalogs)
 
     async def show_description_search(self, msg, actor, request):
         await self.display(msg, "Уточняю название и проверяю каталоги…")
         results = await self.ai.find_by_description(actor, request)
         return await self.show_cards(msg, actor, results)
 
-    async def show_cards(self, msg, actor, results, request=None):
-        pager = PremierePager(request, results, time.monotonic() + PREMIERE_SESSION_SECONDS)
+    async def show_cards(self, msg, actor, results, request=None, *, catalogs=None):
+        pager = PremierePager(request, results, time.monotonic() + PREMIERE_SESSION_SECONDS, catalogs=catalogs or {})
         if not results.items and not pager.can_expand:
             self.premiere_pagers.pop(actor.key, None)
             return await self.display(msg, results.text(), keys([[back()]]))
@@ -309,7 +312,8 @@ class Telegram:
             if expected_page is not None:
                 msg = await self.initial(msg)
             if exhausted:
-                older = await recent_premieres(self.ops, actor, pager.request, before=pager.results.period_start)
+                older = await recent_premieres(self.ops, actor, pager.request, before=pager.results.period_start,
+                                               catalogs=pager.catalogs)
                 if older.period_start is None:
                     more = self.premiere_more(actor, pager, "Повторить поиск")
                     await self.display(msg, older.text(), keys([[more, back()]]))
@@ -590,8 +594,10 @@ class Telegram:
             if unavailable:
                 lines.append("Подходящие раздачи не найдены для сезонов " + ", ".join(unavailable) + ".")
             lines.extend(errors)
-            if any(plan.prowlarr_query for plan in plans):
-                lines.append("Загрузки через Prowlarr получат категорию qBittorrent «sonarr».")
+            categories = dict.fromkeys(plan.import_category for plan in plans if plan.import_category)
+            if categories:
+                names = ", ".join(f"«{name}»" for name in categories)
+                lines.append(f"Загрузки через Prowlarr получат категорию qBittorrent {names}.")
             title = "\n".join(lines)
             proposal = await self.ops.propose(actor, "guided_batch", {"plans": [plan.model_dump() for plan in plans]}, title)
             token = proposal["подтверждение"]
@@ -941,6 +947,13 @@ class Telegram:
         if action == "upload-category":
             draft, category = value
             return await self.confirmation(msg, await self.ops.prepare_upload(actor, draft, category))
+        if action == "import-page":
+            kind, offset = value
+            return await self.import_settings(msg, actor, kind, offset)
+        if action == "import-category":
+            kind, category = value
+            await self.ops.set_import_category(actor, kind, category)
+            return await self.import_settings(msg, actor, kind)
         if action == "poster":
             item = m.Library(mode="detail", target=value).target
             data = await self.ops.jelly.poster(item)
@@ -1030,6 +1043,8 @@ class Telegram:
                                                    button("Отменить", ("x2:" if second else "x:") + token)]]))
 
     async def settings(self, msg, actor, section):
+        if section == "schedule":
+            return await self.notifications(msg, actor)
         prefs = await self.ops.db.preferences(actor.key)
         speech = {mode: voice_sources(self.ops.c, mode) for mode in ("stt", "tts")}
         order = voice_priority(speech["tts"], prefs.get("tts_priority"))
@@ -1038,8 +1053,28 @@ class Telegram:
         active = prefs.get(voice_key(self.ops.c, backend)) or default
         title, markup = settings_screen(prefs, section, speech=speech, active_voice=active,
                                         language=self.ops.c.language, jellyfin_configured=bool(self.ops.c.jellyfin.url),
-                                        admin=actor.admin, upload_default=self.ops.c.qb_upload)
+                                        admin=actor.admin, upload_default=self.ops.c.qb_upload,
+                                        import_kinds=tuple(kind for kind, service in self.ops.arr.items()
+                                                           if self.ops.c.prowlarr.url and service.endpoint.url))
         return await self.display(msg, title, markup)
+
+    async def import_settings(self, msg, actor, kind, offset=0):
+        if not (actor.telegram and actor.admin):
+            raise ServiceError("Бот", "категории импорта настраивает администратор")
+        categories = sorted(await self.ops.import_choices(kind), key=lambda name: (name.casefold(), name))
+        saved = (await self.ops.db.preferences("app:import")).get(kind)
+        active = saved if saved in categories else categories[0] if len(categories) == 1 else None
+        service = self.ops.arr[kind].kind
+        rows = [[self.option(actor, ("✓ " if name == active else "") + name, "import-category", (kind, name))]
+                for name in categories[offset:offset + 12]]
+        navigation = [self.option(actor, text, "import-page", (kind, index))
+                      for text, index in (("‹", offset - 12), ("›", offset + 12)) if 0 <= index < len(categories)]
+        if navigation:
+            rows.append(navigation)
+        title = f"Категория импорта · {service}"
+        if not categories:
+            title += "\nЗадайте одну и ту же категорию qBittorrent в Prowlarr и " + service + "."
+        return await self.display(msg, title, keys(rows + [[button("‹ Торренты", "s:torrents")]]))
 
     async def jelly_profiles(self, msg, actor, *, page=0, notice=""):
         profiles = await self.ops.jelly.user_profiles()
@@ -1103,10 +1138,18 @@ class Telegram:
         page, _, value = action.partition(":")
         if page == "edit" and value in OPTIONS:
             return await self.prompt_for_setting(msg, actor, value)
+        if page == "presets" and value in PRESETS:
+            prefs = await self.ops.db.preferences(actor.key)
+            return await self.display(msg, *preset_screen(value, prefs))
+        if page == "pick":
+            field, _, choice = value.partition(":")
+            return await self.pick_preference(msg, actor, field, choice)
+        if page == "import" and value in self.ops.arr:
+            return await self.import_settings(msg, actor, value)
         if page == "audio" and value == "list":
             return await self.prompt_for_setting(msg, actor, "preferred_voiceovers", show_voiceovers=True)
         if page == "audio" and value in {"ru", "original", "any"}:
-            await self.ops.db.update_preferences(actor.key, {"audio_preference": value})
+            await self.save_preferences(actor, {"audio_preference": value})
         if page == "voice" and value == "list":
             return await self.voice_models(msg, actor)
         if page == "voice" and value in {"list-local", "list-api"}:
@@ -1132,9 +1175,25 @@ class Telegram:
                 raise ServiceError("Бот", "прямую загрузку настраивает администратор")
             if value in {"enable", "disable"}:
                 await self.ops.db.update_preferences(actor.key, {"qb_upload": value == "enable"})
-        if page in {"main", "video", "schedule", "favorites", "audio", "voice", "assistant", "confirmation", "torrents"}:
+        if page in {"main", "video", "advanced", "schedule", "favorites", "audio", "voice", "assistant", "confirmation", "torrents"}:
             return await self.settings(msg, actor, page)
         return await self.settings(msg, actor, "main")
+
+    async def pick_preference(self, msg, actor, field, choice):
+        if field not in PRESETS or len(choice) > 5:
+            return await self.settings(msg, actor, "main")
+        prefs = await self.ops.db.preferences(actor.key)
+        selected = list(prefs.get(field) or [])
+        if choice == "clear":
+            selected = []
+        elif choice.isascii() and choice.isdigit() and int(choice) < len(PRESETS[field]):
+            item = PRESETS[field][int(choice)]
+            if item in selected:
+                selected.remove(item)
+            elif len(selected) < 15:
+                selected.append(item)
+        prefs = await self.save_preferences(actor, {field: selected})
+        return await self.display(msg, *preset_screen(field, prefs))
 
     async def prompt_for_setting(self, msg, actor, field, *, notice="", show_voiceovers=False):
         self.waiting[actor.key] = ("pref:" + field, time.monotonic() + 180)
@@ -1150,24 +1209,30 @@ class Telegram:
             return await self.prompt_for_setting(msg, actor, field, notice=f"Не удалось распознать «{names}».")
         except (ValueError, ValidationError):
             return await self.prompt_for_setting(msg, actor, field, notice="Проверьте значение.")
-        await self.ops.db.update_preferences(actor.key, values)
-        if field == "preferred_voiceovers":
+        await self.save_preferences(actor, values)
+        return await self.settings(msg, actor, settings_parent(field))
+
+    async def save_preferences(self, actor, values):
+        prefs = await self.ops.db.update_preferences(actor.key, values)
+        if values.keys() & {"preferred_voiceovers", "audio_preference", "preferred", "min_seeds", "max_movie_gib",
+                            "max_episode_gib", "preferred_groups", "avoid_groups"}:
             draft = self.guides.get(actor.key)
             if draft and draft.proposal and draft.request.monitor_seasons is None:
                 draft.offer_expires = 0
                 await self.ops.db.cancel(actor.key, draft.proposal)
-        return await self.settings(msg, actor, settings_parent(field))
+        return prefs
 
     async def notifications(self, msg, actor, toggle=None):
+        self.waiting.pop(actor.key, None)
         prefs = await self.ops.db.preferences(actor.key)
         enabled = set(prefs.get("notifications", []))
         if toggle in CATEGORIES:
             enabled.symmetric_difference_update({toggle})
             await self.ops.db.update_preferences(actor.key, {"notifications": sorted(enabled)})
-        rows = [[button(("✓ " if item in enabled else "○ ") + LABELS[item], "n:" + item)] for item in CATEGORIES]
-        return await self.display(msg, "Уведомления", keys(rows + [
-            [button("Время уведомлений", "s:schedule"), button("‹ Настройки", "s:main")],
-        ]))
+        buttons = [button(("✓ " if item in enabled else "○ ") + LABELS[item], "n:" + item) for item in CATEGORIES]
+        rows = [buttons[index:index + 2] for index in range(0, len(buttons), 2)]
+        rows.extend([setting_button(field, prefs)] for field in SCHEDULE)
+        return await self.display(msg, "Уведомления", keys(rows + [[button("‹ Настройки", "s:main")]]))
 
     async def callback(self, event: CallbackQuery, actor):
         msg = event.message

@@ -1,5 +1,6 @@
 import asyncio
 import re
+import time
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from html import unescape
@@ -320,7 +321,7 @@ def apply_catalog_status(items, catalog_movies, catalog_shows, library):
         yield item
 
 
-async def recent_premieres(ops, actor, request, *, before=None):
+async def recent_premieres(ops, actor, request, *, before=None, catalogs=None):
     zone = ZoneInfo(ops.c.timezone)
     today = datetime.now(zone).date()
     if request.year and request.year > today.year:
@@ -346,18 +347,24 @@ async def recent_premieres(ops, actor, request, *, before=None):
         sources.append(("Jellyfin", lambda: ops.jelly.premieres(actor.user, start, end, request.kinds, zone),
                         lambda rows: library_candidates(rows, zone)))
 
-    async def read(fetch):
+    async def read(name, fetch):
+        use_cache = catalogs is not None and name != "Jellyfin"
+        cached = catalogs.get(name) if use_cache else None
+        if cached and cached[0] > time.monotonic():
+            return cached[1]
         try:
             async with asyncio.timeout(9):
                 rows = await fetch()
                 if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
+                    if use_cache:
+                        catalogs[name] = (time.monotonic() + 120, rows)
                     return rows
         except (ServiceError, TimeoutError):
             return None
 
     if not sources:
         return PremiereResults("Подключите каталог фильмов или сериалов, чтобы искать новинки.")
-    results = await asyncio.gather(*(read(fetch) for _, fetch, _ in sources))
+    results = await asyncio.gather(*(read(name, fetch) for name, fetch, _ in sources))
     failed = [name for (name, _, _), result in zip(sources, results, strict=True) if result is None]
     available = [name for (name, _, _), result in zip(sources, results, strict=True) if result is not None]
     if not available:

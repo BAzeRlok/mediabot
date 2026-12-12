@@ -83,7 +83,8 @@ def disk_overview(result):
     disks = result["disks"]
     for index, disk in enumerate(disks, 1):
         total, free = (disk_size(disk[key]) for key in ("total_bytes", "free_bytes"))
-        lines = [f"Диск {index}"] if len(disks) > 1 else []
+        name = f" · {disk['label']}" if disk.get("label") else ""
+        lines = [f"Диск {index}{name}"] if len(disks) > 1 else []
         labels = [f"{c['name']} {disk_size(c['bytes'])}" for c in disk["categories"]]
         blocks.append("\n".join([*lines, f"Свободно - {free} из {total}", *labels]))
     notes = []
@@ -98,7 +99,7 @@ def disk_overview(result):
 
 def release_summary(release, number):
     seeds = release.seeds if release.seeds is not None else "—"
-    audio = f"Русская озвучка — {release.audio}" if release.audio else "Русская озвучка не указана"
+    audio = release.audio or "Озвучка не указана"
     return "\n".join((f"{number}. {release.title[:200]}",
                       f"{release.quality or 'качество не указано'} · {release.video or 'формат не указан'} · {disk_size(release.size)}",
                       f"{release.indexer} · сиды {seeds}", audio, release.status))

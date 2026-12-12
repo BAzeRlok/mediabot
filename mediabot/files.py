@@ -19,8 +19,9 @@ def catalog_item_size(kind, item):
     return (item.get("movieFile") or {}).get("size") if size is None else size
 
 
-def catalog_disk_summary(reports):
+def catalog_disk_summary(reports, aliases=None):
     volumes = {}
+    aliases = aliases or {}
     for kind, roots, disks, items in reports:
         capacities = {}
         for row in disks or []:
@@ -36,7 +37,7 @@ def catalog_disk_summary(reports):
             mount = max((path for path in capacities if root.is_relative_to(path)),
                         key=lambda path: len(path.parts), default=None)
             if mount is not None:
-                by_root[root] = capacities[mount]
+                by_root[root] = mount
         if not by_root:
             continue
         sizes = dict.fromkeys(by_root, 0)
@@ -51,19 +52,28 @@ def catalog_disk_summary(reports):
             size = catalog_item_size(kind, item)
             if type(size) is int and size >= 0:
                 sizes[root] += size
-        for root, (total, free) in by_root.items():
-            volume = volumes.setdefault((total, free), {"total_bytes": total, "free_bytes": free, "categories": {}})
+        service = "sonarr" if kind == "series" else "radarr"
+        for root, mount in by_root.items():
+            total, free = capacities[mount]
+            mount_id = f"{service}:{mount.as_posix()}"
+            alias = aliases.get(mount_id)
+            disk_id = f"alias:{alias}" if alias else mount_id
+            volume = volumes.setdefault(disk_id, {"total_bytes": total, "free_bytes": free,
+                                                  "label": alias or mount_id, "categories": {}})
+            volume["total_bytes"] = min(volume["total_bytes"], total)
+            volume["free_bytes"] = min(volume["free_bytes"], free)
             category = "tv" if kind == "series" else "movies"
             if root.name.casefold() in ANIMATION_ROOTS:
                 category = "animation"
             categories = volume["categories"]
             previous = categories.get(category, 0)
             categories[category] = previous + sizes[root] if previous is not None and items is not None else None
-    return {"disks": [{"total_bytes": disk["total_bytes"], "free_bytes": disk["free_bytes"],
+    return {"disks": [{"id": disk_id, "label": disk["label"],
+                       "total_bytes": disk["total_bytes"], "free_bytes": disk["free_bytes"],
                        "used_bytes": disk["total_bytes"] - disk["free_bytes"],
                        "categories": [{"name": label, "bytes": disk["categories"][key]}
                                       for key, label in CATEGORIES.items() if key in disk["categories"]]}
-                      for disk in volumes.values()]}
+                      for disk_id, disk in volumes.items()]}
 
 
 def catalog_disk_rows(report):

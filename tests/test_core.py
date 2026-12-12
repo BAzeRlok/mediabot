@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -16,6 +17,8 @@ from urllib.parse import parse_qs
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
+from aiogram.exceptions import TelegramNetworkError
+from aiogram.methods import SendMessage
 from pydantic import ValidationError
 
 from mediabot import models as m
@@ -25,6 +28,7 @@ from mediabot.clients.prowlarr import filter_releases
 from mediabot.cloud_voice import CloudVoice, speech_request
 from mediabot.config import Endpoint, Settings, WyomingConfigError
 from mediabot.db import Database
+from mediabot.files import catalog_disk_summary
 from mediabot.health import healthy
 from mediabot.notifications import Notifications, quiet
 from mediabot.operations import Actor, Operations
@@ -710,6 +714,44 @@ class PersistenceTests(Harness):
         bot.send_message.assert_awaited_once_with(1, "name: готов")
         self.assertEqual((await self.db.rows("PRAGMA journal_mode"))[0][0], "wal")
 
+    async def test_notification_retries_across_restart_after_network_failure(self):
+        ops = await self.ops()
+        await self.db.update_preferences("tg:1", {"notifications": ["downloads"], "quiet_from": 0, "quiet_to": 0})
+        await self.db.enqueue("tg:1", "downloads", "Раздача готова.")
+        bot = AsyncMock()
+        bot.send_message.side_effect = TelegramNetworkError(
+            method=SendMessage(chat_id=1, text="Раздача готова."), message="temporary network error")
+        with patch("mediabot.notifications.time.time", return_value=100):
+            await Notifications(ops, bot, Redactor(())).deliver(12)
+        row = (await self.db.rows("SELECT sent,retry_at FROM outbox"))[0]
+        self.assertEqual(tuple(row), (0, 160))
+        async with Database(self.db.path) as restarted:
+            ops.db = restarted
+            notifier = Notifications(ops, bot, Redactor(()))
+            bot.send_message.reset_mock(side_effect=True)
+            with patch("mediabot.notifications.time.time", return_value=159):
+                await notifier.deliver(12)
+            bot.send_message.assert_not_awaited()
+            with patch("mediabot.notifications.time.time", return_value=160):
+                await notifier.deliver(12)
+                await notifier.deliver(12)
+            bot.send_message.assert_awaited_once_with(1, "Раздача готова.")
+
+    async def test_outbox_migration_keeps_pending_and_sent_rows(self):
+        path = self.root / "legacy.sqlite3"
+        with sqlite3.connect(path) as old:
+            old.executescript("""
+                CREATE TABLE outbox (id INTEGER PRIMARY KEY, actor TEXT NOT NULL, category TEXT NOT NULL,
+                    message TEXT NOT NULL, at INTEGER NOT NULL, sent INTEGER NOT NULL DEFAULT 0);
+                INSERT INTO outbox(actor,category,message,at,sent) VALUES
+                    ('tg:1','downloads','ожидает отправки',10,0),
+                    ('tg:1','downloads','уже отправлено',11,1);
+            """)
+        old.close()
+        async with Database(path) as migrated:
+            rows = await migrated.pending_events(20)
+            self.assertEqual([(row["message"], row["retry_at"]) for row in rows], [("ожидает отправки", 0)])
+
     async def test_tracking_edits_same_message_after_import(self):
         ops = await self.ops()
         bot = AsyncMock()
@@ -759,18 +801,38 @@ class PersistenceTests(Harness):
             requests.append(endpoint)
             return httpx.Response(200, json=payloads[req.url.host][endpoint])
 
+        aliases = {"radarr:/media": "Медиатека", "sonarr:/tv": "Медиатека"}
         ops = await self.ops(handler, replace(self.config, radarr=Endpoint("http://radarr"),
-                                              sonarr=Endpoint("http://sonarr")))
+                                              sonarr=Endpoint("http://sonarr"), media_disk_aliases=aliases))
         summary = await ops.server(ops.actor(1), m.Server(view="disk_summary"))
         text = disk_overview(summary)
-        self.assertIn("Диск 1\nСвободно - 1.5 ТБ из 4 ТБ\nФильмы 190 ГБ\nСериалы 1.7 ТБ", text)
-        self.assertIn("Диск 2\nСвободно - 250 ГБ из 500 ГБ\nМультфильмы 16 ГБ", text)
+        self.assertIn("Диск 1 · Медиатека\nСвободно - 1.5 ТБ из 4 ТБ\nФильмы 190 ГБ\nСериалы 1.7 ТБ", text)
+        self.assertIn("Диск 2 · radarr:/media/second\nСвободно - 250 ГБ из 500 ГБ\nМультфильмы 16 ГБ", text)
         self.assertEqual(len(summary["disks"]), 2)
 
         requests.clear()
         rows = await ops.server(None, m.Server(view="disk"))
         self.assertEqual([disk["раздел"] for disk in rows], ["Фильмы / Сериалы", "Мультфильмы"])
         self.assertEqual(sorted(requests), ["diskspace", "diskspace", "rootfolder", "rootfolder"])
+
+    async def test_distinct_equal_disks_keep_separate_low_space_alerts(self):
+        gib = 1024**3
+        roots = [{"path": "/first/TV"}, {"path": "/second/TV"}]
+        disks = [{"path": path, "totalSpace": 100 * gib, "freeSpace": 40 * gib}
+                 for path in ("/first", "/second")]
+        first = catalog_disk_summary([("series", roots, disks, [])])
+        self.assertEqual([disk["id"] for disk in first["disks"]], ["sonarr:/first", "sonarr:/second"])
+        disks[0]["freeSpace"] = 20 * gib
+        second = catalog_disk_summary([("series", roots, disks, [])])
+        ops = await self.ops()
+        ops.catalog_disks = AsyncMock(side_effect=[first, second])
+        await self.db.update_preferences("tg:1", {"notifications": ["disk"]})
+        bot = AsyncMock()
+        notifier = Notifications(ops, bot, Redactor(()))
+        await notifier.poll_disk()
+        await notifier.poll_disk()
+        await notifier.deliver(12)
+        bot.send_message.assert_awaited_once_with(1, "Мало места · sonarr:/first, ниже 25 ГиБ")
 
     async def test_qb_download_size_without_local_mount(self):
         ops = await self.ops(settings=replace(self.config, qb_url="http://qb"))

@@ -114,6 +114,7 @@ class AcquisitionPlan(Model):
     release_topic: Annotated[str, Field(max_length=400)] | None = None
     prowlarr_indexer_id: Positive | None = None
     prowlarr_query: Query | None = None
+    import_category: Annotated[str, Field(min_length=1, max_length=220)] | None = None
     info_hash: Hash | None = None
     queue_title: Annotated[str, Field(min_length=1, max_length=1024)] | None = None
 

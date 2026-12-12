@@ -4,7 +4,19 @@ from .http import API, ServiceError
 from ..voiceovers import identify_voiceovers, title_voiceovers, voiceover_rank
 
 
-IMPORT_CATEGORY = {"series": "sonarr", "movie": "radarr"}
+LEGACY_IMPORT_CATEGORY = {"series": "sonarr", "movie": "radarr"}
+
+
+def qb_client_categories(rows, field_name):
+    categories = {}
+    for row in rows:
+        if (row.get("enable") and row.get("protocol") == "torrent" and type(row.get("id")) is int
+                and row["id"] > 0 and str(row.get("implementation") or "").casefold() == "qbittorrent"):
+            category = next((field.get("value") for field in row.get("fields") or []
+                             if field.get("name") == field_name), None)
+            if isinstance(category, str) and category.strip() and len(category) <= 220:
+                categories.setdefault(category, []).append(row["id"])
+    return categories
 
 
 KEYS = {
@@ -43,7 +55,36 @@ def describe_release(row):
     return {key: value for key, value in result.items() if value is not None}
 
 
-def filter_releases(rows, filters, prefs):
+def in_release_groups(row, groups):
+    group = str(row.get("releaseGroup") or "").strip().casefold()
+    if group:
+        return any(group == name.casefold() for name in groups)
+    title = str(row.get("title") or "").strip().casefold()
+    return any(title.endswith("-" + name.casefold()) or title.endswith("[" + name.casefold() + "]") for name in groups)
+
+
+def release_preference_rejection(row, prefs, *, episode_count=None, russian=False, original=False, max_gib=None):
+    if in_release_groups(row, prefs.get("avoid_groups") or []):
+        return "Релиз-группа исключена в настройках"
+    maximum = max_gib or prefs.get("max_movie_gib" if episode_count is None else "max_episode_gib")
+    if maximum:
+        if episode_count == 0:
+            return "Для проверки лимита размера серии нужно знать число эпизодов"
+        size = row.get("size")
+        if not isinstance(size, (int, float)) or not 0 < size <= maximum * 1024**3 * (episode_count or 1):
+            return "Превышено ограничение размера" if size else "Размер релиза не указан"
+    if prefs.get("audio_preference") == "ru" and not russian:
+        return "Не хватает сведений о русской озвучке"
+    if prefs.get("audio_preference") == "original" and not original:
+        return "Оригинальная дорожка не указана"
+    return ""
+
+
+def preferred_group(row, prefs):
+    return in_release_groups(row, prefs.get("preferred_groups") or [])
+
+
+def filter_releases(rows, filters, prefs, *, proof_for=None):
     result = []
     terms = [getattr(filters, key, None) for key in ("resolution", "codec", "language", "video", "source")]
     requested_voices = identify_voiceovers(filters.audio) if filters.audio else ()
@@ -57,25 +98,21 @@ def filter_releases(rows, filters, prefs):
         minimum = filters.min_seeds if filters.min_seeds is not None else prefs.get("min_seeds", 0)
         if minimum and (row.get("seeders") is None or row["seeders"] < minimum):
             continue
-        maximum = filters.max_gib or prefs.get("max_episode_gib" if filters.episode else "max_movie_gib")
-        if maximum and (not row.get("size") or row["size"] > maximum * 1024**3):
+        proof = proof_for(row) if proof_for else None
+        russian = bool(proof.audio) if proof else bool(re.search(KEYS["язык"]["русский"], combined))
+        original = bool(proof.original) if proof else bool(re.search(r"(?<!\w)(?:original|оригинал)(?!\w)", combined))
+        if release_preference_rejection(row, prefs, episode_count=1 if filters.episode else None,
+                                        russian=russian, original=original, max_gib=filters.max_gib):
             continue
         if any(term and term.casefold() not in combined for term in terms):
             continue
-        voices = view.get("озвучка_по_названию", [])
+        voices = proof.voiceovers + proof.named_voiceovers if proof else view.get("озвучка_по_названию", [])
         if filters.audio and (not all(voice in voices for voice in requested_voices) if requested_voices
                               else filters.audio.casefold() not in combined):
             continue
-        group = (row.get("releaseGroup") or "").casefold()
-        if group and group in {x.casefold() for x in prefs.get("avoid_groups", [])}:
-            continue
-        preferred = prefs.get("preferred", [])
+        preferred = prefs.get("preferred") or []
         score = sum(term.casefold() in combined for term in preferred)
-        score += 2 * (bool(group) and group in {x.casefold() for x in prefs.get("preferred_groups", [])})
-        if prefs.get("audio_preference") == "ru":
-            score += 2 * bool("русский" in combined or "russian" in combined)
-        if prefs.get("audio_preference") == "original":
-            score += 2 * bool(re.search(r"(?<!\w)(?:original|оригинал)(?!\w)", combined))
+        score += 2 * preferred_group(row, prefs)
         seeds = row.get("seeders") or 0
         order = (seeds, score, -index) if filters.sort == "seeders" else (
             not bool(row.get("rejected")), score, row.get("customFormatScore") or 0, -index, seeds)
@@ -91,15 +128,12 @@ class Prowlarr(API):
         return await self.request("GET", "/api/v1/search", retry=retry,
                                   params={"query": query, "type": "search", "limit": 100})
 
-    async def import_client(self, kind):
-        category = IMPORT_CATEGORY[kind]
-        for client in await self.get("downloadclient"):
-            if (client.get("enable") and client.get("protocol") == "torrent" and client.get("id")
-                    and client.get("implementation") == "QBittorrent" and not client.get("categories")
-                    and any(field.get("name") == "category" and field.get("value") == category
-                            for field in client.get("fields") or [])):
-                return client["id"]
-        raise ServiceError(self.service, f"настройте отдельный клиент qBittorrent с категорией «{category}»")
+    async def import_clients(self):
+        rows = await self.get("downloadclient")
+        # A client with media categories can be rejected by Prowlarr for a particular release.
+        eligible = (row for row in rows if not row.get("categories"))
+        return {name: clients[0] for name, clients in qb_client_categories(eligible, "category").items()
+                if len(clients) == 1}
 
     async def grab(self, indexer_id, guid, *, client_id=None):
         payload = {"indexerId": indexer_id, "guid": guid}

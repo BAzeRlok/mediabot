@@ -10,7 +10,7 @@ import httpx
 
 from . import models as m
 from .clients.http import ServiceError
-from .clients.prowlarr import IMPORT_CATEGORY, describe_release
+from .clients.prowlarr import LEGACY_IMPORT_CATEGORY, describe_release, preferred_group, release_preference_rejection
 from .series import catalog_titles, localized_series_id, series_label, title_key
 from .voiceovers import identify_voiceovers, title_voiceovers, voiceover_rank
 
@@ -47,6 +47,7 @@ FORMAT = {
 }
 RU = r"(?<!\w)(?:rus|russian|рус(?:ский|ская|ское)?)(?!\w)"
 OTHER_AUDIO = re.compile(r"\b(?:eng|english|англ\w*|ukr|ukrainian|украинск\w*)\b", re.I)
+ORIGINAL_AUDIO = re.compile(r"(?<!\w)(?:original(?:[ ._-]+audio)?|оригинал(?:ьн\w*(?:[ ._-]+(?:звук|дорожк\w*))?)?)(?!\w)", re.I)
 AUDIO_LINE = re.compile(r"(?:^|\n)\s*(?:[аa]удио(?:дорожк[аи])?(?:\s*#?\s*\d+)?|audio(?:\s*#?\s*\d+)?|звук|озвучка|перевод|язык)"
                         r"\s*[:–—-]\s*([^\n]{1,250})", re.I)
 MEDIA_SECTION = re.compile(r"^[ \t]*(General|Общее|Video|Видео|Audio|Аудио|Text|Текст|Menu|Меню)"
@@ -102,6 +103,7 @@ class ReleaseMetadata:
     quality: str
     voiceovers: tuple[str, ...]
     named_voiceovers: tuple[str, ...]
+    original: str = ""
 
     @property
     def audio_summary(self):
@@ -109,7 +111,11 @@ class ReleaseMetadata:
         if self.named_voiceovers:
             names = ", ".join(self.named_voiceovers)
             labels.append(f"{names} (по названию)" if self.audio == "по метаданным" else names)
-        return " · ".join((self.audio, *labels)) if self.audio else ""
+        if self.audio:
+            labels.insert(0, f"Русская озвучка — {self.audio}")
+        if self.original:
+            labels.append(f"Оригинальная дорожка — {self.original}")
+        return " · ".join(labels)
 
 
 @dataclass(frozen=True)
@@ -141,7 +147,7 @@ class SearchInputs:
     profiles: list
     indexers: list
     preferences: dict
-    prowlarr_error: str | None = None
+    prowlarr_import: tuple[str, str] | None = None
     sonarr_gate: asyncio.Lock | None = None
 
 
@@ -425,7 +431,12 @@ def release_metadata(row):
         quality = "SD"
     if not quality:
         quality = next(iter(view.get("источник_по_названию", [])), "")
-    return ReleaseMetadata(audio, " / ".join(video), quality, voiceovers, named_voiceovers)
+    # Look for audio tags after the technical part of the name, outside subtitle labels.
+    marker = re.search(r"(?<!\d)\d{3,4}[piр](?!\w)|\b(?:web[ ._-]?(?:dl|rip)|dvdrip|bluray|mkv|avi|mp4)\b", title, re.I)
+    title_audio = re.split(SUBTITLES, title[marker.end():], maxsplit=1, flags=re.I)[0] if marker else ""
+    original = ("по метаданным" if any(ORIGINAL_AUDIO.search(value) for value in (*languages, *labelled))
+                else "по названию релиза" if ORIGINAL_AUDIO.search(title_audio) else "")
+    return ReleaseMetadata(audio, " / ".join(video), quality, voiceovers, named_voiceovers, original)
 
 
 def arr_quality_name(row):
@@ -594,15 +605,15 @@ class Acquisition:
         requests = [service.collection(), service.roots(), service.profiles(), service.get("indexer"),
                     self.ops.db.preferences(actor.key)]
         if batch and self.ops.c.prowlarr.url:
-            requests.append(self.prowlarr_client_error(kind))
+            requests.append(self.prowlarr_category(kind))
         return SearchInputs(*await asyncio.gather(*requests), sonarr_gate=asyncio.Lock() if batch else None)
 
-    async def prowlarr_client_error(self, kind):
+    async def prowlarr_category(self, kind):
         try:
-            await self.ops.prowlarr.import_client(kind)
+            category, _ = await self.ops.import_client(kind)
         except ServiceError as exc:
-            return str(exc)
-        return ""
+            return "", str(exc)
+        return category, ""
 
     async def interactive_releases(self, service, item_id, season, available):
         if not available or service.kind == "Sonarr" and time.monotonic() < self.sonarr_retry_at:
@@ -664,14 +675,12 @@ class Acquisition:
             if not rows and term != search_title:
                 rows = await self.ops.prowlarr.search(search_title)
         eligible = []
-        prefs = inputs.preferences
+        prefs = {"audio_preference": "ru", **inputs.preferences}
         minimum = max(1, prefs.get("min_seeds") or 0)
-        maximum = prefs.get("max_movie_gib") if kind == "movie" else None
-        client_error = ""
+        episode_count = (season_episode_total(existing or media, request.season) or 0) if kind == "series" else None
+        import_category, client_error = "", ""
         if fallback_query and rows:
-            client_error = inputs.prowlarr_error
-            if client_error is None:
-                client_error = await self.prowlarr_client_error(kind)
+            import_category, client_error = inputs.prowlarr_import or await self.prowlarr_category(kind)
         queued_hashes, queued_titles = set(), set()
         if request.redownload and rows and self.ops.c.qb_url:
             try:
@@ -720,18 +729,22 @@ class Acquisition:
                 excluded = "Раздача уже есть в qBittorrent"
             elif isinstance(free, int) and row["size"] > free:
                 excluded = "На диске недостаточно места"
-            elif maximum and row["size"] > maximum * 1024**3:
-                excluded = "Превышено ограничение размера"
             elif request.quality and proof.quality != request.quality:
                 excluded = f"Требуется {request.quality}"
             else:
-                excluded = "" if proof.audio and proof.video else "Не хватает сведений об озвучке или формате видео"
+                count = episode_count
+                if count == 0 and (pack := PACK_RANGE.search(row["title"])) and pack["total"]:
+                    count = int(pack["total"])
+                excluded = release_preference_rejection(row, prefs, episode_count=count,
+                                                        russian=bool(proof.audio), original=bool(proof.original))
+                if not excluded and not proof.video:
+                    excluded = "Не хватает сведений о формате видео"
             checked.append((row, proof, excluded, seed_warning))
         verified = [(row, proof, warning) for row, proof, excluded, warning in checked if not excluded]
         approved = [(row, proof, warning) for row, proof, warning in verified if not rejected(row)]
         manual = [(row, proof, warning) for row, proof, warning in verified
                   if (warning and seed_rejection_minimum(row))
-                  or (proof.audio == "по метаданным" and profile_quality_rejection(row))]
+                  or ("по метаданным" in (proof.audio, proof.original) and profile_quality_rejection(row))]
         candidates = approved + manual
         source = "Prowlarr" if fallback_query else service.kind
         if not candidates:
@@ -751,7 +764,7 @@ class Acquisition:
                 row, proof, _ = verified[0]
                 reason = ("качество распознано как неизвестное" if profile_quality_rejection(row) == UNKNOWN_QUALITY
                           else "раздача отклонена правилами сервиса")
-                return SearchResult(f"«{series_label(media)}» · {proof.quality} · {proof.video} · русская озвучка.\n"
+                return SearchResult(f"«{series_label(media)}» · {proof.quality} · {proof.video}.\n"
                                     f"{service.kind} отклонил релиз в профиле {profile['name']}: {reason}.", details)
             reach = f" в {request.quality}" if request.quality else ""
             season = f" · сезон {request.season}" if request.season is not None else ""
@@ -769,10 +782,11 @@ class Acquisition:
             size = row["size"] / 1000**3
             size_text = f"{size:.1f} ГБ" if size >= 1 else f"{row['size'] / 1000**2:.0f} МБ"
             season = f" · сезон {request.season}" if request.season is not None else ""
-            manual_quality = bool(profile_quality_rejection(row)) or (not existing and proof.audio == "по метаданным")
+            manual_quality = bool(profile_quality_rejection(row)) or (
+                not existing and "по метаданным" in (proof.audio, proof.original))
             note = ""
             if fallback_query:
-                note = f"Через Prowlarr · категория qBittorrent «{IMPORT_CATEGORY[kind]}» для импорта в {service.kind}.\n"
+                note = f"Через Prowlarr · категория qBittorrent «{import_category}» для импорта в {service.kind}.\n"
             elif manual_quality:
                 note = (f"Ручная загрузка · {service.kind} отклонил качество в профиле.\n" if existing else
                         f"Ручная загрузка возможна, если {service.kind} отклонит только качество.\n")
@@ -780,7 +794,7 @@ class Acquisition:
             if request.redownload:
                 note += f"Повторная загрузка. Импорт новой версии зависит от профиля {service.kind}.\n"
             title = (f"«{series_label(media)}»{season}\n{quality or 'качество не указано'} · {proof.video} · {size_text}\n"
-                     f"Русская озвучка — {proof.audio_summary}\nИмпорт в {folder} · профиль {profile['name']}\n"
+                     f"{proof.audio_summary or 'Озвучка не указана'}\nИмпорт в {folder} · профиль {profile['name']}\n"
                      f"Релиз {row['title'][:210]}\n{note}"
                      + (seed_warning + "\n" if seed_warning else "") + "\nСкачать?")
             info_hash = row.get("infoHash")
@@ -792,7 +806,8 @@ class Acquisition:
                                      manual_seeds=bool(seed_warning),
                                      redownload=request.redownload,
                                      prowlarr_indexer_id=row.get("indexerId") if fallback_query else None,
-                                     prowlarr_query=fallback_query, queue_title=queue_title or None,
+                                     prowlarr_query=fallback_query, import_category=import_category or None,
+                                     queue_title=queue_title or None,
                                      info_hash=info_hash if isinstance(info_hash, str)
                                      and re.fullmatch(r"[a-fA-F0-9]{40}(?:[a-fA-F0-9]{24})?", info_hash) else None)
             return ReleaseOffer(title, plan)
@@ -813,16 +828,15 @@ class Acquisition:
             row, proof, _ = pick
             metadata = f"{row['title']} {proof.video} {proof.quality}".casefold()
             return (voiceover_rank(voiceovers, proof.voiceovers + proof.named_voiceovers),
-                    sum(term in metadata for term in preferences), quality_rank.get(proof.quality, 0),
+                    sum(term in metadata for term in preferences) + 2 * preferred_group(row, prefs),
+                    quality_rank.get(proof.quality, 0),
                     proof.audio == "по метаданным", row.get("seeders") or 0)
 
         picks = [pick for pick in candidates if not pick[2] and id(pick[0]) in offers]
         best_row = max(picks, default=(None, None, ""), key=lambda pick: (not rejected(pick[0]), rank(pick)))[0]
         preferred = offers.get(id(best_row))
-        order = {}
-        if voiceovers:
-            ordered = sorted(candidates, key=lambda pick: (not pick[2], rank(pick)), reverse=True)
-            order = {id(row): index for index, (row, _, _) in enumerate(ordered)}
+        ordered = sorted(candidates, key=lambda pick: (not pick[2], rank(pick)), reverse=True)
+        order = {id(row): index for index, (row, _, _) in enumerate(ordered)}
         details = tuple(release_detail(row, proof, excluded or blocked.get(id(row), ""), row is best_row,
                                        source, offers.get(id(row)), warning)
                         for row, proof, excluded, warning in
@@ -891,13 +905,17 @@ class Acquisition:
             if existing and (existing.get("qualityProfileId") != plan.profile_id or
                              not PurePosixPath(existing.get("path") or "/").is_relative_to(plan.root_path)):
                 raise ServiceError(service.kind, "расположение или профиль изменились. Повторите поиск")
+            prowlarr_client = None
+            if plan.prowlarr_query and plan.prowlarr_indexer_id:
+                expected = plan.import_category or LEGACY_IMPORT_CATEGORY[plan.kind]
+                prowlarr_client = await self.ops.import_client(plan.kind, expected)
             if not existing:
                 existing = await service.add(plan.external_id, plan.profile_id, plan.root_id,
                                              monitored=False, season=plan.season)
             if not PurePosixPath(existing.get("path") or "/").is_relative_to(plan.root_path):
                 raise ServiceError(service.kind, "путь записи отличается от согласованной папки")
-            if plan.prowlarr_query and plan.prowlarr_indexer_id:
-                return await self.execute_prowlarr(plan, existing)
+            if prowlarr_client:
+                return await self.execute_prowlarr(plan, existing, *prowlarr_client)
             added = "Позиция добавлена без автопоиска. " if plan.item_id is None else ""
             try:
                 rows = await service.acquisition_releases(existing["id"], plan.season)
@@ -933,9 +951,8 @@ class Acquisition:
                             exc.status) from None
             return f"Релиз отправлен в очередь. Импорт в {existing.get('path') or plan.root_path}."
 
-    async def execute_prowlarr(self, plan, media):
+    async def execute_prowlarr(self, plan, media, category, client_id):
         service = self.ops.prowlarr
-        client_id = await service.import_client(plan.kind)
         rows = await service.search(plan.prowlarr_query)
         if not any(row.get("guid") == plan.release_guid and row.get("indexerId") == plan.prowlarr_indexer_id
                    and same_indexer(row.get("indexer") or "") == same_indexer(plan.indexer)
@@ -945,7 +962,6 @@ class Acquisition:
                    and matching_release(row, media, plan.kind, plan.season)
                    for row in rows):
             raise ServiceError("Prowlarr", "подтверждённая раздача изменилась или недоступна")
-        category = IMPORT_CATEGORY[plan.kind]
         name = sonarr_queue_title(plan.release_title, media, plan.season) if plan.kind == "series" else ""
         pending_rename, previous = False, set()
         if name:
@@ -1005,6 +1021,7 @@ class Acquisition:
         if ((parsed.get("series") or {}).get("id") == plan.item_id
                 and (parsed.get("parsedEpisodeInfo") or {}).get("seasonNumber") == plan.season):
             torrents = await self.ops.qb.list(hashes=hash_)
-            if any(row.get("hash") == hash_ and row.get("category") == IMPORT_CATEGORY["series"]
+            if any(row.get("hash") == hash_ and row.get("category") == (
+                    plan.import_category or LEGACY_IMPORT_CATEGORY["series"])
                    and row.get("name") == plan.release_title for row in torrents):
                 await self.ops.qb.rename(hash_, plan.queue_title)
