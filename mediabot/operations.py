@@ -100,6 +100,7 @@ class Operations:
         self.qb = QBittorrent(qb_http, config)
         self.acquisition = Acquisition(self)
         self.guided_jobs = GuidedJobs(self)
+        self.disk_identity = files.DiskIdentity(db, (config.radarr.url, config.sonarr.url))
         self.refs = {}
 
     def actor(self, user):
@@ -468,6 +469,8 @@ class Operations:
         return {**report, "torrent_bytes": downloaded}
 
     async def catalog_disks(self, *, with_sizes):
+        observed_at = time.monotonic()
+
         async def read(fetch):
             try:
                 async with asyncio.timeout(5):
@@ -483,7 +486,7 @@ class Operations:
             return kind, roots, disks, items[0] if items else None
 
         reports = await asyncio.gather(*(report(kind, arr) for kind, arr in self.arr.items() if arr.endpoint.url))
-        return files.catalog_disk_summary(reports, self.c.media_disk_aliases)
+        return await self.disk_identity.merge(files.catalog_disk_summary(reports), observed_at=observed_at)
 
     async def propose(self, actor, operation, args, title, physical=False):
         if not (actor.admin and actor.telegram):

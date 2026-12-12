@@ -8,7 +8,6 @@ services:
     network_mode: host
     environment:
       TZ: "Europe/Moscow"
-      # MEDIA_DISK_ALIASES: "sonarr:/tv=Медиатека,radarr:/movies=Медиатека,radarr:/Mult=Медиатека"
 
       TELEGRAM_BOT_TOKEN: "PUT_YOUR_TELEGRAM_BOT_TOKEN_HERE"
       TELEGRAM_ALLOWED_USERS: "123456789"

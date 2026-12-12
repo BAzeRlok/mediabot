@@ -87,18 +87,6 @@ def speech_provider(name):
     return value
 
 
-def disk_aliases(value):
-    aliases = {}
-    for entry in value.split(",") if value else ():
-        source, sep, alias = entry.rpartition("=")
-        service, colon, path = source.strip().partition(":")
-        if (not sep or not colon or service not in {"sonarr", "radarr"} or not path.strip()
-                or not re.fullmatch(r"[\w .-]{1,60}", alias.strip())):
-            raise ValueError("MEDIA_DISK_ALIASES: ожидается sonarr:/путь=имя,radarr:/путь=имя")
-        aliases[f"{service}:{path.strip()}"] = alias.strip()
-    return aliases
-
-
 @dataclass(frozen=True)
 class Endpoint:
     url: str = ""
@@ -140,7 +128,6 @@ class Settings:
     deepseek_tts_voice: str = ""
     poll_seconds: int = 90
     low_disk_gib: int = 25
-    media_disk_aliases: dict[str, str] = field(default_factory=dict)
     confirmation_seconds: int = 300
     log_level: str = "INFO"
 
@@ -181,7 +168,6 @@ class Settings:
             google_tts_voice=env("GOOGLE_TTS_VOICE"), deepseek_tts_voice=env("DEEPSEEK_TTS_VOICE"),
             poll_seconds=max(30, int(env("POLL_SECONDS", "90"))),
             low_disk_gib=max(1, int(env("LOW_DISK_GIB", "25"))),
-            media_disk_aliases=disk_aliases(env("MEDIA_DISK_ALIASES")),
             confirmation_seconds=min(900, max(30, int(env("CONFIRMATION_SECONDS", "300")))),
             log_level=env("LOG_LEVEL", "INFO"),
         )

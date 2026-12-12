@@ -28,7 +28,7 @@ from mediabot.clients.prowlarr import filter_releases
 from mediabot.cloud_voice import CloudVoice, speech_request
 from mediabot.config import Endpoint, Settings, WyomingConfigError
 from mediabot.db import Database
-from mediabot.files import catalog_disk_summary
+from mediabot.files import DiskIdentity, catalog_disk_summary
 from mediabot.health import healthy
 from mediabot.notifications import Notifications, quiet
 from mediabot.operations import Actor, Operations
@@ -801,12 +801,17 @@ class PersistenceTests(Harness):
             requests.append(endpoint)
             return httpx.Response(200, json=payloads[req.url.host][endpoint])
 
-        aliases = {"radarr:/media": "Медиатека", "sonarr:/tv": "Медиатека"}
         ops = await self.ops(handler, replace(self.config, radarr=Endpoint("http://radarr"),
-                                              sonarr=Endpoint("http://sonarr"), media_disk_aliases=aliases))
+                                              sonarr=Endpoint("http://sonarr")))
+        first = await ops.server(ops.actor(1), m.Server(view="disk_summary"))
+        self.assertEqual(len(first["disks"]), 3)
+        for change in (1, 2):
+            payloads["radarr"]["diskspace"][1]["freeSpace"] = main["freeSpace"] - 4096 * change
+            payloads["sonarr"]["diskspace"][0]["freeSpace"] = main["freeSpace"] - 4096 * change
+            await ops.catalog_disks(with_sizes=False)
         summary = await ops.server(ops.actor(1), m.Server(view="disk_summary"))
         text = disk_overview(summary)
-        self.assertIn("Диск 1 · Медиатека\nСвободно - 1.5 ТБ из 4 ТБ\nФильмы 190 ГБ\nСериалы 1.7 ТБ", text)
+        self.assertIn("Диск 1 · /media, /tv\nСвободно - 1.5 ТБ из 4 ТБ\nФильмы 190 ГБ\nСериалы 1.7 ТБ", text)
         self.assertIn("Диск 2 · radarr:/media/second\nСвободно - 250 ГБ из 500 ГБ\nМультфильмы 16 ГБ", text)
         self.assertEqual(len(summary["disks"]), 2)
 
@@ -814,6 +819,45 @@ class PersistenceTests(Harness):
         rows = await ops.server(None, m.Server(view="disk"))
         self.assertEqual([disk["раздел"] for disk in rows], ["Фильмы / Сериалы", "Мультфильмы"])
         self.assertEqual(sorted(requests), ["diskspace", "diskspace", "rootfolder", "rootfolder"])
+
+    async def test_disk_matching_requires_changes_and_survives_restart(self):
+        mounts = ("radarr:/movies", "radarr:/Mult", "sonarr:/tv")
+
+        def report(free, *, different=False, other=None):
+            readings = dict.fromkeys(mounts, free)
+            if different:
+                readings[mounts[-1]] += 4096
+            if other is not None:
+                readings["radarr:/other"] = other
+            return {"disks": [{"id": mount, "label": mount, "mounts": [mount],
+                               "free_bytes": available, "total_bytes": 100_000, "used_bytes": 100_000 - available,
+                               "categories": [{"name": "Фильмы", "bytes": 1000}]}
+                              for mount, available in readings.items()]}
+
+        ids = DiskIdentity(self.db, ("http://radarr", "http://sonarr"))
+        # An idle disk and any other disk with the same exact counters remain distinct.
+        for index in range(1, 5):
+            view = await ids.merge(report(50_000, other=50_000), observed_at=index)
+            self.assertEqual(len(view["disks"]), 4)
+        await ids.merge(report(45_904), observed_at=5)
+        view = await ids.merge(report(41_808), observed_at=6)
+        self.assertEqual(len(view["disks"]), 1)
+        self.assertEqual(view["disks"][0]["mounts"], sorted(mounts))
+        self.assertEqual(view["disks"][0]["categories"], [{"name": "Фильмы", "bytes": 3000}])
+        for index in range(7, 17):
+            view = await ids.merge(report(41_808, other=20_000 + index), observed_at=index)
+            self.assertEqual(len(view["disks"]), 2)
+
+        async with Database(self.db.path) as restarted:
+            ids = DiskIdentity(restarted, ("http://radarr", "http://sonarr"))
+            view = await ids.merge(report(41_808), observed_at=1)
+            self.assertEqual(len(view["disks"]), 1)
+            # A request that started earlier cannot invalidate a newer observation.
+            await ids.merge(report(50_000, different=True), observed_at=0)
+            view = await ids.merge(report(37_712), observed_at=2)
+            self.assertEqual(len(view["disks"]), 1)
+            view = await ids.merge(report(33_616, different=True), observed_at=3)
+            self.assertEqual(len(view["disks"]), 2)
 
     async def test_distinct_equal_disks_keep_separate_low_space_alerts(self):
         gib = 1024**3
@@ -833,6 +877,21 @@ class PersistenceTests(Harness):
         await notifier.poll_disk()
         await notifier.deliver(12)
         bot.send_message.assert_awaited_once_with(1, "Мало места · sonarr:/first, ниже 25 ГиБ")
+
+    async def test_grouping_a_low_disk_does_not_repeat_the_alert(self):
+        gib = 1024**3
+        ops = await self.ops()
+        disk = {"id": "radarr:/movies", "label": "/movies", "mounts": ["radarr:/movies"], "free_bytes": 40 * gib}
+        low = disk | {"free_bytes": 20 * gib}
+        merged = low | {"label": "/movies, /tv", "mounts": ["radarr:/movies", "sonarr:/tv"]}
+        ops.catalog_disks = AsyncMock(side_effect=[{"disks": [d]} for d in (disk, low, merged)])
+        await self.db.update_preferences("tg:1", {"notifications": ["disk"]})
+        bot = AsyncMock()
+        notifier = Notifications(ops, bot, Redactor(()))
+        for _ in range(3):
+            await notifier.poll_disk()
+            await notifier.deliver(12)
+        bot.send_message.assert_awaited_once_with(1, "Мало места · /movies, ниже 25 ГиБ")
 
     async def test_qb_download_size_without_local_mount(self):
         ops = await self.ops(settings=replace(self.config, qb_url="http://qb"))

@@ -118,10 +118,25 @@ class Notifications:
 
     async def poll_disk(self):
         report = await self.ops.catalog_disks(with_sizes=False)
-        names = {disk["id"]: disk["label"] for disk in report["disks"]}
-        current = {disk["id"]: disk["free_bytes"] < self.c.low_disk_gib * 1024**3 for disk in report["disks"]}
-        await self.changes("disk:v2", current, "disk", lambda key, low, old:
-                           f"Мало места · {names[key]}, ниже {self.c.low_disk_gib} ГиБ" if low else None)
+        key = "disk:v3"
+        previous = await self.db.snapshot(key)
+        current = dict(previous or {})
+        alerts = []
+        for disk in report["disks"]:
+            mounts = disk["mounts"]
+            low = disk["free_bytes"] < self.c.low_disk_gib * 1024**3
+            if previous is not None and low and not any(previous.get(mount) for mount in mounts):
+                alerts.append(f"Мало места · {disk['label']}, ниже {self.c.low_disk_gib} ГиБ")
+            for mount in mounts:
+                current.pop(mount, None)
+                current[mount] = low
+        if current == previous:
+            return
+        events = []
+        if alerts:
+            async for actor in self.users("disk"):
+                events.extend((actor, "disk", self.redact.text(message)[:800]) for message in alerts)
+        await self.db.record_events(key, dict(list(current.items())[-256:]), events)
 
     async def poll_indexers(self):
         if not self.c.prowlarr.url:

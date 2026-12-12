@@ -1,7 +1,12 @@
+import asyncio
+from hashlib import sha256
+from itertools import combinations
 from pathlib import PurePosixPath, PureWindowsPath
 
 CATEGORIES = {"movies": "Фильмы", "tv": "Сериалы", "animation": "Мультфильмы"}
 ANIMATION_ROOTS = {"mult", "multfilm", "multfilmy", "multiki", "animation", "cartoons", "мультфильмы", "мультики"}
+DISK_OBSERVATIONS = 8
+MATCHING_FREE_VALUES = 3
 
 
 def catalog_path(value):
@@ -19,9 +24,8 @@ def catalog_item_size(kind, item):
     return (item.get("movieFile") or {}).get("size") if size is None else size
 
 
-def catalog_disk_summary(reports, aliases=None):
+def catalog_disk_summary(reports):
     volumes = {}
-    aliases = aliases or {}
     for kind, roots, disks, items in reports:
         capacities = {}
         for row in disks or []:
@@ -56,12 +60,8 @@ def catalog_disk_summary(reports, aliases=None):
         for root, mount in by_root.items():
             total, free = capacities[mount]
             mount_id = f"{service}:{mount.as_posix()}"
-            alias = aliases.get(mount_id)
-            disk_id = f"alias:{alias}" if alias else mount_id
-            volume = volumes.setdefault(disk_id, {"total_bytes": total, "free_bytes": free,
-                                                  "label": alias or mount_id, "categories": {}})
-            volume["total_bytes"] = min(volume["total_bytes"], total)
-            volume["free_bytes"] = min(volume["free_bytes"], free)
+            volume = volumes.setdefault(mount_id, {"total_bytes": total, "free_bytes": free,
+                                                   "label": mount_id, "categories": {}})
             category = "tv" if kind == "series" else "movies"
             if root.name.casefold() in ANIMATION_ROOTS:
                 category = "animation"
@@ -69,11 +69,90 @@ def catalog_disk_summary(reports, aliases=None):
             previous = categories.get(category, 0)
             categories[category] = previous + sizes[root] if previous is not None and items is not None else None
     return {"disks": [{"id": disk_id, "label": disk["label"],
+                       "mounts": [disk_id],
                        "total_bytes": disk["total_bytes"], "free_bytes": disk["free_bytes"],
                        "used_bytes": disk["total_bytes"] - disk["free_bytes"],
                        "categories": [{"name": label, "bytes": disk["categories"][key]}
                                       for key, label in CATEGORIES.items() if key in disk["categories"]]}
                       for disk_id, disk in volumes.items()]}
+
+
+class DiskIdentity:
+    def __init__(self, db, endpoints):
+        ident = sha256("\0".join(endpoints).encode()).hexdigest()[:16]
+        self.key = "disk-identities:" + ident
+        self.db = db
+        self.lock = asyncio.Lock()
+        self.observed_at = 0.0
+
+    async def merge(self, report, *, observed_at):
+        disks = {disk["id"]: disk for disk in report["disks"]}
+        if not disks:
+            return report
+        frame = {mount: [disk["total_bytes"], disk["free_bytes"]] for mount, disk in disks.items()}
+        async with self.lock:
+            saved = await self.db.snapshot(self.key) or {}
+            samples = saved.get("samples", [])
+            fresh = observed_at >= self.observed_at
+            if fresh and (not samples or frame != samples[-1]):
+                samples = [*samples, frame][-DISK_OBSERVATIONS:]
+            self.observed_at = max(self.observed_at, observed_at)
+            links = {(left, right): total for left, right, total in saved.get("links", [])}
+            remembered = set().union(*(sample.keys() for sample in samples))
+            links = {pair: total for pair, total in links.items() if set(pair) <= remembered}
+            groups = {mount: {mount} for mount in disks}
+            for left, right in combinations(sorted(disks), 2):
+                pair = left, right
+                if frame[left] != frame[right]:
+                    links.pop(pair, None)
+                    continue
+                total = frame[left][0]
+                if links.get(pair) != total:
+                    links.pop(pair, None)
+                    if fresh and matching_space_changes(samples, left, right, total):
+                        links[pair] = total
+                if links.get(pair) == total:
+                    joined = groups[left] | groups[right]
+                    for mount in joined:
+                        groups[mount] = joined
+            state = {"samples": samples, "links": [[*pair, total] for pair, total in sorted(links.items())]}
+            if fresh and state != saved:
+                await self.db.record_events(self.key, state, [])
+        merged = []
+        seen = set()
+        for mount, disk in disks.items():
+            members = sorted(groups[mount])
+            if mount in seen:
+                continue
+            seen.update(members)
+            if len(members) == 1:
+                merged.append(disk)
+                continue
+            categories = {}
+            for member in members:
+                for item in disks[member]["categories"]:
+                    previous = categories.get(item["name"], 0)
+                    size = item["bytes"]
+                    categories[item["name"]] = previous + size if previous is not None and size is not None else None
+            paths = dict.fromkeys(member.split(":", 1)[1] for member in members)
+            merged.append(disk | {"id": members[0], "label": ", ".join(paths),
+                                  "mounts": members, "categories": [
+                                      {"name": name, "bytes": categories[name]}
+                                      for name in CATEGORIES.values() if name in categories]})
+        return {"disks": merged}
+
+
+def matching_space_changes(samples, left, right, total):
+    matched = set()
+    for sample in reversed(samples):
+        if left not in sample or right not in sample:
+            continue
+        if sample[left] != sample[right] or sample[left][0] != total:
+            break
+        matched.add(sample[left][1])
+        if len(matched) >= MATCHING_FREE_VALUES:
+            return True
+    return False
 
 
 def catalog_disk_rows(report):
