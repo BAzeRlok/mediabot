@@ -1,4 +1,5 @@
 import asyncio
+import time
 from hashlib import sha256
 from itertools import combinations
 from pathlib import PurePosixPath, PureWindowsPath
@@ -7,6 +8,9 @@ CATEGORIES = {"movies": "Фильмы", "tv": "Сериалы", "animation": "М
 ANIMATION_ROOTS = {"mult", "multfilm", "multfilmy", "multiki", "animation", "cartoons", "мультфильмы", "мультики"}
 DISK_OBSERVATIONS = 8
 MATCHING_FREE_VALUES = 3
+FREE_SPACE_DRIFT = 64 * 1024**2
+DIVERGENT_READINGS = 3
+DIVERGENT_INTERVAL = 30
 
 
 def catalog_path(value):
@@ -98,24 +102,47 @@ class DiskIdentity:
                 samples = [*samples, frame][-DISK_OBSERVATIONS:]
             self.observed_at = max(self.observed_at, observed_at)
             links = {(left, right): total for left, right, total in saved.get("links", [])}
+            conflicts = {(left, right): (count, checked) for left, right, count, checked in saved.get("conflicts", [])}
             remembered = set().union(*(sample.keys() for sample in samples))
             links = {pair: total for pair, total in links.items() if set(pair) <= remembered}
+            conflicts = {pair: reading for pair, reading in conflicts.items() if set(pair) <= remembered}
             groups = {mount: {mount} for mount in disks}
+            blocked = set()
+            now = int(time.time())
             for left, right in combinations(sorted(disks), 2):
                 pair = left, right
-                if frame[left] != frame[right]:
+                total, left_free = frame[left]
+                right_total, right_free = frame[right]
+                difference = abs(left_free - right_free)
+                if total != right_total:
                     links.pop(pair, None)
+                    conflicts.pop(pair, None)
+                    blocked.add(pair)
                     continue
-                total = frame[left][0]
                 if links.get(pair) != total:
                     links.pop(pair, None)
-                    if fresh and matching_space_changes(samples, left, right, total):
+                    if fresh and difference <= FREE_SPACE_DRIFT and matching_space_changes(samples, left, right, total):
                         links[pair] = total
-                if links.get(pair) == total:
-                    joined = groups[left] | groups[right]
+                        conflicts.pop(pair, None)
+                if links.get(pair) == total and fresh:
+                    if difference <= FREE_SPACE_DRIFT:
+                        conflicts.pop(pair, None)
+                    else:
+                        count, checked = conflicts.get(pair, (0, 0))
+                        if not count or now - checked >= DIVERGENT_INTERVAL:
+                            conflicts[pair] = count + 1, now
+                if conflicts.get(pair, (0, 0))[0] >= DIVERGENT_READINGS:
+                    links.pop(pair, None)
+                    blocked.add(pair)
+            for left, right in sorted(links):
+                if left not in groups or right not in groups or groups[left] is groups[right]:
+                    continue
+                joined = groups[left] | groups[right]
+                if not any(a in joined and b in joined for a, b in blocked):
                     for mount in joined:
                         groups[mount] = joined
-            state = {"samples": samples, "links": [[*pair, total] for pair, total in sorted(links.items())]}
+            state = {"samples": samples, "links": [[*pair, total] for pair, total in sorted(links.items())],
+                     "conflicts": [[*pair, count, checked] for pair, (count, checked) in sorted(conflicts.items())]}
             if fresh and state != saved:
                 await self.db.record_events(self.key, state, [])
         merged = []
@@ -135,8 +162,11 @@ class DiskIdentity:
                     size = item["bytes"]
                     categories[item["name"]] = previous + size if previous is not None and size is not None else None
             paths = dict.fromkeys(member.split(":", 1)[1] for member in members)
+            # The services can measure the same disk at slightly different times.
+            free = min(disks[member]["free_bytes"] for member in members)
             merged.append(disk | {"id": members[0], "label": ", ".join(paths),
-                                  "mounts": members, "categories": [
+                                  "mounts": members, "free_bytes": free, "used_bytes": disk["total_bytes"] - free,
+                                  "categories": [
                                       {"name": name, "bytes": categories[name]}
                                       for name in CATEGORIES.values() if name in categories]})
         return {"disks": merged}
@@ -147,9 +177,12 @@ def matching_space_changes(samples, left, right, total):
     for sample in reversed(samples):
         if left not in sample or right not in sample:
             continue
-        if sample[left] != sample[right] or sample[left][0] != total:
+        left_total, left_free = sample[left]
+        right_total, right_free = sample[right]
+        if left_total != total or right_total != total or abs(left_free - right_free) > FREE_SPACE_DRIFT:
             break
-        matched.add(sample[left][1])
+        if left_free == right_free:
+            matched.add(left_free)
         if len(matched) >= MATCHING_FREE_VALUES:
             return True
     return False

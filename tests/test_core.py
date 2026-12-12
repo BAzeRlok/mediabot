@@ -857,7 +857,44 @@ class PersistenceTests(Harness):
             view = await ids.merge(report(37_712), observed_at=2)
             self.assertEqual(len(view["disks"]), 1)
             view = await ids.merge(report(33_616, different=True), observed_at=3)
-            self.assertEqual(len(view["disks"]), 2)
+            self.assertEqual(len(view["disks"]), 1)
+            self.assertEqual(view["disks"][0]["free_bytes"], 33_616)
+            self.assertEqual(view["disks"][0]["used_bytes"], 100_000 - 33_616)
+
+    async def test_disk_matching_ignores_short_drifts_and_confirms_a_sustained_split(self):
+        mib = 1024**2
+        ids = DiskIdentity(self.db, ("http://radarr", "http://sonarr"))
+        mounts = ("radarr:/Mult", "radarr:/movies", "sonarr:/tv")
+
+        async def sample(second, difference=0, size_change=0):
+            free = {mounts[0]: 900 * mib - second * 4096,
+                    mounts[1]: 900 * mib - second * 4096 + difference * mib // 2,
+                    mounts[2]: 900 * mib - second * 4096 + difference * mib}
+            total = {mount: (2000 + (size_change if mount == mounts[2] else 0)) * mib for mount in mounts}
+            report = {"disks": [{"id": mount, "label": mount, "mounts": [mount],
+                                 "total_bytes": total[mount], "free_bytes": free[mount],
+                                 "used_bytes": total[mount] - free[mount], "categories": []}
+                                for mount in mounts]}
+            with patch("mediabot.files.time.time", return_value=1000 + second):
+                result = await ids.merge(report, observed_at=second)
+            return result["disks"]
+
+        # A small offset between samples does not erase the exact matches already collected.
+        self.assertEqual(len(await sample(1)), 3)
+        self.assertEqual(len(await sample(2, 20)), 3)
+        self.assertEqual(len(await sample(3)), 3)
+        self.assertEqual(len(await sample(4)), 1)
+        self.assertEqual(len(await sample(35, 100)), 1)
+        self.assertEqual(len(await sample(36, 100)), 1)
+        self.assertEqual(len(await sample(38, 0)), 1)
+        self.assertEqual(len(await sample(40, 100)), 1)
+        self.assertEqual(len(await sample(70, 100)), 1)
+        groups = [disk["mounts"] for disk in await sample(100, 100)]
+        # The middle path is within tolerance of both readings, but cannot bridge a confirmed conflict.
+        self.assertEqual(len(groups), 2)
+        self.assertFalse(any(mounts[0] in group and mounts[2] in group for group in groups))
+        self.assertFalse(any(mounts[0] in disk["mounts"] and mounts[2] in disk["mounts"]
+                             for disk in await sample(101, size_change=32)))
 
     async def test_distinct_equal_disks_keep_separate_low_space_alerts(self):
         gib = 1024**3
