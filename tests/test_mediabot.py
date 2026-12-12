@@ -774,6 +774,33 @@ class GuidedDownloadTests(Harness):
         self.assertTrue(any("Дневная сводка" in text for text in buttons))
         self.assertTrue(any("Загрузки" in text for text in buttons))
 
+    async def test_media_groups_preferences_and_voice_language_has_its_own_screen(self):
+        ops, actor = await self.set_up_download()
+        config = replace(ops.c, stt_host="whisper", jellyfin=Endpoint("http://jellyfin"))
+        self.tg.ops.c = config
+        await self.tg.route(None, actor, "settings")
+        main = {item.callback_data for row in self.tg.display.await_args.args[2].inline_keyboard for item in row}
+        self.assertIn("s:media", main)
+        self.assertTrue({"s:video", "s:audio", "s:favorites", "s:torrents", "s:jellyfin"}.isdisjoint(main))
+        await self.tg.handle_callback(None, actor, "s:media")
+        media = {item.callback_data for row in self.tg.display.await_args.args[2].inline_keyboard for item in row}
+        self.assertTrue({"s:video", "s:audio", "s:favorites", "s:torrents", "s:jellyfin", "s:confirmation"} <= media)
+        await self.tg.handle_callback(None, actor, "s:audio")
+        self.assertEqual(self.tg.display.await_args.args[2].inline_keyboard[-1][0].callback_data, "s:media")
+        await self.tg.handle_callback(None, actor, "s:voice")
+        options = {item.callback_data for row in self.tg.display.await_args.args[2].inline_keyboard for item in row}
+        self.assertIn("s:voice-language", options)
+        self.assertTrue({"s:voice:ru", "s:voice:en"}.isdisjoint(options))
+        await self.tg.handle_callback(None, actor, "s:voice-language:en")
+        self.assertEqual((await ops.db.preferences(actor.key))["stt_language"], "en")
+        self.assertIn("Язык распознавания", self.tg.display.await_args.args[1])
+
+    async def test_service_dashboard_renders_ai_status(self):
+        ops, actor = await self.set_up_download()
+        ops.status = AsyncMock(return_value={"Sonarr": "4.0", "AI": "AI: deepseek · deepseek-flash · HTTP 401"})
+        await self.tg.route(None, actor, "status")
+        self.assertIn("\nAI · deepseek · deepseek-flash · HTTP 401", self.tg.display.await_args.args[1])
+
     async def test_seed_only_rejection_in_arr_is_overridden_only_after_manual_selection(self):
         ops, actor = await self.set_up_download(existing=True)
         self.release.update(seeders=0, approved=False, rejected=True,

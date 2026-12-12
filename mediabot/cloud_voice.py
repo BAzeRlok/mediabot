@@ -17,7 +17,9 @@ GOOGLE_SCOPES = ["https://www.googleapis.com/auth/cloud-platform"]
 GOOGLE_TTS = "https://texttospeech.googleapis.com/v1"
 GOOGLE_STT = "https://speech.googleapis.com/v2"
 DEEPSEEK_SPEECH = "https://api.deepseek.com/v1/tools"
+DEEPSEEK_MODELS = "https://api.deepseek.com/models"
 RUSSIAN = re.compile(r"[а-яё]", re.I)
+GOOGLE_PROJECT = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 
 
 def sources(settings, task):
@@ -135,6 +137,23 @@ class CloudVoice:
             pass
         raise ServiceError(service, "голосовой API вернул неожиданный ответ")
 
+    async def status(self, task):
+        provider = getattr(self.c, task + "_api_provider")
+        service = API_NAMES[provider]
+        if provider == "deepseek":
+            result = await self.json_response(service, "GET", DEEPSEEK_MODELS, headers=self.deepseek_headers())
+            if not isinstance(result.get("data"), list):
+                raise ServiceError(service, "неожиданный список моделей")
+        elif task == "tts":
+            await self.voices(self.c.language)
+        else:
+            headers, project = await self.google_headers(GOOGLE_STT, "GET")
+            if not GOOGLE_PROJECT.fullmatch(project or ""):
+                raise ServiceError(service, "укажите GOOGLE_CLOUD_PROJECT")
+            route = f"{GOOGLE_STT}/projects/{project}/locations/global/recognizers"
+            await self.json_response(service, "GET", route, headers=headers, params={"pageSize": 1})
+        return f"{service} · API доступен"
+
     async def transcribe(self, ogg, language):
         service = API_NAMES[self.c.stt_api_provider]
         if not ogg or len(ogg) > MAX_AUDIO:
@@ -156,7 +175,7 @@ class CloudVoice:
         except (OSError, ValueError, TimeoutError):
             raise ServiceError("Google Cloud", "не удалось подготовить аудио для распознавания") from None
         headers, project = await self.google_headers(GOOGLE_STT, "POST")
-        if not project or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", project):
+        if not GOOGLE_PROJECT.fullmatch(project or ""):
             raise ServiceError("Google Cloud", "укажите GOOGLE_CLOUD_PROJECT")
         route = f"{GOOGLE_STT}/projects/{project}/locations/global/recognizers/_:recognize"
         chunk_size = FORMAT["rate"] * 2 * 55

@@ -7,7 +7,8 @@ import httpx
 from pydantic import ValidationError
 
 from .availability import format_movie_downloads, movie_question
-from .clients.http import API, ServiceError
+from .clients.ai import ChatAPI
+from .clients.http import ServiceError
 from .discovery import PremiereResults, clean_overview, discovery_request, recent_premieres, russian_overview
 from .models import SeriesDownloads
 from .operations import MUTATION, TOOLS
@@ -71,10 +72,9 @@ class Redactor:
 
 
 class Assistant:
-    def __init__(self, ops, http):
+    def __init__(self, ops, http=None):
         self.ops, self.c = ops, ops.c
-        self.api = API(http, "AI", self.c.ai, "Authorization")
-        self.api.headers = {"Authorization": f"Bearer {self.c.ai.key}"} if self.c.ai.key else {}
+        self.api = ops.ai if http is None else ChatAPI(http, self.c)
         self.redact = Redactor(self.c.secrets())
         self.slots = asyncio.Semaphore(3)
         self.overview_translations = {}
@@ -85,9 +85,7 @@ class Assistant:
 
     @property
     def configured(self):
-        return bool(self.c.ai.url and self.c.model and (
-            self.c.ai.key or self.c.ai_provider in {"ollama", "lmstudio", "vllm", "compatible"}
-        ))
+        return self.api.configured
 
     @staticmethod
     def specification(tools):

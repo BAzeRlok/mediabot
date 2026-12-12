@@ -9,12 +9,13 @@ RUN apt-get update \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY --chown=1000:1000 mediabot mediabot
+ARG MEDIABOT_VERSION=dev
+RUN printf '%s\n' "$MEDIABOT_VERSION" > mediabot/_build_version
 ENV TZ=Europe/Moscow
 USER 1000:1000
 STOPSIGNAL SIGTERM
 HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 CMD ["python", "-m", "mediabot.health"]
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["python", "-m", "mediabot"]
-ARG MEDIABOT_VERSION=dev
 LABEL org.opencontainers.image.version=${MEDIABOT_VERSION} \
       org.opencontainers.image.source="https://github.com/BAzeRlok/mediabot"

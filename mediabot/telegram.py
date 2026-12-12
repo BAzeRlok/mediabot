@@ -16,14 +16,14 @@ from .acquisition import (DOWNLOAD_REPLY, YEAR_REPLY, ReleaseDetail, Request, re
                           same_title, season_selection)
 from .availability import is_availability_question
 from .clients.http import ServiceError
-from .cloud_voice import CloudVoice, priority as voice_priority, sources as voice_sources, speech_request, voice_key
+from .cloud_voice import priority as voice_priority, sources as voice_sources, speech_request, voice_key
 from .discovery import (EARLIEST_PREMIERE, PROVIDERS, DiscoveryRequest, PremiereResults, discovery_request,
                         premiere_countries, premiere_keys, premiere_poster, recent_premieres)
 from .notifications import CATEGORIES, LABELS
 from .security import RateLimit, magnet_link, torrent_file
 from .semantic_search import description_search
 from .series import series_label
-from .settings_menu import (OPTIONS, PRESETS, SCHEDULE, parent as settings_parent, preference_input,
+from .settings_menu import (OPTIONS, PRESETS, SCHEDULE, SPEECH_LANGUAGES, parent as settings_parent, preference_input,
                             preference_prompt, preset_screen, screen as settings_screen, setting_button,
                             wants_voiceover_list)
 from .telegram_ui import (COMMANDS, back, button, disk_overview, disk_size, history_preview, keys, label, menu, preview,
@@ -140,7 +140,7 @@ class Guard(BaseMiddleware):
 class Telegram:
     def __init__(self, ops, assistant):
         self.ops, self.ai = ops, assistant
-        self.cloud_voice = CloudVoice(ops.jelly.http, ops.c)
+        self.cloud_voice = ops.cloud_voice
         self.bot = Bot(ops.c.telegram)
         self.dp = Dispatcher()
         self.rate = RateLimit()
@@ -778,7 +778,12 @@ class Telegram:
             rows.insert(0, [button("Диски", "m:disk"), button("Индексаторы", "m:indexers")])
         if target == "files":
             rows.insert(0, [button("Проверить импорт", "m:organize"), button("Диски", "m:disk")])
-        content = disk_overview(result) if target == "disk" else render(result)
+        if target == "disk":
+            content = disk_overview(result)
+        elif target == "status":
+            content = "\n".join(f"{name} · {value.removeprefix(name + ': ')}" for name, value in result.items())
+        else:
+            content = render(result)
         return await self.display(msg, title + "\n\n" + content, keys(rows))
 
     async def page(self, msg, actor, token, page):
@@ -1079,7 +1084,7 @@ class Telegram:
     async def jelly_profiles(self, msg, actor, *, page=0, notice=""):
         profiles = await self.ops.jelly.user_profiles()
         if not profiles:
-            return await self.display(msg, "Нет активных пользователей Jellyfin.", keys([[button("‹ Настройки", "s:main")]]))
+            return await self.display(msg, "Нет активных пользователей Jellyfin.", keys([[button("‹ Медиа", "s:media")]]))
         prefs = await self.ops.db.preferences(actor.key)
         choice = prefs.get("jellyfin_user")
         current = (await self.ops.jelly.user(actor.user)).get("userId")
@@ -1094,7 +1099,7 @@ class Telegram:
             nav.append(self.option(actor, "‹", "jelly-profiles", page - 1))
         if first + 12 < len(profiles):
             nav.append(self.option(actor, "›", "jelly-profiles", page + 1))
-        rows.extend((nav, [button("‹ Настройки", "s:main")]))
+        rows.extend((nav, [button("‹ Медиа", "s:media")]))
         return await self.display(msg, "Профиль Jellyfin" + ("\n\n" + notice if notice else ""), keys(rows))
 
     async def voice_models(self, msg, actor, backend=None, models=None, page=0):
@@ -1161,8 +1166,9 @@ class Telegram:
         if page == "voice" and value == "toggle":
             prefs = await self.ops.db.preferences(actor.key)
             await self.ops.db.update_preferences(actor.key, {"voice_reply": not prefs.get("voice_reply", False)})
-        if page == "voice" and value in {"ru", "en"}:
+        if page in {"voice", "voice-language"} and value in SPEECH_LANGUAGES:
             await self.ops.db.update_preferences(actor.key, {"stt_language": value})
+            return await self.settings(msg, actor, "voice-language")
         if page == "jellyfin":
             return await self.jelly_profiles(msg, actor)
         if page == "confirmation":
@@ -1175,7 +1181,8 @@ class Telegram:
                 raise ServiceError("Бот", "прямую загрузку настраивает администратор")
             if value in {"enable", "disable"}:
                 await self.ops.db.update_preferences(actor.key, {"qb_upload": value == "enable"})
-        if page in {"main", "video", "advanced", "schedule", "favorites", "audio", "voice", "assistant", "confirmation", "torrents"}:
+        if page in {"main", "media", "video", "advanced", "schedule", "favorites", "audio", "voice", "voice-language",
+                    "assistant", "confirmation", "torrents"}:
             return await self.settings(msg, actor, page)
         return await self.settings(msg, actor, "main")
 
@@ -1304,7 +1311,7 @@ class Telegram:
         raw_magnet = text.strip()
         if raw_magnet[:7].casefold() == "magnet:":
             if not await self.ops.upload_allowed(actor):
-                raise ServiceError("qBittorrent", "прямую загрузку может включить администратор в «Настройки → Торренты»")
+                raise ServiceError("qBittorrent", "прямую загрузку включает администратор в «Настройки → Медиа → Торренты»")
             hosts = magnet_link(raw_magnet)
             return await self.show_upload(msg, actor, {"magnet": raw_magnet}, "magnet-ссылка", hosts)
         if is_availability_question(text):
@@ -1477,7 +1484,7 @@ class Telegram:
         doc = message.document
         if not await self.ops.upload_allowed(actor):
             if actor.admin and (doc.file_name or "").casefold().endswith(".torrent"):
-                return await message.answer("Прямое добавление включается в «Настройки → Торренты».")
+                return await message.answer("Прямое добавление включается в «Настройки → Медиа → Торренты».")
             return
         if not (doc.file_name or "").casefold().endswith(".torrent") or (doc.file_size or 1_000_001) > 1_000_000:
             return await message.answer("Поддерживаются файлы .torrent размером до 1 МБ.")

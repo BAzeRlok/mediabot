@@ -75,7 +75,7 @@ class Notifications:
                 log.warning("service_status service=%s state=%s reason=%s",
                             name, state, self.redact.text(value.partition(": ")[2]))
             else:
-                log.info("service_status service=%s state=%s", name, state)
+                log.info("service_status service=%s state=%s detail=%s", name, state, self.redact.text(value))
         self.service_status = status
         await self.changes("status", current, "services", lambda name, state, old:
                            f"{name} снова доступен" if state and old is False else
@@ -213,7 +213,9 @@ class Notifications:
                 jobs = [self.poll_torrents, lambda: update_tracking(self.ops, self.bot, self.redact),
                         lambda: self.ops.guided_jobs.poll(self.bot, self.redact)]
                 if cycle % 4 == 0:
-                    jobs += [self.poll_status, self.poll_disk, self.poll_indexers, self.poll_air,
+                    if cycle or not self.service_status:
+                        jobs.append(self.poll_status)
+                    jobs += [self.poll_disk, self.poll_indexers, self.poll_air,
                              lambda: self.poll_imports("movie"), lambda: self.poll_imports("series"),
                              lambda: self.poll_jelly("Movie", "library", "В Jellyfin появился фильм"),
                              lambda: self.poll_jelly("Episode", "episodes", "В Jellyfin появилась серия")]

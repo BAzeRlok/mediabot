@@ -11,11 +11,13 @@ from zoneinfo import ZoneInfo
 from . import files, models as m
 from .acquisition import Acquisition, release_metadata
 from .availability import jellyfin_episodes, jellyfin_title, nearby_titles, same_media
+from .clients.ai import ChatAPI
 from .clients.arr import Arr, records
 from .clients.http import ServiceError
 from .clients.jellyfin import Jellyfin, played_at
 from .clients.prowlarr import Prowlarr, filter_releases, qb_client_categories
 from .clients.qb import QBittorrent
+from .cloud_voice import CloudVoice
 from .db import ACQUISITION_OPERATIONS
 from .guided_jobs import GuidedJobs
 from .recommendations import rank
@@ -92,12 +94,14 @@ def torrent_step(row):
 
 
 class Operations:
-    def __init__(self, http, qb_http, config, db):
+    def __init__(self, http, qb_http, config, db, *, ai_http=None):
         self.c, self.db = config, db
         self.arr = {"movie": Arr(http, "Radarr", config.radarr), "series": Arr(http, "Sonarr", config.sonarr)}
         self.jelly = Jellyfin(http, config, db)
         self.prowlarr = Prowlarr(http, "Prowlarr", config.prowlarr)
         self.qb = QBittorrent(qb_http, config)
+        self.ai = ChatAPI(ai_http if ai_http is not None else http, config)
+        self.cloud_voice = CloudVoice(http, config)
         self.acquisition = Acquisition(self)
         self.guided_jobs = GuidedJobs(self)
         self.disk_identity = files.DiskIdentity(db, (config.radarr.url, config.sonarr.url))
@@ -405,10 +409,19 @@ class Operations:
             "Prowlarr": (self.c.prowlarr.url, lambda: self.prowlarr.get("system/status")),
             "Jellyfin": (self.c.jellyfin.url, lambda: self.jelly.get("/System/Info")),
             "qBittorrent": (self.c.qb_url, self.qb.status),
+            "AI": (self.ai.configured, self.ai.status),
             "Whisper": (self.c.stt_host, lambda: voice_status("Whisper", self.c.stt_host, self.c.stt_port, "asr")),
             "Wyoming TTS": (self.c.tts_host,
                             lambda: voice_status("Wyoming TTS", self.c.tts_host, self.c.tts_port, "tts")),
         }
+        cloud_stt, cloud_tts = self.c.stt_api_provider, self.c.tts_api_provider
+        if cloud_stt == cloud_tts == "deepseek":
+            checks["DeepSeek STT/TTS"] = (True, lambda: self.cloud_voice.status("stt"))
+        else:
+            if cloud_stt:
+                checks["Облачный STT"] = (True, lambda: self.cloud_voice.status("stt"))
+            if cloud_tts:
+                checks["Облачный TTS"] = (True, lambda: self.cloud_voice.status("tts"))
 
         async def check(name, url, fn):
             if not url:
@@ -417,11 +430,14 @@ class Operations:
                 async with asyncio.timeout(12):
                     status = await fn()
                 version = (status.get("version") or status.get("Version")) if isinstance(status, dict) else status
-                return name, str(version)[:32] if version else "доступен"
+                return name, " ".join(str(version).split())[:160] if version else "доступен"
             except ServiceError as exc:
-                return name, str(exc)
+                return name, f"{name}: {exc.reason}"
             except TimeoutError:
                 return name, f"{name}: тайм-аут проверки"
+            except Exception as exc:
+                log.debug("service_check_failed service=%s type=%s", name, type(exc).__name__)
+                return name, f"{name}: не удалось выполнить проверку"
 
         return dict(await asyncio.gather(*(check(name, *value) for name, value in checks.items())))
 
@@ -640,7 +656,7 @@ class Operations:
             return next(iter(choices.items()))
         if not choices:
             raise ServiceError("Prowlarr", f"задайте одинаковую категорию qBittorrent в {service} и Prowlarr")
-        raise ServiceError("Prowlarr", f"выберите категорию {service} в «Настройки → Торренты»")
+        raise ServiceError("Prowlarr", f"выберите категорию {service} в «Настройки → Медиа → Торренты»")
 
     async def set_import_category(self, actor, kind, category):
         if not (actor.telegram and actor.admin):

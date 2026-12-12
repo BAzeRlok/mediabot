@@ -311,6 +311,32 @@ class ClientTests(Harness):
 
 
 class AssistantTests(Harness):
+    async def test_ai_status_uses_bearer_and_a_read_only_provider_check(self):
+        examples = (
+            ("deepseek", "https://api.deepseek.com", "/models", {"data": []}),
+            ("openrouter", "https://openrouter.ai/api/v1", "/api/v1/key", {"data": {"label": "test"}}),
+        )
+        for provider, url, path, body in examples:
+            with self.subTest(provider=provider):
+                requests = []
+
+                def handler(req):
+                    requests.append(req)
+                    return httpx.Response(200, json=body)
+
+                settings = replace(self.config, ai_provider=provider, ai=Endpoint(url, "status-key"), model="model-id")
+                ops = await self.ops(handler, settings)
+                self.assertEqual((await ops.status())["AI"], f"{provider} · model-id · API доступен")
+                self.assertEqual([(req.method, req.url.path) for req in requests], [("GET", path)])
+                self.assertEqual(requests[0].headers["Authorization"], "Bearer status-key")
+
+        unreadable = await self.ops(lambda req: httpx.Response(401))
+        value = (await unreadable.status())["AI"]
+        self.assertIn("HTTP 401", value)
+        self.assertNotIn(unreadable.c.ai.key, value)
+        unconfigured = await self.ops(lambda req: self.fail("unconfigured AI contacted"), Settings())
+        self.assertEqual((await unconfigured.status())["AI"], "не настроен")
+
     def test_chat_provider_defaults_and_overrides(self):
         examples = (
             ({}, ("deepseek", "https://api.deepseek.com", "deepseek-flash")),
@@ -999,6 +1025,43 @@ class VoiceTests(Harness):
         self.assertIn("service=Whisper state=unavailable reason=127.0.0.1:10300", log_text)
         self.assertIn("service=Whisper state=available", log_text)
         self.assertEqual(log_text.count("service=Wyoming TTS state=available"), 1)
+
+    async def test_startup_logs_ai_and_one_combined_deepseek_voice_check(self):
+        requests = []
+
+        def handler(req):
+            requests.append((req.method, req.url.path, req.headers["Authorization"]))
+            return httpx.Response(200, json={"data": []})
+
+        settings = replace(self.config, ai=Endpoint("https://api.deepseek.com", "chat-secret"),
+                           stt_api_provider="deepseek", tts_api_provider="deepseek", deepseek_audio_key="audio-secret")
+        ops = await self.ops(handler, settings)
+        notifications = Notifications(ops, None, Redactor(settings.secrets()))
+        with self.assertLogs("mediabot.notifications", level="INFO") as logs:
+            await notifications.poll_status()
+        output = "\n".join(logs.output)
+        self.assertIn("service=AI state=available detail=deepseek · deepseek-flash · API доступен", output)
+        self.assertIn("service=DeepSeek STT/TTS state=available", output)
+        self.assertNotIn("chat-secret", output)
+        self.assertNotIn("audio-secret", output)
+        self.assertCountEqual(requests, [("GET", "/models", "Bearer chat-secret"),
+                                        ("GET", "/models", "Bearer audio-secret")])
+
+    async def test_google_voice_status_uses_metadata_endpoints(self):
+        requests = []
+
+        def handler(req):
+            requests.append((req.method, req.url.path))
+            return httpx.Response(200, json={"voices": []} if req.url.path.endswith("/voices") else {})
+
+        settings = replace(self.config, ai=Endpoint(), stt_api_provider="google", tts_api_provider="google")
+        ops = await self.ops(handler, settings)
+        ops.cloud_voice.google_headers = AsyncMock(return_value=({}, "media-project"))
+        status = await ops.status()
+        self.assertEqual(status["Облачный STT"], "Google Cloud · API доступен")
+        self.assertEqual(status["Облачный TTS"], "Google Cloud · API доступен")
+        self.assertCountEqual(requests, [("GET", "/v2/projects/media-project/locations/global/recognizers"),
+                                        ("GET", "/v1/voices")])
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg required")
     async def test_voice_wire_and_russian_text(self):

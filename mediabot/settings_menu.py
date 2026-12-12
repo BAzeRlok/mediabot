@@ -44,6 +44,7 @@ FAVORITES = ("favorite_genres", "favorite_actors")
 LISTS = {"preferred", "preferred_voiceovers", "preferred_groups", "avoid_groups", "favorite_genres", "favorite_actors"}
 PRESETS = {"preferred": ("2160p", "1080p", "720p", "576p", "480p", "H.264", "HEVC", "AV1", "VP9", "MPEG-4", "MPEG-2"),
            "preferred_voiceovers": tuple(NAMES)[:10]}
+SPEECH_LANGUAGES = {"ru": "Русский", "en": "English"}
 VOICEOVER_LIST_REQUEST = re.compile(r"(?:какие(?: озвучки)?(?: есть| доступны)?|какие (?:есть|доступны) озвучки|"
                                    r"(?:покажи(?:те)? )?(?:список(?: озвучек)?|доступные(?: озвучки)?))")
 
@@ -75,17 +76,19 @@ def value_label(field, prefs):
 def screen(prefs, section, *, speech=None, active_voice="", language="ru",
            jellyfin_configured=False, admin=False, upload_default=True, import_kinds=()):
     if section == "main":
-        rows = [
-            [button("Качество и размер", "s:video"), button("Озвучка", "s:audio")],
-            [button("Уведомления", "m:notifications")],
-            [button("Рекомендации", "s:favorites"), button("Голос", "s:voice")],
-            [button("Ассистент", "s:assistant")],
-        ]
+        return "Настройки MediaBot", keys([
+            [button("Медиа", "s:media"), button("Голосовые сообщения", "s:voice")],
+            [button("Уведомления", "m:notifications"), button("Ассистент", "s:assistant")],
+            [back()],
+        ])
+    if section == "media":
+        rows = [[button("Качество и размер", "s:video"), button("Озвучки релизов", "s:audio")],
+                [button("Рекомендации", "s:favorites")]]
         if jellyfin_configured:
             rows[-1].append(button("Профиль Jellyfin", "s:jellyfin"))
         if admin:
             rows.append([button("Подтверждения", "s:confirmation"), button("Торренты", "s:torrents")])
-        return "Настройки MediaBot", keys(rows + [[back()]])
+        return "Медиа", keys(rows + [[button("‹ Настройки", "s:main")]])
     if section == "assistant":
         value = prefs.get("ai_prompt") or "Стандартный"
         return f"Дополнительный промпт ассистента\n\n{value}", keys([
@@ -99,7 +102,7 @@ def screen(prefs, section, *, speech=None, active_voice="", language="ru",
                 "Остальные действия требуют явного подтверждения.")
         return text, keys([[button("Включить" if direct else "Выключить",
                                   "s:confirmation:" + ("enable" if direct else "disable"))],
-                           [button("‹ Настройки", "s:main")]])
+                           [button("‹ Медиа", "s:media")]])
     if section == "torrents":
         enabled = prefs.get("qb_upload", upload_default)
         text = ("Прямое добавление торрентов · " + ("включено" if enabled else "выключено") +
@@ -108,24 +111,29 @@ def screen(prefs, section, *, speech=None, active_voice="", language="ru",
         for kind, label in (("series", "Импорт сериалов"), ("movie", "Импорт фильмов")):
             if kind in import_kinds:
                 rows.append([button(label, "s:import:" + kind)])
-        return text, keys(rows + [[button("‹ Настройки", "s:main")]])
+        return text, keys(rows + [[button("‹ Медиа", "s:media")]])
     if section in {"video", "advanced", "favorites"}:
         names = {"video": "Качество и размер", "advanced": "Дополнительные параметры", "favorites": "Предпочтения рекомендаций"}
         fields = {"video": VIDEO, "advanced": ADVANCED, "favorites": FAVORITES}[section]
         rows = [[setting_button(f, prefs)] for f in fields]
         if section == "video":
             rows.append([button("Дополнительно", "s:advanced")])
-        nav = button("‹ Качество и размер", "s:video") if section == "advanced" else button("‹ Настройки", "s:main")
+        nav = button("‹ Качество и размер", "s:video") if section == "advanced" else button("‹ Медиа", "s:media")
         return names[section], keys(rows + [[nav]])
     if section == "audio":
         current = prefs.get("audio_preference", "ru")
         priority = " → ".join(prefs.get("preferred_voiceovers") or []) or "не задан"
-        return "Озвучка\n\nПриоритет — " + priority, keys([
+        return "Озвучки релизов\n\nПриоритет — " + priority, keys([
             [button(("✓ " if name == current else "") + label, "s:audio:" + name)]
             for name, label in (("ru", "Русская"), ("original", "Оригинал"), ("any", "Любая"))
         ] + [[button(OPTIONS["preferred_voiceovers"][0], "s:presets:preferred_voiceovers")],
              [button("Доступные озвучки", "s:audio:list")],
-             [button("‹ Настройки", "s:main")]])
+             [button("‹ Медиа", "s:media")]])
+    if section == "voice-language":
+        selected = prefs.get("stt_language") or language
+        rows = [[button(("✓ " if name == selected else "") + label, "s:voice-language:" + name)
+                 for name, label in SPEECH_LANGUAGES.items()]]
+        return "Язык распознавания голосовых сообщений", keys(rows + [[button("‹ Голос", "s:voice")]])
     speech = speech or {}
     stt, tts = speech.get("stt") or {}, speech.get("tts") or {}
     enabled = prefs.get("voice_reply", False)
@@ -142,9 +150,8 @@ def screen(prefs, section, *, speech=None, active_voice="", language="ru",
         rows = []
     if stt:
         selected = prefs.get("stt_language") or language
-        title += "\nЯзык распознавания"
-        rows.append([button(("✓ " if name == selected else "") + label, "s:voice:" + name)
-                     for name, label in (("ru", "Русский"), ("en", "English"))])
+        rows.append([button("Язык распознавания · " + SPEECH_LANGUAGES.get(selected, "Русский"),
+                            "s:voice-language")])
     for mode, configured, label in (("stt", stt, "Распознавание"), ("tts", tts, "Синтез")):
         order = voice_priority(configured, prefs.get(mode + "_priority"))
         if order:
