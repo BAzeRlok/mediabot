@@ -3,7 +3,7 @@ import io
 import logging
 import re
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from textwrap import shorten
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
@@ -12,7 +12,7 @@ from aiogram.types import BotCommand, BufferedInputFile, CallbackQuery, InputMed
 from pydantic import ValidationError
 
 from . import models as m
-from .acquisition import (DOWNLOAD_COMMAND, DOWNLOAD_REPLY, YEAR_REPLY, ReleaseDetail, Request, refine, request_from_text,
+from .acquisition import (DOWNLOAD_COMMAND, DOWNLOAD_REPLY, YEAR_REPLY, ReleaseDetail, ReleaseOffer, Request, SearchResult, refine, request_from_text,
                           same_title, season_selection)
 from .availability import is_availability_question
 from .clients.http import ServiceError
@@ -22,7 +22,7 @@ from .discovery import (EARLIEST_PREMIERE, PROVIDERS, DiscoveryRequest, Premiere
 from .notifications import CATEGORIES, LABELS
 from .security import RateLimit, magnet_link, torrent_file
 from .semantic_search import description_search
-from .series import series_label
+from .series import catalog_titles, series_label
 from .settings_menu import (OPTIONS, PRESETS, SCHEDULE, SPEECH_LANGUAGES, parent as settings_parent, preference_input,
                             preference_prompt, preset_screen, screen as settings_screen, setting_button,
                             wants_voiceover_list)
@@ -86,7 +86,6 @@ class VersionCards:
 @dataclass
 class SearchDraft:
     request: Request
-    expires: float
     selected: tuple | None = None
     proposal: str | None = None
     choices: tuple[tuple[str, dict], ...] = ()
@@ -98,6 +97,8 @@ class SearchDraft:
     missing_seasons: tuple[int, ...] = ()
     searching_all: bool = False
     can_redownload: bool = False
+    batch_results: dict[int, SearchResult] = field(default_factory=dict)
+    batch_choices: dict[int, ReleaseDetail] = field(default_factory=dict)
 
 
 @dataclass
@@ -178,8 +179,8 @@ class Telegram:
         return await message.answer(text, link_preview_options=NO_PREVIEW)
 
     def option(self, actor, label_, action, value):
-        token = self.ops.store(actor, "ui", (action, value))
-        return button(label_, "u:" + token)
+        token = self.ops.store(actor, "ui", (action, value), ttl=None if action.startswith("guided-") else 600)
+        return button(label_, ("g:" if action.startswith("guided-") else "u:") + token)
 
     async def command(self, message: Message, actor):
         command, _, value = message.text[1:].partition(" ")
@@ -214,11 +215,11 @@ class Telegram:
             return await self.display(msg, "Напишите запрос или пришлите голосовое сообщение. "
                                       "Например, «Что появилось в медиатеке за неделю?»", keys([[back()]]))
         if target == "cancel":
-            self.guides.pop(actor.key, None)
+            await self.clear_search_context(actor)
             await self.ops.db.cancel(actor.key)
             return await self.display(msg, "Ожидающие подтверждения отменены.", menu())
         if target == "reset":
-            self.guides.pop(actor.key, None)
+            await self.clear_search_context(actor)
             self.premiere_pagers.pop(actor.key, None)
             await self.ops.db.reset(actor.key)
             return await self.display(msg, "История диалога очищена.", menu())
@@ -418,9 +419,70 @@ class Telegram:
         request = Request(item.title, item.kind, item.release_year)
         return await self.guided(await self.initial(msg), actor, request, (item.kind, match))
 
+    @staticmethod
+    def pack_release(release):
+        data = asdict(release)
+        if release.offer:
+            data["offer"]["plan"] = release.offer.plan.model_dump(mode="json")
+        return data
+
+    @staticmethod
+    def restore_release(data):
+        data = dict(data)
+        if offer := data.get("offer"):
+            data["offer"] = ReleaseOffer(offer["text"], m.AcquisitionPlan.model_validate(offer["plan"]))
+        return ReleaseDetail(**data)
+
+    async def save_search_context(self, actor, draft):
+        if self.guides.get(actor.key) is not draft:
+            return
+        await self.ops.db.save_search_context(actor.key, {
+            "request": asdict(draft.request),
+            "selected": draft.selected,
+            "proposal": draft.proposal,
+            "offer": draft.offer,
+            "releases": [self.pack_release(row) for row in draft.releases],
+            "missing_seasons": draft.missing_seasons,
+            "batch_results": {n: [self.pack_release(row) for row in result.releases]
+                              for n, result in draft.batch_results.items()},
+            "batch_choices": {n: self.pack_release(row) for n, row in draft.batch_choices.items()},
+            "choices": draft.choices,
+            "can_redownload": draft.can_redownload,
+        })
+
+    async def current_search_context(self, actor):
+        draft = self.guides.get(actor.key)
+        if draft is not None:
+            return draft
+        saved = await self.ops.db.search_context(actor.key)
+        if saved is None:
+            return None
+        fields = saved["request"]
+        fields["seasons"] = tuple(fields.get("seasons") or ())
+        selected = tuple(saved["selected"]) if saved.get("selected") else None
+        draft = SearchDraft(Request(**fields), selected)
+        draft.proposal = saved.get("proposal")
+        draft.offer = saved.get("offer", "")
+        draft.releases = tuple(map(self.restore_release, saved.get("releases", ())))
+        draft.missing_seasons = tuple(saved.get("missing_seasons", ()))
+        draft.batch_results = {int(n): SearchResult("", tuple(map(self.restore_release, rows)))
+                               for n, rows in saved.get("batch_results", {}).items()}
+        draft.batch_choices = {int(n): self.restore_release(row) for n, row in saved.get("batch_choices", {}).items()}
+        draft.choices = tuple(tuple(row) for row in saved.get("choices", ()))
+        draft.can_redownload = bool(saved.get("can_redownload"))
+        if draft.proposal:
+            expires = await self.ops.db.pending_confirmation(actor.key, draft.proposal)
+            if expires is not None:
+                draft.offer_expires = time.monotonic() + max(0, expires - time.time())
+        self.guides[actor.key] = draft
+        return draft
+
+    async def clear_search_context(self, actor):
+        self.guides.pop(actor.key, None)
+        await self.ops.db.clear_search_context(actor.key)
+
     async def guided(self, msg, actor, request, selected=None, *, fallback=None):
-        old = self.guides.get(actor.key)
-        now = time.monotonic()
+        old = await self.current_search_context(actor)
         library_action = request.missing_seasons or request.monitor_seasons is not None or bool(request.seasons)
         matches = None
         if fallback and selected is None and request.title and request.season is None and self.ai.configured:
@@ -439,17 +501,33 @@ class Telegram:
                 return await self.ask_text(msg, actor, text, voice=voice)
         if library_action and not request.title:
             last = await self.ops.db.last_series(actor.key)
-            if request.missing_seasons and old and old.expires > now and old.request.missing_seasons and old.request.title and not old.selected:
+            if old and old.selected and old.selected[0] == "series" and (
+                    not last or same_title(last["title"], old.selected[1]["title"])):
+                selected = old.selected
+                request = replace(request, title=selected[1]["title"], year=selected[1].get("year"),
+                                  root=request.root or old.request.root, profile=request.profile or old.request.profile,
+                                  quality=request.quality or old.request.quality,
+                                  preferred_quality=request.preferred_quality or old.request.preferred_quality,
+                                  no_hdr=request.no_hdr or old.request.no_hdr)
+            elif request.missing_seasons and old and old.request.missing_seasons and old.request.title and not old.selected:
                 request = replace(request, title=old.request.title, year=old.request.year)
             elif last:
                 request = replace(request, title=last["title"], year=last["year"])
-        draft = SearchDraft(request, now + 1800, selected)
-        if old and old.expires > now and same_title(old.request.title, request.title):
+        draft = SearchDraft(request, selected)
+        if old and (old.selected and old.selected == selected or same_title(old.request.title, request.title)):
             draft.poster_ids = old.poster_ids
             draft.version_cards = old.version_cards
         self.guides[actor.key] = draft
         if old and old.proposal:
             await self.ops.db.cancel(actor.key, old.proposal)
+        await self.save_search_context(actor, draft)
+        if selected is not None and library_action and selected[0] == "series":
+            current = await self.ops.arr["series"].collection()
+            actual = next((row for row in current if row.get("tvdbId") == selected[1].get("tvdbId")), None)
+            if actual is None:
+                selected = None
+            else:
+                selected = ("series", actual)
         if selected is None:
             if matches is not None:
                 exact, similar = matches
@@ -475,11 +553,13 @@ class Telegram:
                 return await self.display(msg, "Не нашёл название. Попробуйте указать оригинал или год.")
             if len(exact) != 1:
                 draft.choices = tuple(choices)
+                await self.save_search_context(actor, draft)
                 return await self.choose_version(msg, actor, draft)
             selected = exact[0]
         kind, item = selected
         request = replace(request, kind=kind, year=item.get("year") or None)
         draft.request, draft.selected = request, selected
+        await self.save_search_context(actor, draft)
         if kind == "series":
             await self.ops.db.remember_series(actor.key, item)
         if getattr(msg, "photo", None):
@@ -507,6 +587,7 @@ class Telegram:
                 return
             draft.proposal, draft.offer = token, proposal["действие"]
             draft.offer_expires = time.monotonic() + self.ops.c.confirmation_seconds
+            await self.save_search_context(actor, draft)
             return await self.show_search_result(msg, actor, draft)
         if request.seasons:
             known = {row["seasonNumber"] for row in item.get("seasons") or [] if row["seasonNumber"] > 0}
@@ -521,6 +602,7 @@ class Telegram:
             if request.season is None and len(seasons) == 1:
                 request = replace(request, season=seasons[0])
                 draft.request = request
+                await self.save_search_context(actor, draft)
             elif request.season is None or seasons and request.season not in seasons:
                 buttons = [self.option(actor, str(season), "guided-season", (draft, season))
                            for season in seasons] if len(seasons) <= 6 else []
@@ -540,6 +622,7 @@ class Telegram:
         draft.releases = result.releases
         draft.can_redownload = result.can_redownload
         draft.offer_expires = time.monotonic() + self.ops.c.confirmation_seconds
+        await self.save_search_context(actor, draft)
         return await self.show_search_result(msg, actor, draft, with_poster=True)
 
     async def show_missing_seasons(self, msg, actor, draft, series, *, notice=""):
@@ -551,6 +634,7 @@ class Telegram:
             return await self.display(msg, f"{title}\nSonarr пока не вернул данные о файлах сезонов.")
         missing = [season for season in stats if season["episodes_with_file"] < season["total_episodes"]]
         draft.missing_seasons = tuple(season["number"] for season in missing)
+        await self.save_search_context(actor, draft)
         if not missing:
             return await self.display(msg, f"{title}\nВсе сезоны уже скачаны.")
         if draft.request.auto_seasons and not notice:
@@ -581,6 +665,8 @@ class Telegram:
         if draft.proposal and draft.offer_expires > time.monotonic():
             return await self.show_search_result(msg, actor, draft)
         draft.searching_all = True
+        draft.request = replace(draft.request, auto_seasons=True)
+        await self.save_search_context(actor, draft)
         series = draft.selected[1]
         seasons = draft.request.seasons or draft.missing_seasons
         scope = "сезонов " + ", ".join(map(str, seasons)) if draft.request.seasons else "недостающих сезонов"
@@ -589,48 +675,64 @@ class Telegram:
             results = await self.ops.acquisition.preview_seasons(actor, draft.request, series, seasons)
             if self.guides.get(actor.key) is not draft:
                 return
-            found = [(season, release) for season, release, _ in results if release]
-            unavailable = [str(season) for season, release, reason in results if not release
-                           and not isinstance(reason, ServiceError)]
+            draft.batch_results = {season: result for season, _, result in results
+                                   if isinstance(result, SearchResult) and result.releases}
+            draft.batch_choices = {season: release for season, release, _ in results if release}
             by_error = {}
             for season, _, reason in results:
                 if isinstance(reason, ServiceError):
                     by_error.setdefault(str(reason), []).append(str(season))
             errors = [f"Сезоны {', '.join(numbers)} · {reason}" for reason, numbers in by_error.items()]
-            if not found:
+            if not draft.batch_choices and not draft.batch_results:
                 status = "\n".join(errors)
                 if draft.request.seasons:
                     status = status or f"Подходящих раздач для {scope} не найдено."
-                    return await self.display(msg, f"«{series_label(series)}»\n{status}")
+                    draft.offer = f"«{series_label(series)}»\n{status}"
+                    return await self.show_search_result(msg, actor, draft)
                 return await self.show_missing_seasons(msg, actor, draft, series,
                                                       notice=status or "Автоподбор не нашёл подходящих раздач.")
-            plans = [release.offer.plan for _, release in found]
-            lines = [series_label(series), f'Медиатека · {series.get("path") or plans[0].root_path}',
-                     f"Подобрано сезонов · {len(found)} · {disk_size(sum(p.size for p in plans))}"]
-            title_limit = max(0, min(76, 3250 // len(found) - 48))
-            for season, release in found:
-                line = f"Сезон {season} · {release.quality or 'качество не указано'} · {disk_size(release.size)}"
-                if title_limit:
-                    line += f" · {release.title[:title_limit]}"
-                lines.append(line)
-            if unavailable:
-                lines.append("Подходящие раздачи не найдены для сезонов " + ", ".join(unavailable) + ".")
-            lines.extend(errors)
-            categories = dict.fromkeys(plan.import_category for plan in plans if plan.import_category)
-            if categories:
-                names = ", ".join(f"«{name}»" for name in categories)
-                lines.append(f"Загрузки через Prowlarr получат категорию qBittorrent {names}.")
-            title = "\n".join(lines)
-            proposal = await self.ops.propose(actor, "guided_batch", {"plans": [plan.model_dump() for plan in plans]}, title)
-            token = proposal["подтверждение"]
-            if self.guides.get(actor.key) is not draft:
-                await self.ops.db.cancel(actor.key, token)
-                return
-            draft.proposal, draft.offer = token, title
-            draft.offer_expires = time.monotonic() + self.ops.c.confirmation_seconds
-            return await self.show_search_result(msg, actor, draft)
+            return await self.show_batch_result(msg, actor, draft, errors=errors)
         finally:
             draft.searching_all = False
+
+    async def show_batch_result(self, msg, actor, draft, *, errors=()):
+        series = draft.selected[1]
+        found = sorted(draft.batch_choices.items())
+        plans = [release.offer.plan for _, release in found]
+        lines = [series_label(series), f"Медиатека · {series.get('path') or 'Sonarr'}",
+                 f"Подобрано сезонов · {len(plans)} · {disk_size(sum(p.size for p in plans))}"]
+        for season, release in found:
+            lines.append(f"Сезон {season} · {release.quality or 'качество не указано'} · {disk_size(release.size)}"
+                         f" · {release.indexer} · {release.title[:100]}")
+            if release.status.startswith("Ручной выбор"):
+                lines.append(release.status)
+        unavailable = [str(n) for n in (draft.request.seasons or draft.missing_seasons)
+                       if n not in draft.batch_choices]
+        if unavailable:
+            lines.append("Подходящие раздачи не найдены для сезонов " + ", ".join(unavailable) + ".")
+        lines.extend(errors)
+        categories = dict.fromkeys(plan.import_category for plan in plans if plan.import_category)
+        if categories:
+            names = ", ".join(f"«{name}»" for name in categories)
+            lines.append(f"Загрузки через Prowlarr получат категорию qBittorrent {names}.")
+        if draft.batch_results:
+            lines.append("Откройте сезон для ручного выбора раздачи.")
+        previous = draft.proposal
+        if previous:
+            await self.ops.db.cancel(actor.key, previous)
+        if self.guides.get(actor.key) is not draft or draft.proposal != previous:
+            return
+        draft.proposal, draft.offer = None, "\n".join(lines)
+        if plans:
+            proposal = await self.ops.propose(actor, "guided_batch", {"plans": [plan.model_dump() for plan in plans]},
+                                              draft.offer)
+            if self.guides.get(actor.key) is not draft:
+                await self.ops.db.cancel(actor.key, proposal["подтверждение"])
+                return
+            draft.proposal = proposal["подтверждение"]
+            draft.offer_expires = time.monotonic() + self.ops.c.confirmation_seconds
+        await self.save_search_context(actor, draft)
+        return await self.show_search_result(msg, actor, draft)
 
     async def search_poster(self, kind, item):
         try:
@@ -727,11 +829,21 @@ class Telegram:
         rows = []
         if draft.proposal:
             if draft.offer_expires <= time.monotonic():
+                if draft.batch_choices:
+                    return await self.show_batch_result(msg, actor, draft)
+                selected_offer = next((release.offer for release in draft.releases if release.offer
+                                       and release.offer.text == draft.offer), None)
+                if selected_offer:
+                    return await self.choose_release(msg, actor, draft, selected_offer)
                 return await self.guided(msg, actor, draft.request, draft.selected)
             label_ = "Подтвердить" if draft.request.monitor_seasons is not None else "Скачать"
             rows.append([button(label_, "c:" + draft.proposal), button("Отмена", "x:" + draft.proposal)])
         if draft.releases:
             rows.append([self.option(actor, f"Релизы · {len(draft.releases)}", "guided-releases", (draft, 0))])
+        if draft.batch_results:
+            buttons = [self.option(actor, f"Релизы · сезон {season}", "guided-batch-releases", (draft, (season, 0)))
+                       for season in draft.batch_results]
+            rows.extend([buttons[i:i + 2] for i in range(0, len(buttons), 2)])
         if draft.can_redownload:
             rows.append([self.option(actor, "Скачать заново", "guided-redownload", (draft, None))])
         markup = keys(rows) if rows else None
@@ -739,23 +851,31 @@ class Telegram:
             return await self.show_selected(msg, actor, draft, draft.offer, markup)
         return await self.display(msg, draft.offer, markup)
 
-    async def show_releases(self, msg, actor, draft, page):
+    async def show_releases(self, msg, actor, draft, page, *, season=None):
         page_size = 4
         start = page * page_size
-        releases = draft.releases[start:start + page_size]
+        catalog = draft.batch_results[season].releases if season is not None else draft.releases
+        releases = catalog[start:start + page_size]
         if not releases:
             return await self.display(msg, "Подробностей о раздачах пока нет.")
         title = f"Релизы · {draft.request.title}"
+        if season is not None:
+            title += f" · сезон {season}"
         body = "\n\n".join(release_summary(release, n) for n, release in enumerate(releases, start + 1))
         nav = []
+        nav_action = "guided-releases" if season is None else "guided-batch-releases"
         if page:
-            nav.append(self.option(actor, "‹", "guided-releases", (draft, page - 1)))
-        if start + page_size < len(draft.releases):
-            nav.append(self.option(actor, "Дальше ›", "guided-releases", (draft, page + 1)))
-        direct = actor.admin and (await self.ops.db.preferences(actor.key)).get("direct_release") is True
+            nav.append(self.option(actor, "‹", nav_action, (draft, page - 1 if season is None else (season, page - 1))))
+        if start + page_size < len(catalog):
+            nav.append(self.option(actor, "Дальше ›", nav_action, (draft, page + 1 if season is None else (season, page + 1))))
+        direct = season is None and actor.admin and (await self.ops.db.preferences(actor.key)).get("direct_release") is True
         verb, action = ("Скачать №", "guided-release-now") if direct else ("Выбрать ", "guided-release")
-        buttons = [self.option(actor, f"{verb}{n}", action, (draft, release.offer))
-                   for n, release in enumerate(releases, start + 1) if release.offer]
+        if season is not None:
+            buttons = [self.option(actor, f"Выбрать {n}", "guided-batch-choice", (draft, (season, release)))
+                       for n, release in enumerate(releases, start + 1) if release.offer]
+        else:
+            buttons = [self.option(actor, f"{verb}{n}", action, (draft, release.offer))
+                       for n, release in enumerate(releases, start + 1) if release.offer]
         rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
         return await self.display(msg, title + "\n\n" + body, keys(rows + [
             nav, [self.option(actor, "‹ Назад к результату", "guided-result", (draft, None))],
@@ -778,6 +898,7 @@ class Telegram:
         draft.offer_expires = time.monotonic() + self.ops.c.confirmation_seconds
         if previous:
             await self.ops.db.cancel(actor.key, previous)
+        await self.save_search_context(actor, draft)
         if self.guides.get(actor.key) is draft:
             if download:
                 return await self.handle_callback(msg, actor, "c:" + proposal)
@@ -915,10 +1036,10 @@ class Telegram:
     async def ui(self, msg, actor, token):
         action, value = self.ops.resolve(actor, "ui", token)
         if action in {"guided-choice", "guided-season", "guided-releases", "guided-result", "guided-release",
-                      "guided-release-now",
+                      "guided-release-now", "guided-batch-releases", "guided-batch-choice",
                       "guided-auto", "guided-redownload"}:
             draft, selected = value
-            if self.guides.get(actor.key) is not draft or draft.expires < time.monotonic():
+            if self.guides.get(actor.key) is not draft:
                 raise ServiceError("Поиск", "выбор устарел. Повторите запрос")
             if action == "guided-choice":
                 return await self.guided(msg, actor, draft.request, selected)
@@ -928,13 +1049,20 @@ class Telegram:
                 return await self.show_search_result(msg, actor, draft)
             if action == "guided-releases":
                 return await self.show_releases(msg, actor, draft, selected)
+            if action == "guided-batch-releases":
+                season, page = selected
+                return await self.show_releases(msg, actor, draft, page, season=season)
+            if action == "guided-batch-choice":
+                season, release = selected
+                draft.batch_choices[season] = release
+                return await self.show_batch_result(msg, actor, draft)
             if action in {"guided-release", "guided-release-now"}:
                 return await self.choose_release(msg, actor, draft, selected, download=action == "guided-release-now")
             if action == "guided-auto":
                 return await self.find_all_seasons(msg, actor, draft)
             if action == "guided-redownload":
                 return await self.guided(msg, actor, replace(draft.request, redownload=True), draft.selected)
-            return await self.guided(msg, actor, replace(draft.request, season=selected, redownload=False), draft.selected)
+            return await self.guided(msg, actor, replace(draft.request, season=selected, seasons=(), redownload=False), draft.selected)
         if action == "query":
             return await self.query(msg, actor, value)
         if action == "premiere-more":
@@ -1245,10 +1373,13 @@ class Telegram:
         prefs = await self.ops.db.update_preferences(actor.key, values)
         if values.keys() & {"preferred_voiceovers", "audio_preference", "preferred", "min_seeds", "max_movie_gib",
                             "max_episode_gib", "preferred_groups", "avoid_groups"}:
-            draft = self.guides.get(actor.key)
-            if draft and draft.proposal and draft.request.monitor_seasons is None:
-                draft.offer_expires = 0
-                await self.ops.db.cancel(actor.key, draft.proposal)
+            draft = await self.current_search_context(actor)
+            if draft and draft.request.monitor_seasons is None:
+                if draft.proposal:
+                    await self.ops.db.cancel(actor.key, draft.proposal)
+                updated = SearchDraft(draft.request, draft.selected)
+                self.guides[actor.key] = updated
+                await self.save_search_context(actor, updated)
         return prefs
 
     async def notifications(self, msg, actor, toggle=None):
@@ -1286,29 +1417,43 @@ class Telegram:
             kind, _, view = value.partition(":")
             if view in ARR_MODES:
                 return await self.query(msg, actor, ("manage_catalog", {"kind": kind, "view": view}, ARR_MODES[view], kind, ""))
-        if action == "u":
+        if action in {"u", "g"}:
+            if action == "g":
+                try:
+                    self.ops.resolve(actor, "ui", value)
+                except ServiceError:
+                    draft = await self.current_search_context(actor)
+                    if draft:
+                        if draft.offer:
+                            return await self.show_search_result(msg, actor, draft)
+                        if draft.choices:
+                            return await self.choose_version(msg, actor, draft)
+                        return await self.guided(msg, actor, draft.request, draft.selected)
+                    raise
             return await self.ui(msg, actor, value)
         if action in {"p", "d"}:
             token, _, index = value.partition(":")
             if index.isdigit() and int(index) < 200:
                 return await (self.page if action == "p" else self.details)(msg, actor, token, int(index))
         if action in {"x", "x2"}:
-            draft = self.guides.get(actor.key)
+            draft = await self.current_search_context(actor)
             if draft and draft.proposal == value:
-                self.guides.pop(actor.key, None)
+                await self.clear_search_context(actor)
             await self.ops.db.cancel(actor.key, value)
             return await self.display(msg, "Подтверждение отменено.", keys([[back()]]))
         if action in {"c", "y"}:
-            draft = self.guides.get(actor.key)
+            draft = await self.current_search_context(actor)
             guided = draft and draft.proposal == value
-            if guided:
-                self.guides.pop(actor.key, None)
+            if guided and draft.offer_expires <= time.monotonic():
+                return await self.show_search_result(msg, actor, draft)
             if getattr(msg, "photo", None):
                 msg = await self.initial(msg)
             await self.display(msg, "Проверяю подтверждение и отправляю запрос…")
             result = await self.ops.approve(actor, value, second=action == "y", message_id=msg.message_id)
             if "повторить" in result:
                 return await self.confirmation(msg, result)
+            if guided and self.guides.get(actor.key) is draft:
+                await self.clear_search_context(actor)
             if result.get("отслеживание"):
                 return await self.display(msg, render(result["принято"]) +
                                           "\n\nЭтапы загрузки и импорта появятся здесь.")
@@ -1342,9 +1487,7 @@ class Telegram:
         answer = " ".join(text.strip(" .!?").casefold().split())
         if answer.replace("ё", "е") in MORE_PREMIERES and (pager := self.premiere_pagers.get(actor.key)):
             return await self.next_premieres(msg, actor, pager)
-        draft = self.guides.get(actor.key)
-        if draft and draft.expires <= now:
-            draft = None
+        draft = await self.current_search_context(actor)
         request = request_from_text(text, force=target == "search")
         selected_series = draft and draft.selected and draft.selected[0] == "series"
         numbers = request.seasons if request and request.seasons else (
@@ -1354,9 +1497,18 @@ class Telegram:
             if selected_series:
                 item = draft.selected[1]
                 request = replace(request, title=item["title"], year=item.get("year"), root=draft.request.root,
-                                  profile=draft.request.profile, quality=draft.request.quality)
-            return await self.guided(msg, actor, request)
+                                  profile=draft.request.profile, quality=draft.request.quality,
+                                  preferred_quality=draft.request.preferred_quality, no_hdr=draft.request.no_hdr)
+            return await self.guided(msg, actor, request, draft.selected if selected_series else None)
         if request and (request.missing_seasons or request.monitor_seasons is not None):
+            if request.missing_seasons and request.title and draft and draft.selected and draft.selected[0] == "series" and any(
+                    same_title(request.title, name) for name in catalog_titles(draft.selected[1])):
+                previous = draft.request
+                request = replace(request, root=request.root or previous.root, profile=request.profile or previous.profile,
+                                  quality=request.quality or previous.quality,
+                                  preferred_quality=request.preferred_quality or previous.preferred_quality,
+                                  no_hdr=request.no_hdr or previous.no_hdr)
+                return await self.guided(msg, actor, request, draft.selected)
             return await self.guided(msg, actor, request)
         direct_download = request and DOWNLOAD_COMMAND.match(text.strip())
         if not direct_download:
@@ -1372,8 +1524,11 @@ class Telegram:
                 return await self.guided(msg, actor, replace(corrected, kind="series",
                     missing_seasons=draft.request.missing_seasons, monitor_seasons=draft.request.monitor_seasons,
                     auto_seasons=draft.request.auto_seasons))
-        if draft and draft.missing_seasons and answer in {"авто", "автоматически", "подбери все"}:
-            return await self.find_all_seasons(msg, actor, draft)
+        if draft and draft.selected and (draft.request.missing_seasons or draft.request.seasons) and answer in {
+                "авто", "автоматически", "подбери все"}:
+            if draft.request.season is None and (draft.missing_seasons or draft.request.seasons):
+                return await self.find_all_seasons(msg, actor, draft)
+            return await self.guided(msg, actor, replace(draft.request, season=None, auto_seasons=True), draft.selected)
         if draft and (draft.request.missing_seasons or draft.request.seasons) and draft.selected and answer in {"вручную", "ручной режим"}:
             request = replace(draft.request, season=None, seasons=(), missing_seasons=True, auto_seasons=False,
                               redownload=False)
@@ -1392,22 +1547,26 @@ class Telegram:
                 return await self.display(msg, "Какой фильм или сериал скачать? Напишите название.")
             if draft.request.monitor_seasons is not None:
                 return await self.guided(msg, actor, replace(draft.request, monitor_seasons=None, missing_seasons=True))
-            if draft.proposal and draft.offer_expires > now:
+            if draft.proposal:
                 return await self.show_search_result(msg, actor, draft)
             if draft.choices and not draft.selected:
                 return await self.choose_version(msg, actor, draft)
+            if draft.request.missing_seasons and draft.request.season is None and draft.selected:
+                return await self.guided(msg, actor, replace(draft.request, auto_seasons=True), draft.selected)
             return await self.guided(msg, actor, draft.request, draft.selected)
         if draft:
             if draft.proposal and answer in {"да", "давай", "качаем", "подтверждаю"}:
-                if draft.offer_expires <= now:
-                    return await self.guided(msg, actor, draft.request, draft.selected)
-                return await self.handle_callback(msg, actor, "c:" + draft.proposal)
+                return await self.show_search_result(msg, actor, draft)
             if answer in {"релизы", "покажи релизы", "подробнее", "подробности релизов", "подробности"}:
-                return await self.show_releases(msg, actor, draft, 0)
+                if draft.releases:
+                    return await self.show_releases(msg, actor, draft, 0)
+                if draft.batch_results:
+                    return await self.show_search_result(msg, actor, draft)
+                return await self.guided(msg, actor, draft.request, draft.selected)
             if answer in {"да", "давай", "качаем", "подтверждаю"}:
                 return await self.display(msg, "Подтверждать пока нечего. Можете указать год, сезон или качество.")
             if answer in {"нет", "отмена", "отмени"}:
-                self.guides.pop(actor.key, None)
+                await self.clear_search_context(actor)
                 if draft.proposal:
                     await self.ops.db.cancel(actor.key, draft.proposal)
                 return await self.display(msg, "Поиск отменён.")
@@ -1415,6 +1574,10 @@ class Telegram:
             if updated := refine(draft.request, text, years):
                 if updated.season is not None:
                     updated = replace(updated, seasons=())
+                elif updated.missing_seasons and updated.monitor_seasons is None and (
+                        updated.quality, updated.preferred_quality, updated.no_hdr) != (
+                        draft.request.quality, draft.request.preferred_quality, draft.request.no_hdr):
+                    updated = replace(updated, auto_seasons=True)
                 if draft.missing_seasons and updated.season is not None and updated.season not in draft.missing_seasons:
                     numbers = ", ".join(map(str, draft.missing_seasons))
                     return await self.display(msg, f"В списке недостающих сезонов — {numbers}. Укажите один из них.")
@@ -1428,13 +1591,18 @@ class Telegram:
                     missing_seasons=draft.request.missing_seasons, monitor_seasons=draft.request.monitor_seasons,
                     auto_seasons=draft.request.auto_seasons, seasons=draft.request.seasons),
                     fallback=None if direct_download else (text, voice))
-            if draft and same_title(request.title, draft.request.title):
+            if draft and (same_title(request.title, draft.request.title) or draft.selected and any(
+                    same_title(request.title, name) for name in catalog_titles(draft.selected[1]))):
                 previous = draft.request
-                request = replace(request, kind=request.kind or previous.kind, year=request.year or previous.year,
+                request = replace(previous, kind=request.kind or previous.kind, year=request.year or previous.year,
                                   season=request.season if request.season is not None else previous.season,
                                   root=request.root or previous.root, quality=request.quality or previous.quality,
+                                  preferred_quality=request.preferred_quality or previous.preferred_quality,
+                                  no_hdr=request.no_hdr or previous.no_hdr,
                                   profile=request.profile or previous.profile, soviet=request.soviet or previous.soviet,
                                   animated=request.animated or previous.animated)
+                if request.season is not None:
+                    request = replace(request, seasons=())
                 if (request.kind, request.year) == (previous.kind, previous.year):
                     if request == previous and draft.proposal and draft.offer_expires > now:
                         return await self.show_search_result(msg, actor, draft)

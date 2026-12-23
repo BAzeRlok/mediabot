@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS proposals (
 );
 CREATE INDEX IF NOT EXISTS proposals_actor ON proposals(actor, expires);
 CREATE TABLE IF NOT EXISTS preferences (actor TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS search_context (actor TEXT PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS snapshots (kind TEXT PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS outbox (
     id INTEGER PRIMARY KEY, actor TEXT NOT NULL, category TEXT NOT NULL,
@@ -91,6 +92,7 @@ class Database:
 
     async def reset(self, actor):
         async with self.lock:
+            await self.clear_search_context(actor)
             await self.conn.execute("DELETE FROM turns WHERE actor=?", (actor,))
             await self.conn.execute("DELETE FROM series_context WHERE actor=?", (actor,))
             await self.cancel(actor)
@@ -110,6 +112,11 @@ class Database:
         await self.conn.execute("INSERT INTO proposals VALUES (?,?,?,?,?,0,?,NULL)",
                                 (token, actor, operation, encode(args), title, int(time.time()) + ttl))
         return token
+
+    async def pending_confirmation(self, actor, token):
+        rows = await self.rows("SELECT expires FROM proposals WHERE actor=? AND id=? AND phase=0 AND args IS NOT NULL",
+                               (actor, token))
+        return rows[0]["expires"] if rows else None
 
     async def confirm(self, actor, token, phase, message_id=None):
         async with aiosqlite.connect(self.path, isolation_level="IMMEDIATE") as conn:
@@ -172,6 +179,18 @@ class Database:
             UPDATE proposals SET phase=4,args=NULL,result='cancelled'
             WHERE actor=? AND phase IN (0,1) AND (? IS NULL OR id=?)
         """, (actor, token, token))
+
+    async def search_context(self, actor):
+        rows = await self.rows("SELECT data FROM search_context WHERE actor=?", (actor,))
+        return json.loads(rows[0]["data"]) if rows else None
+
+    async def save_search_context(self, actor, context):
+        await self.conn.execute("""
+            INSERT INTO search_context VALUES (?,?) ON CONFLICT(actor) DO UPDATE SET data=excluded.data
+        """, (actor, encode(context)))
+
+    async def clear_search_context(self, actor):
+        await self.conn.execute("DELETE FROM search_context WHERE actor=?", (actor,))
 
     async def preferences(self, actor):
         rows = await self.rows("SELECT data FROM preferences WHERE actor=?", (actor,))

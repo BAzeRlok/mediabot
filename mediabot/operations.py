@@ -112,11 +112,12 @@ class Operations:
             return None
         return Actor(f"tg:{user}", user, user in self.c.admins, True)
 
-    def store(self, actor, purpose, value):
+    def store(self, actor, purpose, value, *, ttl=600):
         if len(self.refs) >= 600:
             self.refs.pop(next(iter(self.refs)))
         token = secrets.token_urlsafe(12)
-        self.refs[token] = (actor.key, purpose, time.monotonic() + 600, value)
+        expires = time.monotonic() + ttl if ttl is not None else float("inf")
+        self.refs[token] = (actor.key, purpose, expires, value)
         return token
 
     def resolve(self, actor, purpose, token):

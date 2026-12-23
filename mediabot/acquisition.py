@@ -14,10 +14,11 @@ from .clients.prowlarr import LEGACY_IMPORT_CATEGORY, describe_release, preferre
 from .series import catalog_titles, localized_series_id, series_label, title_key
 from .voiceovers import identify_voiceovers, title_voiceovers, voiceover_rank
 
-ACQUISITION = (r"найди и скачай|нужно скачать|надо скачать|хочу скачать|"
+ACQUISITION = (r"(?:(?:нужно|надо|хочу)\s+)?(?:найди|найти|поискать)\s+и\s+(?:скачай|скачать|загрузи|загрузить)|"
+               r"нужно скачать|надо скачать|хочу скачать|"
                r"скачай|докачай|загрузи|поставь на загрузку")
 DOWNLOAD_COMMAND = re.compile(rf"^(?:пожалуйста[, ]+)?(?:{ACQUISITION})\s+", re.I)
-PREFIX = re.compile(rf"^(?:пожалуйста[, ]+)?(?:{ACQUISITION}|найди)(?: мне)?\s+", re.I)
+PREFIX = re.compile(rf"^(?:пожалуйста[, ]+)?(?:{ACQUISITION}|найди|поищи|ищи|(?:нужно|надо|хочу) найти)(?: мне)?\s+", re.I)
 KIND = re.compile(r"^(?:(?:советский|российский)\s+)?(мультфильм|сериал|фильм)\s+", re.I)
 ROOT = re.compile(r"(?:\s+и\s+(?:положи|сохрани|помести|закинь)(?:\s+(?:его|её|их))?)?"
                   r"\s+в\s+(?:(?:каталог|папку|директорию)\s+)?(?P<root>/[\w/ .-]+|мультфильмы|мультики|фильмы|сериалы)\s*$", re.I)
@@ -39,7 +40,11 @@ ALL_SEASONS = re.compile(r"все\s+сезоны(?:\s+(?:сериала\s+)?(.+)
 MONITOR_SEASONS = re.compile(r"(?:пожалуйста[, ]+)?(включи|включите|включить|отключи|отключите|отключить|"
                              r"выключи|выключите|выключить)\s+мониторинг\s+"
                              r"(?:всех сезонов|для всех сезонов|во всех сезонах)(?:\s+(?:сериала\s+)?(.+))?", re.I)
-RESOLUTION = re.compile(r"\b(2160|1080|720|576|480)p?\b", re.I)
+RESOLUTION = re.compile(r"\b(2160|1440|1080|720|576|480)[pр]?\b|\b([24])\s*[kк]\b", re.I)
+QUALITY_PREFERENCE = re.compile(r"\b(?:желательно|предпочтительно|лучше|по возможности)\b", re.I)
+HDR_FORMAT = re.compile(r"(?<!\w)(?:hdr(?:10\+?|10plus)?|dolby[ ._-]*vision|dovi|dv|hlg)(?!\w)", re.I)
+NO_HDR = re.compile(r"\bбез\s+(?:hdr(?:10\+?)?|dolby[ ._-]*vision|dovi|dv)|\b(?:только\s+)?sdr\b", re.I)
+ALLOW_HDR = re.compile(r"\b(?:с\s+hdr|hdr\s+(?:можно|не важен|подойдёт|подойдет))\b", re.I)
 FORMAT = {
     "MKV": r"(?<!\w)(?:mkv|matroska)(?!\w)", "MP4": r"(?<!\w)(?:mp4|m4v|mov)(?!\w)",
     "AVI": r"(?<!\w)avi(?!\w)", "WebM": r"(?<!\w)webm(?!\w)", "MPEG-TS": r"(?<!\w)(?:m2ts|mpeg-ts)(?!\w)",
@@ -90,6 +95,8 @@ class Request:
     auto_seasons: bool = False
     seasons: tuple[int, ...] = ()
     redownload: bool = False
+    preferred_quality: str = ""
+    no_hdr: bool = False
 
 
 @dataclass(frozen=True)
@@ -153,6 +160,12 @@ class SearchInputs:
     sonarr_gate: asyncio.Lock | None = None
 
 
+def resolution_name(match):
+    if match[1]:
+        return f"{match[1]}p"
+    return "1440p" if match[2] == "2" else "2160p"
+
+
 def request_from_text(text, force=False):
     text = " ".join(text.strip().split()).strip(" ?.!")
     if DOWNLOAD_REPLY.fullmatch(text):
@@ -205,8 +218,14 @@ def request_from_text(text, force=False):
     text = re.sub(r"\s+(?:с\s+русск\w*\s+(?:озвучкой|дорожкой|звуком)|на\s+русском(?:\s+языке)?)\b",
                   "", text, flags=re.I)
     quality = RESOLUTION.search(text)
+    preferred_quality = bool(quality and QUALITY_PREFERENCE.search(text))
+    no_hdr = bool(NO_HDR.search(text))
     if quality:
-        text = re.sub(r"\s+(?:в\s+)?" + re.escape(quality[0]) + r"\b", "", text, flags=re.I)
+        text = re.sub(r"\s+(?:(?:желательно|предпочтительно|лучше|по возможности)\s+)?(?:в\s+)?" +
+                      re.escape(quality[0]) + r"\b", "", text, flags=re.I)
+    if no_hdr:
+        text = NO_HDR.sub("", text)
+        text = re.sub(r"\s+(?:и|но)\s*$", "", text, flags=re.I)
     season = SEASON.search(text)
     if season:
         kind = "series"
@@ -222,7 +241,9 @@ def request_from_text(text, force=False):
         return None
     return Request(title, kind, int(year[1]) if year else None,
                    int(season[1] or season[2]) if season else None, root,
-                   quality=f"{quality[1]}p" if quality else "", animated=animated, soviet=soviet,
+                   quality=resolution_name(quality) if quality and not preferred_quality else "",
+                   preferred_quality=resolution_name(quality) if preferred_quality else "", no_hdr=no_hdr,
+                   animated=animated, soviet=soviet,
                    missing_seasons=bool(missing), monitor_seasons=monitor[1].casefold().startswith("включ") if monitor else None,
                    auto_seasons=bool(all_seasons or missing and auto))
 
@@ -270,10 +291,22 @@ def refine(request, text, years=()):
     if profile:
         value = profile[1].strip()
         quality = RESOLUTION.fullmatch(value)
-        return replace(request, profile=f"HD-{quality[1]}p" if quality else value,
-                       quality=f"{quality[1]}p" if quality else "")
-    if quality := RESOLUTION.fullmatch(text):
-        return replace(request, quality=f"{quality[1]}p")
+        return replace(request, profile=f"HD-{resolution_name(quality)}" if quality else value,
+                       quality=resolution_name(quality) if quality else "", preferred_quality="")
+    quality = RESOLUTION.search(text)
+    no_hdr, allow_hdr = NO_HDR.search(text), ALLOW_HDR.search(text)
+    if quality or no_hdr or allow_hdr:
+        remainder = RESOLUTION.sub("", text)
+        for pattern in (NO_HDR, ALLOW_HDR, QUALITY_PREFERENCE):
+            remainder = pattern.sub("", remainder)
+        remainder = re.sub(r"\b(?:ищи|поищи|найди|покажи|давай|пожалуйста|в|и|но|а|только|качество|"
+                           r"разрешение|релизы|варианты)\b|[, .-]", "", remainder, flags=re.I).strip()
+        if not remainder:
+            preferred = bool(quality and QUALITY_PREFERENCE.search(text))
+            return replace(request, no_hdr=False if allow_hdr else bool(no_hdr) or request.no_hdr,
+                           quality=("" if preferred else resolution_name(quality)) if quality else request.quality,
+                           preferred_quality=(resolution_name(quality) if preferred else "") if quality
+                           else request.preferred_quality)
     root = ROOT.search(" " + text) or NAMED_ROOT.search(" " + text)
     if root:
         return replace(request, root=root[1].strip())
@@ -430,7 +463,7 @@ def release_metadata(row):
     video = [name for name, regex in FORMAT.items() if re.search(regex, format_text, re.I)]
     view = describe_release(row)
     quality = next(iter(view.get("разрешение_по_названию", [])), "")
-    if not quality and (q := re.search(r"(?<!\d)(2160|1080|720|576|480)p", str(view.get("качество") or ""), re.I)):
+    if not quality and (q := re.search(r"(?<!\d)(2160|1440|1080|720|576|480)p", str(view.get("качество") or ""), re.I)):
         quality = q[0].lower()
     if not quality and (frame := re.search(r"(?<!\d)\d{3,4}\s*[xх×]\s*(\d{3,4})(?!\d)", format_text, re.I)):
         quality = frame[1] + "p"
@@ -497,9 +530,22 @@ def release_detail(row, proof, excluded, chosen, service, offer=None, seed_warni
         if excluded:
             status += f"\n{excluded}"
     else:
-        status = excluded or "Вариант для загрузки"
+        status = excluded or ("Вариант для загрузки" if offer else "Загрузка недоступна")
     return ReleaseDetail(row["title"], row["indexer"], row["size"], row.get("seeders"),
                          proof.audio_summary, proof.video, proof.quality, status, offer)
+
+
+def merge_release_results(result, previous):
+    releases = list(result.releases)
+    positions = {(same_indexer(row.indexer), row.title): i for i, row in enumerate(releases)}
+    for row in previous:
+        identity = same_indexer(row.indexer), row.title
+        if identity not in positions:
+            positions[identity] = len(releases)
+            releases.append(row)
+        elif row.offer and not releases[positions[identity]].offer:
+            releases[positions[identity]] = row
+    return replace(result, releases=tuple(releases))
 
 
 class Acquisition:
@@ -717,6 +763,10 @@ class Acquisition:
         free = root.get("freeSpace")
         for row in eligible:
             proof = release_metadata(row)
+            if kind == "series" and not proof.video:
+                sources = describe_release(row).get("источник_по_названию", [])
+                if sources and proof.quality:
+                    proof = replace(proof, video=f"{sources[0]} (кодек не указан)")
             seeders = row.get("seeders")
             seed_limit = max(minimum, seed_rejection_minimum(row))
             seed_warning = ""
@@ -736,14 +786,26 @@ class Acquisition:
                 excluded = "Раздача уже есть в qBittorrent"
             elif isinstance(free, int) and row["size"] > free:
                 excluded = "На диске недостаточно места"
+            elif request.no_hdr and HDR_FORMAT.search(row["title"] + " " + str(row.get("description") or "")):
+                excluded = "HDR или Dolby Vision"
             elif request.quality and proof.quality != request.quality:
                 excluded = f"Требуется {request.quality}"
+            elif (kind == "series" and existing and not fallback_query and row.get("fullSeason") is False
+                  and not PACK_RANGE.search(row["title"])):
+                excluded = "Sonarr не распознал полный сезон"
             else:
                 count = episode_count
                 if count == 0 and (pack := PACK_RANGE.search(row["title"])) and pack["total"]:
                     count = int(pack["total"])
                 excluded = release_preference_rejection(row, prefs, episode_count=count,
                                                         russian=bool(proof.audio), original=bool(proof.original))
+                if (kind == "series" and fallback_query and proof.video
+                        and excluded == "Не хватает сведений о русской озвучке"
+                        and not OTHER_AUDIO.search(row["title"])):
+                    excluded = ""
+                    if seed_warning:
+                        seed_warning += " "
+                    seed_warning += "Русская озвучка не подтверждена."
                 if not excluded and not proof.video:
                     excluded = "Не хватает сведений о формате видео"
             checked.append((row, proof, excluded, seed_warning))
@@ -756,16 +818,14 @@ class Acquisition:
         source = "Prowlarr" if fallback_query else service.kind
         if not candidates:
             details = tuple(release_detail(row, proof, excluded, False, source) for row, proof, excluded, _ in checked)
-            if kind == "series" and existing and not verified and not fallback_query and self.ops.c.prowlarr.url:
+            if kind == "series" and existing and not fallback_query and self.ops.c.prowlarr.url:
                 try:
                     fallback = await self.preview(actor, request, kind, media, inputs=inputs, prowlarr_only=True)
                 except ServiceError:
                     if not details:
                         raise
                 else:
-                    found = {(same_indexer(row.indexer), row.title) for row in fallback.releases}
-                    others = tuple(row for row in details if (same_indexer(row.indexer), row.title) not in found)
-                    return replace(fallback, releases=fallback.releases + others)
+                    return merge_release_results(fallback, details)
             if verified and existing:
                 profile = self.profile(request, inputs.profiles, existing, "")
                 row, proof, _ = verified[0]
@@ -810,7 +870,7 @@ class Acquisition:
                                      profile_id=profile["id"], season=request.season, item_id=existing["id"] if existing else None,
                                      release_guid=row["guid"], indexer=row["indexer"], release_title=row["title"], size=row["size"],
                                      manual_quality=manual_quality, release_topic=public_topic(row) if manual_quality else None,
-                                     manual_seeds=bool(seed_warning),
+                                     manual_seeds=row.get("seeders") is None or row["seeders"] < max(minimum, seed_rejection_minimum(row)),
                                      redownload=request.redownload,
                                      prowlarr_indexer_id=row.get("indexerId") if fallback_query else None,
                                      prowlarr_query=fallback_query, import_category=import_category or None,
@@ -827,14 +887,17 @@ class Acquisition:
             except ServiceError as exc:
                 blocked[id(row)] = str(exc)
 
-        quality_rank = {"1080p": 5, "720p": 4, "2160p": 3, "576p": 2, "480p": 2, "SD": 1}
+        quality_rank = {"1080p": 5, "1440p": 4, "720p": 4, "2160p": 3, "576p": 2, "480p": 2, "SD": 1}
         preferences = [term.casefold() for term in prefs.get("preferred") or []]
         voiceovers = prefs.get("preferred_voiceovers") or []
 
         def rank(pick):
             row, proof, _ = pick
             metadata = f"{row['title']} {proof.video} {proof.quality}".casefold()
-            return (voiceover_rank(voiceovers, proof.voiceovers + proof.named_voiceovers),
+            wanted = request.preferred_quality
+            distance = -abs(int(wanted[:-1]) - int(proof.quality[:-1])) if (
+                wanted and re.fullmatch(r"\d+p", proof.quality)) else -10_000 if wanted else 0
+            return (distance, voiceover_rank(voiceovers, proof.voiceovers + proof.named_voiceovers),
                     sum(term in metadata for term in preferences) + 2 * preferred_group(row, prefs),
                     quality_rank.get(proof.quality, 0),
                     proof.audio == "по метаданным", row.get("seeders") or 0)
@@ -854,7 +917,15 @@ class Acquisition:
         else:
             note = "Откройте «Релизы» для ручного выбора." if offers else "Причины отказа указаны в «Релизах»."
             text = f"«{series_label(media)}»\n{note}"
-        return SearchResult(text, details, preferred=preferred)
+        result = SearchResult(text, details, preferred=preferred)
+        if kind == "series" and existing and not preferred and not fallback_query and self.ops.c.prowlarr.url:
+            try:
+                fallback = await self.preview(actor, request, kind, media, inputs=inputs, prowlarr_only=True)
+            except ServiceError:
+                return result
+            if fallback.preferred or any(release.offer for release in fallback.releases):
+                return merge_release_results(fallback, details)
+        return result
 
     async def preview_seasons(self, actor, request, media, seasons):
         if not seasons:
@@ -869,7 +940,7 @@ class Acquisition:
                 except ServiceError as exc:
                     return season, None, exc
                 release = result.releases[0] if result.preferred else None
-                return season, release, result.text
+                return season, release, result
 
         return await asyncio.gather(*(preview_one(season) for season in seasons))
 

@@ -85,7 +85,10 @@ class GuidedDownloadTests(Harness):
         self.assertIn("1080p · MKV / H.264 · 1 ГБ", details)
         self.assertEqual(self.writes, [])
         self.assertEqual((await ops.db.rows("SELECT phase FROM proposals ORDER BY rowid"))[0][0], 4)
-        await self.tg.process_text(SimpleNamespace(message_id=55), actor, "да")
+        msg = SimpleNamespace(message_id=55)
+        await self.tg.process_text(msg, actor, "да")
+        self.assertEqual(self.writes, [])
+        await self.tg.handle_callback(msg, actor, "c:" + self.tg.guides[actor.key].proposal)
         self.assertEqual([route for route, _ in self.writes], ["movie", "release"])
         add = self.writes[0][1]
         self.assertEqual(add["rootFolderPath"], "/Mult")
@@ -356,7 +359,7 @@ class GuidedDownloadTests(Harness):
         sonarr.lookup.assert_not_awaited()
 
         await self.tg.process_text(None, actor, "Секретные материалы")
-        sonarr.lookup.assert_awaited_once_with("tvdb:77398")
+        sonarr.lookup.assert_not_awaited()
         self.assertIn("The X-Files", self.tg.display.await_args.args[1])
         self.assertNotIn("Bible Secrets", self.tg.display.await_args.args[1])
         await self.tg.process_text(None, actor, "10 и 11 сезон")
@@ -486,6 +489,74 @@ class GuidedDownloadTests(Harness):
         self.assertEqual(ops.import_client.await_args_list,
                          [call("series"), call("series", "sonarr"), call("series", "sonarr")])
         sonarr.write.assert_not_awaited()
+
+    async def test_rings_season_pack_can_be_changed_after_restart_and_needs_a_button(self):
+        ops, actor = await self.set_up_download()
+        sonarr = ops.arr["series"]
+        series = {"id": 28, "tvdbId": 367506, "title": "The Lord of the Rings: The Rings of Power", "year": 2022,
+                  "path": "/tv/Rings of Power", "qualityProfileId": 7, "seasons": [
+                      {"seasonNumber": n, "statistics": {"totalEpisodeCount": 8, "episodeFileCount": files}}
+                      for n, files in ((1, 0), (2, 0), (3, 8))]}
+        sonarr.collection = AsyncMock(return_value=[series])
+        sonarr.lookup = AsyncMock(side_effect=AssertionError("localized title should resolve in the library"))
+        sonarr.roots = AsyncMock(return_value=[{"id": 7, "path": "/tv", "freeSpace": 10**12}])
+        sonarr.profiles = AsyncMock(return_value=[{"id": 7, "name": "Custom"}])
+        sonarr.get = AsyncMock(return_value=[{"name": "Tracker", "enableInteractiveSearch": True, "protocol": "torrent"}])
+        sonarr.write = AsyncMock()
+        ops.import_client = AsyncMock(return_value=("sonarr", 12))
+        ops.prowlarr.grab = AsyncMock()
+
+        def release(season, suffix, guid):
+            return {"title": f"{series['title']} S{season}E1-8 of 8 {suffix}", "guid": guid, "indexer": "Tracker",
+                    "indexerId": 8, "size": 10**9, "seeders": 5, "protocol": "torrent"}
+
+        full_one = release(1, "WEB-DL 1080p RHS", "one")
+        alt_one = release(1, "WEB-DL 720p RHS", "one-alt")
+        full_two = release(2, "WEB-DL 1440p RHS", "two")
+        hdr_two = release(2, "WEB-DL 1440p Dolby Vision RHS", "hdr")
+        partial = release(2, "WEB-DL 1440p RHS", "partial")
+        partial["title"] = partial["title"].replace("E1-8", "E1-7")
+
+        async def sonarr_releases(item, season):
+            row = full_one if season == 1 else full_two
+            return [row | {"rejected": True, "approved": False, "rejections": ["Full season pack"]}]
+
+        async def prowlarr_search(query, *, retry=True):
+            return [full_one, alt_one] if query.endswith("S01") else [hdr_two, full_two, partial, full_one]
+
+        sonarr.acquisition_releases = AsyncMock(side_effect=sonarr_releases)
+        ops.prowlarr.search = AsyncMock(side_effect=prowlarr_search)
+        msg = SimpleNamespace(message_id=55)
+        self.tg.ai.ask = AsyncMock(side_effect=AssertionError("guided download must not call AI"))
+        await self.tg.process_text(msg, actor, "Нужно найти и скачать остальные сезоны сериала Кольца власти")
+        self.assertIn("Сезоны без файлов — 1, 2.", self.tg.display.await_args.args[1])
+        await self.tg.process_text(msg, actor, "Ищи без hdr и желательно в 2к")
+        draft = self.tg.guides[actor.key]
+        self.assertEqual(draft.request.preferred_quality, "1440p")
+        self.assertEqual([r.offer.plan.release_guid for r in draft.batch_choices.values()], ["one", "two"])
+        self.assertEqual({r.offer.plan.release_guid for r in draft.batch_results[2].releases if r.offer}, {"two"})
+        old_markup = self.tg.display.await_args.args[2]
+        season_button = old_markup.inline_keyboard[1][0].callback_data
+        self.tg.guides.clear()
+        ops.refs.clear()
+        await self.tg.handle_callback(msg, actor, season_button)
+        season_button = self.tg.display.await_args.args[2].inline_keyboard[1][0].callback_data
+        await self.tg.handle_callback(msg, actor, season_button)
+        alternative = self.tg.display.await_args.args[2].inline_keyboard[0][1].callback_data
+        await self.tg.handle_callback(msg, actor, alternative)
+        draft = self.tg.guides[actor.key]
+        self.assertEqual([r.offer.plan.release_guid for r in draft.batch_choices.values()], ["one-alt", "two"])
+        expired = draft.proposal
+        draft.offer_expires = 0
+        await self.tg.handle_callback(msg, actor, "c:" + expired)
+        token = draft.proposal
+        self.assertNotEqual(token, expired)
+        await self.tg.process_text(msg, actor, "да")
+        ops.prowlarr.grab.assert_not_awaited()
+        await self.tg.handle_callback(msg, actor, "c:" + token)
+        self.assertEqual(ops.prowlarr.grab.await_args_list, [call(8, "one-alt", client_id=12), call(8, "two", client_id=12)])
+        sonarr.write.assert_not_awaited()
+        self.assertIsNone(await self.db.search_context(actor.key))
 
     def test_release_evidence_understands_numbered_audio_and_distinguishes_subtitle_tracks(self):
         row = {"title": "The X-Files S01 1080p H.264 MKV", "protocol": "torrent"}
