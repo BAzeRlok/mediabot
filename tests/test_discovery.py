@@ -25,7 +25,7 @@ def movie(title, released, *, score=8.2, votes=100, tmdb=1, year=2026):
 
 
 class DescriptionSearchTests(Harness):
-    async def set_up_search(self, found, *, cast_timeout=False):
+    async def set_up_search(self, found=None, *, cast_timeout=False, completion=None):
         lookups = {
             "The Batman": [{"title": "Бэтмен", "originalTitle": "The Batman", "year": 2022, "tmdbId": 414906,
                             "overview": "Брюс Уэйн расследует преступления в Готэме."}],
@@ -37,11 +37,17 @@ class DescriptionSearchTests(Harness):
                              "imdbId": "tt5180504", "overview": "Геральт из Ривии охотится на чудовищ."}],
             "Inception": [{"title": "Начало", "originalTitle": "Inception", "year": 2010, "tmdbId": 27205,
                            "overview": "Люди входят в чужие сны и похищают идеи."}],
+            "Swiss Army Man": [{"title": "Человек — швейцарский нож", "originalTitle": "Swiss Army Man",
+                                "year": 2016, "tmdbId": 347031, "overview": "История необычной дружбы."}],
         }
         cast = (("414906", "Robert Pattinson"), ("155", "Christian Bale"),
-                ("176941", "Benedict Cumberbatch"), ("362696", "Henry Cavill"))
+                ("176941", "Benedict Cumberbatch"), ("362696", "Henry Cavill"), ("347031", "Daniel Radcliffe"))
 
         def handler(req):
+            if req.url.host == "openrouter.test":
+                self.assertEqual(req.method, "POST")
+                self.assertEqual(req.url.path, "/api/v1/chat/completions")
+                return completion(json.loads(req.content))
             self.assertEqual(req.method, "GET")
             path = req.url.path
             if path == "/Users":
@@ -69,15 +75,64 @@ class DescriptionSearchTests(Harness):
 
         conf = replace(self.config, telegram="12345:mock-token", radarr=Endpoint("http://radarr"),
                        sonarr=Endpoint("http://sonarr"), jellyfin=Endpoint("http://jellyfin"))
+        if completion:
+            conf = replace(conf, ai_provider="openrouter", model="~deepseek/deepseek-v4-flash-latest",
+                           ai=Endpoint("https://openrouter.test/api/v1", "provider-key"))
         ops = await self.ops(handler, conf)
         ai = Assistant(ops, await self.client(handler))
-        ai.complete = AsyncMock(return_value={"content": json.dumps(found)})
+        if not completion:
+            ai.complete = AsyncMock(return_value={"content": json.dumps(found)})
         tg = Telegram(ops, ai)
         msg = Mock(edit_media=AsyncMock(), answer_photo=AsyncMock(), answer=AsyncMock(), display=AsyncMock(),
                    reply_markup=None, photo=None)
         tg.display = msg.display
         self.addAsyncCleanup(tg.bot.session.close)
         return tg, ops.actor(1), msg
+
+    async def test_openrouter_retries_truncated_answer_and_displays_confirmed_films(self):
+        calls = []
+
+        def completion(payload):
+            calls.append(payload)
+            self.assertEqual(payload["response_format"], {"type": "json_object"})
+            self.assertEqual(payload["reasoning"]["effort"], "low")
+            self.assertIn("главная роль", payload["messages"][0]["content"])
+            self.assertEqual(json.loads(payload["messages"][-1]["content"]),
+                             {"тип": "фильм", "запрос": "с ретклифом в главной роли"})
+            return httpx.Response(200, json={"choices": [{
+                "finish_reason": "length" if len(calls) == 1 else "stop",
+                "message": {"content": None if len(calls) == 1 else 'Варианты: {"actors":["Daniel Radcliffe"],'
+                            '"matches":[{"title":null},{"title":"Swiss Army Man","year":"2016"}]}'},
+            }]})
+
+        tg, actor, msg = await self.set_up_search(completion=completion)
+        await tg.process_text(msg, actor, "Найди фильмы с ретклифом в главной роли")
+        self.assertEqual(len(calls), 2)
+        self.assertGreater(calls[1]["max_tokens"], calls[0]["max_tokens"])
+        msg.edit_media.assert_awaited_once()
+        card = msg.edit_media.await_args.args[0].caption
+        self.assertIn("Человек — швейцарский нож · фильм · 2016", card)
+        self.assertIn("В ролях · Daniel Radcliffe", card)
+
+    def test_free_form_media_queries_keep_type_and_details(self):
+        for text, kind, query in (
+            ("В каких фильмах Дэниел Рэдклифф снимался?", "movie", "Дэниел Рэдклифф снимался?"),
+            ("Посоветуй сериалы про космос", "series", "про космос"),
+            ("Можешь найти фильм, где люди входят в чужие сны?", "movie", "где люди входят в чужие сны?"),
+        ):
+            with self.subTest(text=text):
+                request = description_search(text)
+                self.assertEqual((request.kind, request.query), (kind, query))
+
+    async def test_nonstandard_question_reaches_assistant_from_chat_and_search(self):
+        tg, actor, msg = await self.set_up_search()
+        tg.ask_text = AsyncMock()
+        question = "Подскажи, почему остановились загрузки"
+        await tg.process_text(msg, actor, question)
+        tg.ask_text.assert_awaited_once_with(msg, actor, question, voice=False)
+        tg.ask_text.reset_mock()
+        await tg.search(msg, actor, "search", question)
+        tg.ask_text.assert_awaited_once_with(msg, actor, question)
 
     async def test_misspelled_actor_requests_return_poster_and_actions(self):
         cases = (

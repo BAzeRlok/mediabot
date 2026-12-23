@@ -3,7 +3,7 @@ import json
 import re
 from dataclasses import dataclass, replace
 
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 from .availability import jellyfin_title, same_media
 from .discovery import (MediaCard, PremiereResults, apply_catalog_status, arr_metadata, clean_overview,
@@ -11,14 +11,18 @@ from .discovery import (MediaCard, PremiereResults, apply_catalog_status, arr_me
 from .models import Kind, Model, Query, Short, Year
 from .series import matching_series, title_key
 
-SEARCH_PREFIX = re.compile(r"^(?:пожалуйста[, ]+)?(?:найди(?:те)?|поищи(?:те)?|подбери(?:те)?|ищу)"
-                           r"(?:\s+мне)?\s+", re.I)
-MEDIA_PREFIX = re.compile(r"^(фильм|кино|мультфильм|сериал)\b[\s,:-]+", re.I)
+MEDIA_WORD = r"(?:фильм(?:ы|ах)?|кино|мультфильм(?:ы|ах)?|сериал(?:ы|ах)?)"
+SEARCH_PREFIX = re.compile(
+    rf"^(?:пожалуйста[, ]+)?(?:(?:можешь|можете)\s+(?:найти|поискать|подобрать|посоветовать|порекомендовать|показать)|"
+    rf"(?:найди|поищи|подбери|посоветуй|порекомендуй|покажи)(?:те)?|"
+    rf"ищу|хочу (?:найти|посмотреть)|что посмотреть|(?:в )?(?:каки[ех]|какой)(?=\s+{MEDIA_WORD}\b))"
+    r"(?:\s+мне)?[\s,:-]+", re.I)
+MEDIA_PREFIX = re.compile(rf"^({MEDIA_WORD})\b[\s,:-]+", re.I)
 DOWNLOAD_PREFIX = re.compile(r"^и (?:скачай(?:те)?|загрузи(?:те)?)\b", re.I)
 DESCRIPTION = re.compile(r"(?:\bс\s+(?!(?:[\w-]+\s+){0,2}(?:озвучкой|дубляжом|дорожкой|звуком|субтитрами)\b)|"
-                         r"\b(?:где|про|сюжет|акт[её]р\w*)\s+|"
+                         r"\b(?:где|про|сюжет|акт[её]р\w*)\s+|\b(?:снимал(?:ся|ась|ись)|игра(?:л[аи]?|ет|ют))\b|"
                          r"\b(?:по (?:(?:текстовому )?описанию|сюжету)|в (?:котором|которой|которых)|"
-                         r"о том,? как)\b)", re.I)
+                         r"о том,? как|в главн\w+ рол\w*|похож\w* на)\b)", re.I)
 
 
 @dataclass(frozen=True)
@@ -39,6 +43,31 @@ class SearchSuggestions(Model):
     matches: list[SuggestedMedia] = Field(default_factory=list, max_length=4)
 
 
+def parse_search_suggestions(content):
+    start = content.find("{") if isinstance(content, str) else -1
+    if start < 0:
+        raise ValueError("Missing suggestion object")
+    data, _ = json.JSONDecoder().raw_decode(content, start)
+    if not isinstance(data.get("matches"), list):
+        raise ValueError("Missing matches list")
+    actors = data.get("actors", [])
+    matches = []
+    for row in data["matches"]:
+        try:
+            if isinstance(row, dict) and isinstance(row.get("year"), str) and re.fullmatch(r"[0-9]{4}", row["year"]):
+                row = {**row, "year": int(row["year"])}
+            matches.append(SuggestedMedia.model_validate(row, extra="ignore"))
+        except ValidationError:
+            continue
+        if len(matches) == 4:
+            break
+    if data["matches"] and not matches:
+        raise ValueError("No valid matches")
+    return SearchSuggestions(actors=[name.strip() for name in actors if isinstance(name, str)
+                                     and 0 < len(name.strip()) <= 128][:4]
+                             if isinstance(actors, list) else [], matches=matches)
+
+
 def description_search(text, target=None):
     if target not in {None, "search", "movie", "series"}:
         return None
@@ -50,7 +79,7 @@ def description_search(text, target=None):
             return None
     kind = target if target in {"movie", "series"} else None
     if media := MEDIA_PREFIX.match(query):
-        kind = "series" if media[1].casefold() == "сериал" else "movie"
+        kind = "series" if media[1].casefold().startswith("сериал") else "movie"
         query = query[media.end():]
     elif not prefix and kind is None:
         return None

@@ -164,12 +164,16 @@ def request_from_text(text, force=False):
         text = monitor[2] or ""
     elif prefix:
         text = text[prefix.end():]
-    elif not force and not season_selection(text):
+    elif not season_selection(text):
         # Bare titles are accepted in the search menu and for names with no question or command.
-        if (not re.fullmatch(r"[\w«»'’ .:\-–—()]{2,100}", text) or len(text.split()) > 7
-                or re.match(r"^(?:что|сколько|где|покажи|какие|как|когда|почему|посмотри|проверь|"
-                            r"это|да|нет|привет|спасибо|давай|добавь|запусти|обнови|отмена|профиль|сезон)\b", text, re.I)
-                or text.isdecimal()):
+        if re.match(r"^(?:можно ли|можешь|можете|подскажи(?:те)?|посоветуй(?:те)?|порекомендуй(?:те)?|"
+                    r"хочу (?:узнать|посмотреть)|не помню)\b", text, re.I):
+            return None
+        if not force and (not re.fullmatch(r"[\w«»'’ .:\-–—()]{2,100}", text)
+                          or len(text.split()) > 7 or text.isdecimal()
+                          or re.match(r"^(?:что|сколько|где|покажи|какие|как|когда|почему|посмотри|проверь|"
+                                      r"это|да|нет|привет|спасибо|давай|добавь|запусти|обнови|отмена|"
+                                      r"профиль|сезон|кто|зачем)\b", text, re.I)):
             return None
     if not monitor and (seasons := season_selection(text)):
         return Request("", kind="series", seasons=seasons)

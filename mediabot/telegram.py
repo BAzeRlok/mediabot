@@ -260,7 +260,7 @@ class Telegram:
             request = request_from_text(value, force=True)
             if request:
                 return await self.guided(msg, actor, request)
-            return await self.display(msg, "Напишите название фильма или сериала.", keys([[back()]]))
+            return await self.ask_text(msg, actor, value)
         if target == "releases":
             return await self.query(msg, actor, ("find_releases", {"kind": "indexers", "query": value},
                                                  "Релизы Prowlarr", "release", target))
