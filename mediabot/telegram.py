@@ -12,7 +12,7 @@ from aiogram.types import BotCommand, BufferedInputFile, CallbackQuery, InputMed
 from pydantic import ValidationError
 
 from . import models as m
-from .acquisition import (DOWNLOAD_REPLY, YEAR_REPLY, ReleaseDetail, Request, refine, request_from_text,
+from .acquisition import (DOWNLOAD_COMMAND, DOWNLOAD_REPLY, YEAR_REPLY, ReleaseDetail, Request, refine, request_from_text,
                           same_title, season_selection)
 from .availability import is_availability_question
 from .clients.http import ServiceError
@@ -255,17 +255,20 @@ class Telegram:
         if request := discovery_request(value, target):
             return await self.show_premieres(msg, actor, request)
         if request := description_search(value, target):
-            return await self.show_description_search(msg, actor, request)
+            return await self.show_description_search(msg, actor, request, value)
         if target == "search":
             request = request_from_text(value, force=True)
             if request:
-                return await self.guided(msg, actor, request)
+                fallback = None if DOWNLOAD_COMMAND.match(value) else (value, False)
+                return await self.guided(msg, actor, request, fallback=fallback)
             return await self.ask_text(msg, actor, value)
         if target == "releases":
             return await self.query(msg, actor, ("find_releases", {"kind": "indexers", "query": value},
                                                  "Релизы Prowlarr", "release", target))
         if target == "library-search":
             return await self.query(msg, actor, ("library", {"query": value}, "Результаты Jellyfin", "jelly", target))
+        if request_from_text(value, force=True) is None:
+            return await self.ask_text(msg, actor, value, media_kind=target)
         args = {"kind": target, "query": value}
         match = re.fullmatch(r"(.+?)\s+\(?(18\d\d|19\d\d|20\d\d|21\d\d)\)?", value)
         if match:
@@ -277,7 +280,9 @@ class Telegram:
         results = await recent_premieres(self.ops, actor, request, catalogs=catalogs)
         return await self.show_cards(msg, actor, results, request, catalogs=catalogs)
 
-    async def show_description_search(self, msg, actor, request):
+    async def show_description_search(self, msg, actor, request, text, *, voice=False):
+        if request.kind is None:
+            return await self.ask_text(msg, actor, text, voice=voice)
         await self.display(msg, "Уточняю название и проверяю каталоги…")
         results = await self.ai.find_by_description(actor, request)
         return await self.show_cards(msg, actor, results)
@@ -413,10 +418,25 @@ class Telegram:
         request = Request(item.title, item.kind, item.release_year)
         return await self.guided(await self.initial(msg), actor, request, (item.kind, match))
 
-    async def guided(self, msg, actor, request, selected=None):
+    async def guided(self, msg, actor, request, selected=None, *, fallback=None):
         old = self.guides.get(actor.key)
         now = time.monotonic()
         library_action = request.missing_seasons or request.monitor_seasons is not None or bool(request.seasons)
+        matches = None
+        if fallback and selected is None and request.title and request.season is None and self.ai.configured:
+            try:
+                if library_action:
+                    series = await self.ops.find_library_series(request.title, request.year)
+                    matches = ([("series", row) for row in series[:4]], [])
+                else:
+                    matches = await self.ops.acquisition.lookup(request)
+            except ServiceError:
+                pass
+            if self.guides.get(actor.key) is not old:
+                return
+            if not matches or not matches[0]:
+                text, voice = fallback
+                return await self.ask_text(msg, actor, text, voice=voice)
         if library_action and not request.title:
             last = await self.ops.db.last_series(actor.key)
             if request.missing_seasons and old and old.expires > now and old.request.missing_seasons and old.request.title and not old.selected:
@@ -431,7 +451,9 @@ class Telegram:
         if old and old.proposal:
             await self.ops.db.cancel(actor.key, old.proposal)
         if selected is None:
-            if library_action:
+            if matches is not None:
+                exact, similar = matches
+            elif library_action:
                 if not request.title:
                     if request.monitor_seasons is not None:
                         prompt = "Для какого сериала изменить мониторинг? Напишите название."
@@ -1320,8 +1342,6 @@ class Telegram:
         answer = " ".join(text.strip(" .!?").casefold().split())
         if answer.replace("ё", "е") in MORE_PREMIERES and (pager := self.premiere_pagers.get(actor.key)):
             return await self.next_premieres(msg, actor, pager)
-        if premieres := discovery_request(text, target):
-            return await self.show_premieres(msg, actor, premieres)
         draft = self.guides.get(actor.key)
         if draft and draft.expires <= now:
             draft = None
@@ -1338,10 +1358,14 @@ class Telegram:
             return await self.guided(msg, actor, request)
         if request and (request.missing_seasons or request.monitor_seasons is not None):
             return await self.guided(msg, actor, request)
-        if description := description_search(text, target):
-            return await self.show_description_search(msg, actor, description)
-        if target and target != "search":
-            return await self.search(msg, actor, target, text)
+        direct_download = request and DOWNLOAD_COMMAND.match(text.strip())
+        if not direct_download:
+            if premieres := discovery_request(text, target):
+                return await self.show_premieres(msg, actor, premieres)
+            if description := description_search(text, target):
+                return await self.show_description_search(msg, actor, description, text, voice=voice)
+            if target and target != "search":
+                return await self.search(msg, actor, target, text)
         if draft and (draft.request.missing_seasons or draft.request.monitor_seasons is not None):
             correction = re.fullmatch(r"нет\s*[,—–-]\s*(.+)", text.strip(), re.I)
             if correction and (corrected := request_from_text(correction[1], force=True)):
@@ -1402,7 +1426,8 @@ class Telegram:
             if draft and not draft.selected and (draft.request.missing_seasons or draft.request.seasons or draft.request.monitor_seasons is not None):
                 return await self.guided(msg, actor, replace(request, kind="series",
                     missing_seasons=draft.request.missing_seasons, monitor_seasons=draft.request.monitor_seasons,
-                    auto_seasons=draft.request.auto_seasons, seasons=draft.request.seasons))
+                    auto_seasons=draft.request.auto_seasons, seasons=draft.request.seasons),
+                    fallback=None if direct_download else (text, voice))
             if draft and same_title(request.title, draft.request.title):
                 previous = draft.request
                 request = replace(request, kind=request.kind or previous.kind, year=request.year or previous.year,
@@ -1414,10 +1439,10 @@ class Telegram:
                     if request == previous and draft.proposal and draft.offer_expires > now:
                         return await self.show_search_result(msg, actor, draft)
                     return await self.guided(msg, actor, request, draft.selected)
-            return await self.guided(msg, actor, request)
+            return await self.guided(msg, actor, request, fallback=None if direct_download else (text, voice))
         return await self.ask_text(msg, actor, text, voice=voice)
 
-    async def ask_text(self, msg, actor, text, *, voice=False):
+    async def ask_text(self, msg, actor, text, *, voice=False, media_kind=None):
         if not is_availability_question(text) and not self.rate.allow("ai:" + actor.key, 6, 90):
             raise ServiceError("AI", "лимит запросов исчерпан. Попробуйте через минуту")
         last, last_text = 0.0, ""
@@ -1429,7 +1454,7 @@ class Telegram:
                 last, last_text = time.monotonic(), stage
 
         try:
-            result = await self.ai.ask(actor, text, progress)
+            result = await self.ai.ask(actor, text, progress, media_kind=media_kind)
         except (ServiceError, TimeoutError):
             prefs = await self.ops.db.preferences(actor.key)
             if "ai" in prefs.get("notifications", []) and self.rate.allow("ai-error:" + actor.key, 1, 1800):
@@ -1437,6 +1462,8 @@ class Telegram:
             raise
         if result.proposals:
             return await self.confirmation(msg, result.proposals[0], result.text[:900])
+        if result.cards is not None:
+            return await self.show_cards(msg, actor, result.cards)
         rows = []
         if result.results and all(isinstance(row, dict) for row in result.results):
             kind = "jelly" if result.results[0].get("Id") else "release" if "название" in result.results[0] else (

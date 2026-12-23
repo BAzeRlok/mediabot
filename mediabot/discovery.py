@@ -25,6 +25,10 @@ SHOWS = re.compile(r"\b(?:телесериал|сериал)(?:ы|ов|ам|ам
 DISCOVERY = re.compile(r"\b(?:новин(?:ки|ок|кам|ками|ках)|"
                        r"(?:новые|свежие|последние) (?:фильмы|сериалы|мультфильмы|премьеры)|"
                        r"что (?:недавно вышло|вышло нового|нового вышло)|последние релизы)\b")
+DISCOVERY_RATING = re.compile(r"\b(?:лучш\w+|(?:с\s+)?высок\w+ рейтинг\w*)\b")
+DISCOVERY_OPTION = re.compile(
+    r"\b(?:(?:в|из) (?:jellyfin|медиатек[еи])|(?:найди|поищи|посоветуй|покажи)(?:те)?|"
+    r"пожалуйста|мне|последние|свежие|новые|и|или|неважно|все|за|в|год(?:а|у)?|фильмов|сериалов)\b")
 PROVIDERS = {"movie": "tmdb", "series": "tvdb"}
 YOUTUBE_ID = re.compile(r"[\w-]{11}", flags=re.ASCII)
 
@@ -126,14 +130,22 @@ def discovery_request(text, target=None):
     if target == "releases":
         return None
     text = " ".join(text.casefold().replace("ё", "е").split())
-    year = YEAR.search(text)
+    years = YEAR.findall(text)
+    if len(years) > 1:
+        return None
+    year = int(years[0]) if years else None
     kinds = tuple(kind for kind, pattern in (("movie", MOVIES), ("series", SHOWS)) if pattern.search(text))
-    ranked_year = year and kinds and re.search(r"\b(?:лучш\w+|высок\w+ рейтинг\w*)\b", text)
+    ranked_year = year and kinds and DISCOVERY_RATING.search(text)
     if not DISCOVERY.search(text) and not ranked_year:
+        return None
+    remaining = DISCOVERY.sub(" ", text)
+    for pattern in (MOVIES, SHOWS, YEAR, DISCOVERY_RATING, DISCOVERY_OPTION):
+        remaining = pattern.sub(" ", remaining)
+    if re.search(r"\w", remaining):
         return None
     library_only = target == "library-search" or bool(re.search(r"\b(?:в|из) (?:jellyfin|медиатек[еи])\b", text))
     return DiscoveryRequest(kinds or ((target,) if target in KIND_LABELS else tuple(KIND_LABELS)),
-                            int(year[0]) if year else None, library_only)
+                            year, library_only)
 
 
 def premiere_day(value, zone=None):
@@ -147,6 +159,11 @@ def premiere_day(value, zone=None):
         return date.fromisoformat(value[:10])
     except ValueError:
         return None
+
+
+def movie_release_day(row):
+    return min((value for field in ("inCinemas", "digitalRelease", "physicalRelease")
+                if (value := premiere_day(row.get(field)))), default=None)
 
 
 def premiere(kind, title, released, year, rating, rating_source, identity=None, *, overview=None, **metadata):
@@ -229,8 +246,7 @@ def movie_candidates(rows):
                 break
         else:
             continue
-        released = min((value for field in ("inCinemas", "digitalRelease", "physicalRelease")
-                        if (value := premiere_day(row.get(field)))), default=None)
+        released = movie_release_day(row)
         item = premiere("movie", row.get("title"), released, row.get("year"), rating, label, row.get("tmdbId"),
                         overview=row.get("overview"), **arr_metadata(row))
         if item:
@@ -381,6 +397,19 @@ async def recent_premieres(ops, actor, request, *, before=None, catalogs=None):
     return PremiereResults(title, selected, tuple(notes), start)
 
 
+async def wikidata_rows(http, query, *, timeout):
+    try:
+        async with asyncio.timeout(timeout):
+            response = await http.get("https://query.wikidata.org/sparql", params={"query": query, "format": "json"},
+                                      headers={"User-Agent": "MediaBot/1.0 (https://github.com/BAzeRlok/mediabot)"},
+                                      timeout=timeout)
+            response.raise_for_status()
+            rows = response.json()["results"]["bindings"]
+            return rows if isinstance(rows, list) else None
+    except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError):
+        return None
+
+
 async def wikidata_labels(http, indexed_items, body, *, timeout=4):
     indexed_items = dict(indexed_items)
     ids = {"P4947": [], "P4835": [], "P345": []}
@@ -397,20 +426,17 @@ async def wikidata_labels(http, indexed_items, body, *, timeout=4):
     if not branches:
         return {}
     query = "SELECT DISTINCT ?index ?name WHERE { " + " UNION ".join(branches) + " " + body + " } LIMIT 50"
+    rows = await wikidata_rows(http, query, timeout=timeout)
+    if rows is None:
+        return None
     try:
-        async with asyncio.timeout(timeout):
-            response = await http.get("https://query.wikidata.org/sparql", params={"query": query, "format": "json"},
-                                      headers={"User-Agent": "MediaBot/1.0 (https://github.com/BAzeRlok/mediabot)"},
-                                      timeout=timeout)
-            response.raise_for_status()
-            rows = response.json()["results"]["bindings"]
-            names = {}
-            for row in rows:
-                index = int(row["index"]["value"])
-                if index in indexed_items:
-                    names.setdefault(index, []).append(row["name"]["value"])
-            return {index: text_values(labels) for index, labels in names.items()}
-    except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError):
+        names = {}
+        for row in rows:
+            index = int(row["index"]["value"])
+            if index in indexed_items:
+                names.setdefault(index, []).append(row["name"]["value"])
+        return {index: text_values(labels) for index, labels in names.items()}
+    except (ValueError, KeyError, TypeError):
         return None
 
 

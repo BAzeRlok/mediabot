@@ -2,12 +2,14 @@ import asyncio
 import json
 import re
 from dataclasses import dataclass, replace
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 from pydantic import Field, ValidationError
 
 from .availability import jellyfin_title, same_media
-from .discovery import (MediaCard, PremiereResults, apply_catalog_status, arr_metadata, clean_overview,
-                        library_metadata, premiere_day, premiere_keys, wikidata_labels)
+from .discovery import (DISCOVERY, MediaCard, PremiereResults, apply_catalog_status, arr_metadata, clean_overview,
+                        library_metadata, movie_release_day, premiere_day, premiere_keys, wikidata_labels, wikidata_rows)
 from .models import Kind, Model, Query, Short, Year
 from .series import matching_series, title_key
 
@@ -29,6 +31,15 @@ DESCRIPTION = re.compile(r"(?:\bс\s+(?!(?:[\w-]+\s+){0,2}(?:озвучкой|д
 class DescriptionSearch:
     kind: Kind | None
     query: str
+    recent: bool = False
+
+
+class MediaSelection(Model):
+    kind: Kind | None = None
+    query: Query | None = Field(default=None, description="Уточнение из контекста, если пользователь ссылается на него.")
+    actors: list[Short] = Field(default_factory=list, max_length=4, description="Полные имена запрошенных актёров, "
+                                "с оригинальным написанием. Для прочих запросов — пустой список.")
+    recent: bool = Field(default=False, description="Пользователь просит новые или последние работы.")
 
 
 class SuggestedMedia(Model):
@@ -41,6 +52,9 @@ class SuggestedMedia(Model):
 class SearchSuggestions(Model):
     actors: list[Short] = Field(default_factory=list, max_length=4)
     matches: list[SuggestedMedia] = Field(default_factory=list, max_length=4)
+    recent: bool = False
+    from_year: Year | None = None
+    to_year: Year | None = None
 
 
 def parse_search_suggestions(content):
@@ -65,7 +79,9 @@ def parse_search_suggestions(content):
         raise ValueError("No valid matches")
     return SearchSuggestions(actors=[name.strip() for name in actors if isinstance(name, str)
                                      and 0 < len(name.strip()) <= 128][:4]
-                             if isinstance(actors, list) else [], matches=matches)
+                             if isinstance(actors, list) else [], matches=matches,
+                             recent=data.get("recent", False), from_year=data.get("from_year"),
+                             to_year=data.get("to_year"))
 
 
 def description_search(text, target=None):
@@ -83,11 +99,35 @@ def description_search(text, target=None):
         query = query[media.end():]
     elif not prefix and kind is None:
         return None
-    return DescriptionSearch(kind, query[:1200]) if DESCRIPTION.search(query) else None
+    return DescriptionSearch(kind, query[:1200], bool(DISCOVERY.search(query.casefold()))) if DESCRIPTION.search(query) else None
+
+
+async def recent_actor_credits(http, actors, today):
+    names = " ".join(f"{json.dumps(name, ensure_ascii=False)}@{language}"
+                     for name in actors for language in ("en", "ru"))
+    query = (
+        f"SELECT ?title (MIN(?published) AS ?released) WHERE {{ VALUES ?actorName {{ {names} }} "
+        "?actor rdfs:label ?actorName. "
+        "?film (wdt:P161|wdt:P725) ?actor; wdt:P577 ?published; rdfs:label ?title. "
+        'FILTER(LANG(?title) = "en") '
+        f'FILTER(?published >= "{today.year - 2}-01-01T00:00:00Z"^^xsd:dateTime && '
+        f'?published <= "{today:%Y-%m-%d}T23:59:59Z"^^xsd:dateTime) '
+        "} GROUP BY ?title ORDER BY DESC(?released) LIMIT 12"
+    )
+    credits = []
+    for row in await wikidata_rows(http, query, timeout=6) or []:
+        try:
+            title = row["title"]["value"]
+            released = premiere_day(row["released"]["value"])
+        except (KeyError, TypeError):
+            continue
+        if isinstance(title, str) and 0 < len(title) <= 220 and released:
+            credits.append({"title": title, "year": released.year})
+    return credits
 
 
 def arr_card(row, kind, external):
-    release = premiere_day(row.get("firstAired") if kind == "series" else row.get("inCinemas"))
+    release = premiere_day(row.get("firstAired")) if kind == "series" else movie_release_day(row)
     return MediaCard(kind, row["title"], release, None, "", str(row.get(external) or ""),
                      clean_overview(row.get("overview")), year=row.get("year"), **arr_metadata(row))
 
@@ -112,7 +152,7 @@ async def checked_cast(http, cards, actors, local_people):
                 break
     pending = [(index, item) for index, item in enumerate(cards) if index not in confirmed]
     values = ", ".join(json.dumps(name.casefold(), ensure_ascii=False) for name in actors)
-    body = (f"?item wdt:P161 ?actor. ?actor rdfs:label ?name. "
+    body = (f"?item (wdt:P161|wdt:P725) ?actor. ?actor rdfs:label ?name. "
             f'FILTER(LANG(?name) IN ("en", "ru")) FILTER(LCASE(STR(?name)) IN ({values}))')
     labels = await wikidata_labels(http, pending, body, timeout=12)
     for index, found in (labels or {}).items():
@@ -162,8 +202,18 @@ async def cards_for_kind(ops, actor, kind, guesses):
 
 
 async def catalog_search_cards(ops, actor, request, suggestions):
+    recent = request.recent or suggestions.recent
+    today = datetime.now(ZoneInfo(ops.c.timezone)).date()
+    start = suggestions.from_year or (today.year - 2 if recent and not suggestions.to_year else None)
+    end = suggestions.to_year or (today.year if recent else None)
+    period = ""
+    if start and end:
+        period = str(start) if start == end else f"{start}–{end}"
+    elif start or end:
+        period = f"с {start}" if start else f"по {end}"
     if not suggestions.matches:
-        return PremiereResults("По описанию пока не удалось подобрать варианты. Добавьте деталь сюжета или название.")
+        return PremiereResults(f"Нейросеть не предложила подходящих вариантов за период {period}." if period else
+                               "По описанию пока не удалось подобрать варианты. Добавьте деталь сюжета или название.")
     by_kind = {}
     for rank, item in enumerate(suggestions.matches):
         kind = request.kind or item.kind
@@ -173,13 +223,21 @@ async def catalog_search_cards(ops, actor, request, suggestions):
     sources = await asyncio.gather(*(cards_for_kind(ops, actor, kind, guesses)
                                      for kind, guesses in by_kind.items()))
     ranked = [result for rows, _ in sources for result in rows]
-    cards = tuple(card for _, card in sorted(ranked, key=lambda result: result[0])[:8])
+    cards = [card for _, card in sorted(ranked, key=lambda result: result[0])]
+    if period:
+        cards = [card for card in cards if card.release_year
+                 and (start is None or card.release_year >= start) and (end is None or card.release_year <= end)
+                 and (not recent or card.released is None or card.released <= today)]
+    if recent:
+        cards.sort(key=lambda card: (card.release_year, card.released or date.min), reverse=True)
+    cards = tuple(cards[:8])
     if not cards:
-        return PremiereResults("Подходящие названия не подтвердились в доступных каталогах.")
+        return PremiereResults(f"Подходящие названия не подтвердились в каталогах за период {period}." if period else
+                               "Подходящие названия не подтвердились в доступных каталогах.")
     people = {key: entries for _, local in sources for key, entries in local.items()}
     matches, cast_available = await checked_cast(ops.jelly.http, cards, suggestions.actors, people)
     if matches:
-        return PremiereResults("Результаты поиска", matches)
+        return PremiereResults(f"Результаты поиска · {period}" if period else "Результаты поиска", matches)
     if not cast_available:
         return PremiereResults("Найденные варианты · актёрский состав пока не подтверждён", cards)
     return PremiereResults("В доступных каталогах не удалось подтвердить совпадение с этим актёром.")

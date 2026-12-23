@@ -25,7 +25,7 @@ def movie(title, released, *, score=8.2, votes=100, tmdb=1, year=2026):
 
 
 class DescriptionSearchTests(Harness):
-    async def set_up_search(self, found=None, *, cast_timeout=False, completion=None):
+    async def set_up_search(self, found=None, *, cast_timeout=False, completion=None, selection=None):
         lookups = {
             "The Batman": [{"title": "Бэтмен", "originalTitle": "The Batman", "year": 2022, "tmdbId": 414906,
                             "overview": "Брюс Уэйн расследует преступления в Готэме."}],
@@ -39,9 +39,12 @@ class DescriptionSearchTests(Harness):
                            "overview": "Люди входят в чужие сны и похищают идеи."}],
             "Swiss Army Man": [{"title": "Человек — швейцарский нож", "originalTitle": "Swiss Army Man",
                                 "year": 2016, "tmdbId": 347031, "overview": "История необычной дружбы."}],
+            "Recent film": [{"title": "Недавний фильм", "originalTitle": "Recent film",
+                             "year": 2025, "inCinemas": "2025-11-29", "tmdbId": 997001}],
         }
         cast = (("414906", "Robert Pattinson"), ("155", "Christian Bale"),
-                ("176941", "Benedict Cumberbatch"), ("362696", "Henry Cavill"), ("347031", "Daniel Radcliffe"))
+                ("176941", "Benedict Cumberbatch"), ("362696", "Henry Cavill"), ("347031", "Daniel Radcliffe"),
+                ("997001", "Daniel Radcliffe"))
 
         def handler(req):
             if req.url.host == "openrouter.test":
@@ -63,6 +66,11 @@ class DescriptionSearchTests(Harness):
                 return httpx.Response(200, content=b"catalog poster", headers={"Content-Type": "image/jpeg"})
             if req.url.host == "query.wikidata.org":
                 query = req.url.params["query"]
+                if "MIN(?published)" in query:
+                    self.assertIn('"Daniel Radcliffe"@en', query)
+                    return httpx.Response(200, json={"results": {"bindings": [
+                        {"title": {"value": "Recent film"}, "released": {"value": "2025-11-29T00:00:00Z"}},
+                    ]}})
                 if "P161" in query:
                     self.assertGreater(req.extensions["timeout"]["read"], 7)
                     if cast_timeout:
@@ -81,7 +89,12 @@ class DescriptionSearchTests(Harness):
         ops = await self.ops(handler, conf)
         ai = Assistant(ops, await self.client(handler))
         if not completion:
-            ai.complete = AsyncMock(return_value={"content": json.dumps(found)})
+            async def complete(messages, tools=None, **options):
+                if tools:
+                    return {"tool_calls": [{"id": "selection", "function": {
+                        "name": "select_media", "arguments": json.dumps(selection or {})}}]}
+                return {"content": json.dumps(found)}
+            ai.complete = AsyncMock(side_effect=complete)
         tg = Telegram(ops, ai)
         msg = Mock(edit_media=AsyncMock(), answer_photo=AsyncMock(), answer=AsyncMock(), display=AsyncMock(),
                    reply_markup=None, photo=None)
@@ -133,6 +146,40 @@ class DescriptionSearchTests(Harness):
         tg.ask_text.reset_mock()
         await tg.search(msg, actor, "search", question)
         tg.ask_text.assert_awaited_once_with(msg, actor, question)
+
+    async def test_recent_films_with_actor_use_ai_and_exclude_old_credits(self):
+        tg, actor, msg = await self.set_up_search({"recent": True, "matches": [
+            {"title": "Swiss Army Man", "kind": "movie", "year": 2016},
+            {"title": "Recent film", "kind": "movie", "year": 2025},
+        ]}, selection={"kind": "movie", "recent": True, "actors": ["Daniel Radcliffe"]})
+        tg.show_premieres = AsyncMock()
+        question = "поищи новые фильмы с ретклифом"
+        with patch("mediabot.semantic_search.datetime", December2026):
+            await tg.process_text(msg, actor, question)
+        tg.show_premieres.assert_not_awaited()
+        self.assertIn({"role": "user", "content": question}, tg.ai.complete.await_args_list[0].args[0])
+        payload = json.loads(tg.ai.complete.await_args_list[1].args[0][-1]["content"])
+        self.assertEqual(payload["запрос"], question)
+        self.assertEqual(payload["работы из Wikidata"], [{"title": "Recent film", "year": 2025}])
+        msg.edit_media.assert_awaited_once()
+        card = msg.edit_media.await_args.args[0].caption
+        self.assertIn("Недавний фильм · фильм · 29.11.2025", card)
+        self.assertIn("В ролях · Daniel Radcliffe", card)
+        msg.answer_photo.assert_not_awaited()
+
+    async def test_general_questions_receive_text_and_unconfirmed_title_matches_do_not_win(self):
+        tg, actor, msg = await self.set_up_search()
+        tg.ai.complete = AsyncMock(return_value={"content": "Адронный коллайдер — ускоритель частиц."})
+        tg.ops.acquisition.lookup = AsyncMock(return_value=([], [("movie", {"title": "Постороннее кино"})]))
+        for question in ("что такое адройный колайдер", "поищи где находится коллайдер",
+                         "Устройство большого адронного коллайдера"):
+            with self.subTest(question=question):
+                await tg.process_text(msg, actor, question)
+                self.assertIn("ускоритель частиц", tg.display.await_args.args[1])
+                self.assertEqual(tg.ai.complete.await_args.args[0][-1]["content"], question)
+                self.assertIn("На общие вопросы отвечай", tg.ai.complete.await_args.args[0][0]["content"])
+        tg.ops.acquisition.lookup.assert_awaited_once()
+        msg.edit_media.assert_not_awaited()
 
     async def test_misspelled_actor_requests_return_poster_and_actions(self):
         cases = (

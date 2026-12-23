@@ -14,8 +14,10 @@ from .clients.prowlarr import LEGACY_IMPORT_CATEGORY, describe_release, preferre
 from .series import catalog_titles, localized_series_id, series_label, title_key
 from .voiceovers import identify_voiceovers, title_voiceovers, voiceover_rank
 
-PREFIX = re.compile(r"^(?:пожалуйста[, ]+)?(?:найди и скачай|нужно скачать|надо скачать|хочу скачать|"
-                    r"скачай|докачай|загрузи|поставь на загрузку|найди)(?: мне)?\s+", re.I)
+ACQUISITION = (r"найди и скачай|нужно скачать|надо скачать|хочу скачать|"
+               r"скачай|докачай|загрузи|поставь на загрузку")
+DOWNLOAD_COMMAND = re.compile(rf"^(?:пожалуйста[, ]+)?(?:{ACQUISITION})\s+", re.I)
+PREFIX = re.compile(rf"^(?:пожалуйста[, ]+)?(?:{ACQUISITION}|найди)(?: мне)?\s+", re.I)
 KIND = re.compile(r"^(?:(?:советский|российский)\s+)?(мультфильм|сериал|фильм)\s+", re.I)
 ROOT = re.compile(r"(?:\s+и\s+(?:положи|сохрани|помести|закинь)(?:\s+(?:его|её|их))?)?"
                   r"\s+в\s+(?:(?:каталог|папку|директорию)\s+)?(?P<root>/[\w/ .-]+|мультфильмы|мультики|фильмы|сериалы)\s*$", re.I)
@@ -166,7 +168,8 @@ def request_from_text(text, force=False):
         text = text[prefix.end():]
     elif not season_selection(text):
         # Bare titles are accepted in the search menu and for names with no question or command.
-        if re.match(r"^(?:можно ли|можешь|можете|подскажи(?:те)?|посоветуй(?:те)?|порекомендуй(?:те)?|"
+        if re.match(r"^(?:что такое|кто так(?:ой|ая|ие)|можно ли|можешь|можете|подскажи(?:те)?|"
+                    r"посоветуй(?:те)?|порекомендуй(?:те)?|"
                     r"хочу (?:узнать|посмотреть)|не помню)\b", text, re.I):
             return None
         if not force and (not re.fullmatch(r"[\w«»'’ .:\-–—()]{2,100}", text)
