@@ -43,7 +43,7 @@ docker compose up -d --wait
 docker compose logs -f --tail=100 mediabot
 ```
 
-Том `mediabot-data` хранит настройки, историю, состояние загрузок и журнал. При обновлении используйте тот же том или bind-mount на `/data`. Повторите `docker compose pull` и `docker compose up -d --wait`, чтобы скачать и запустить актуальный образ. Telegram работает через Long Polling. Для одного токена запускайте один экземпляр бота и отключите webhook, если он настроен.
+Том `mediabot-data` хранит настройки, включая личный промпт из Telegram, историю, состояние загрузок и журнал. При обновлении используйте тот же том или bind-mount на `/data`. Если контейнер пересоздаётся без постоянного тома, эти данные теряются. Повторите `docker compose pull` и `docker compose up -d --wait`, чтобы скачать и запустить актуальный образ. Telegram работает через Long Polling. Для одного токена запускайте один экземпляр бота и отключите webhook, если он настроен.
 
 ### Portainer
 
@@ -249,7 +249,7 @@ python3 -m venv .venv
 Номерной тег и `latest` назначаются одной сборке.
 
 ```bash
-version=1.3.5
+version=1.3.6
 docker build --build-arg MEDIABOT_VERSION="$version" -t "bazerlok/mediabot:$version" -t bazerlok/mediabot:latest .
 docker push "bazerlok/mediabot:$version"
 docker push bazerlok/mediabot:latest

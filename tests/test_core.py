@@ -37,7 +37,7 @@ from mediabot.telegram import Telegram
 from mediabot.telegram_ui import disk_overview, disk_size, history_preview, render
 from mediabot.tracking import update_tracking
 from mediabot.views import arr_view
-from mediabot.voice import ffmpeg, read_event, transcribe, write_event
+from mediabot.voice import ffmpeg, read_event, transcribe, voice_status, write_event
 
 
 class Harness(unittest.IsolatedAsyncioTestCase):
@@ -579,7 +579,8 @@ class AssistantTests(Harness):
 
     async def test_assistant_prompt_saved_and_reset_from_telegram(self):
         ops = await self.ops(settings=replace(self.config, telegram="12345:mock-token"))
-        ai = Assistant(ops, await self.client(lambda req: self.fail("unexpected request")))
+        http = await self.client(lambda req: self.fail("unexpected request"))
+        ai = Assistant(ops, http)
         ai.complete = AsyncMock(return_value={"content": "Готово."})
         bot = Telegram(ops, ai)
         bot.display = AsyncMock()
@@ -588,7 +589,11 @@ class AssistantTests(Harness):
         msg = Mock()
         await bot.handle_callback(msg, actor, "s:edit:ai_prompt")
         await bot.process_text(msg, actor, "Указывай год выпуска в ответах.")
-        await ai.ask(actor, "Как ведётся поиск?")
+        async with Database(self.db.path) as reopened:
+            restarted_ops = Operations(http, http, ops.c, reopened)
+            restarted_ai = Assistant(restarted_ops)
+            restarted_ai.complete = ai.complete
+            await restarted_ai.ask(actor, "Как ведётся поиск?")
         system = ai.complete.await_args.args[0][0]["content"]
         self.assertIn("Указывай год выпуска в ответах.", system)
         self.assertIn("подтверждения в Telegram", system)
@@ -1092,11 +1097,18 @@ class VoiceTests(Harness):
             try:
                 event, data, _ = await read_event(reader)
                 if event == "describe":
-                    await write_event(writer, "info", {"tts": [{"voices": [
+                    voices = [
                         {"name": "aidar", "description": "Aidar (ru)", "installed": True},
                         {"name": "baya", "description": "Baya (ru)", "installed": True},
                         {"name": "external", "installed": False},
-                    ]}]})
+                    ]
+                    voices.extend({"name": f"voice-{i}", "installed": False,
+                                   "speakers": [{"name": f"speaker-{j}"} for j in range(50)]}
+                                  for i in range(80))
+                    data = json.dumps({"tts": [{"voices": voices}]}).encode()
+                    header = json.dumps({"type": "info", "data_length": len(data)}).encode()
+                    writer.write(header + b"\n" + data)
+                    await writer.drain()
                 else:
                     spoken.append((event, data))
                     fmt = {"rate": 16000, "width": 2, "channels": 1}
@@ -1110,6 +1122,7 @@ class VoiceTests(Harness):
         async with server:
             config = replace(self.config, telegram="12345:mock-token", tts_host="127.0.0.1",
                              tts_port=server.sockets[0].getsockname()[1], tts_voice="aidar")
+            self.assertEqual(await voice_status("Wyoming TTS", config.tts_host, config.tts_port, "tts"), "доступен")
             ops = await self.ops(settings=config)
             assistant = SimpleNamespace(ask=AsyncMock(return_value=Reply("Тест голосового ответа.")))
             tg = Telegram(ops, assistant)

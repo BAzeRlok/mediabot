@@ -8,6 +8,8 @@ from .clients.http import ServiceError
 FORMAT = {"rate": 16000, "width": 2, "channels": 1}
 MAX_AUDIO = 3 * 1024**2
 MAX_SECONDS = 90
+MAX_EVENT_DATA = 64_000
+MAX_INFO_DATA = 256 * 1024
 log = logging.getLogger(__name__)
 
 
@@ -47,7 +49,9 @@ async def read_event(reader):
     header = json.loads(line)
     length = header.get("data_length", 0)
     payload = header.get("payload_length", 0)
-    if not isinstance(length, int) or not isinstance(payload, int) or not 0 <= length <= 64_000 or not 0 <= payload <= MAX_AUDIO:
+    data_limit = MAX_INFO_DATA if header.get("type") == "info" else MAX_EVENT_DATA
+    if (not isinstance(length, int) or not 0 <= length <= data_limit
+            or not isinstance(payload, int) or not 0 <= payload <= MAX_AUDIO):
         raise ValueError("Недопустимый размер ответа Wyoming")
     data = header.get("data") or {}
     if length:
