@@ -4,6 +4,7 @@ import logging
 import httpx
 
 from mediabot.config import Endpoint
+from mediabot.metrics import stage
 
 log = logging.getLogger(__name__)
 
@@ -32,9 +33,12 @@ class API:
         retry = method == "GET" if retry is None else retry
         for attempt in range(3 if retry else 1):
             try:
-                response = await self.http.request(
-                    method, self.address(path), headers={**self.headers, **(headers or {})}, **kwargs
-                )
+                with stage("http_" + method.lower(), self.service) as measured:
+                    response = await self.http.request(
+                        method, self.address(path), headers={**self.headers, **(headers or {})}, **kwargs
+                    )
+                    if measured is not None:
+                        measured.outcome = str(response.status_code)
             except httpx.RequestError as exc:
                 level = logging.WARNING if not retry or attempt == 2 else logging.DEBUG
                 log.log(level, "http_connection_failed service=%s method=%s attempt=%s error=%s",

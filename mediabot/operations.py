@@ -9,7 +9,7 @@ from datetime import datetime, time as wall_time, timedelta
 from zoneinfo import ZoneInfo
 
 from . import files, models as m
-from .acquisition import Acquisition, release_metadata
+from .acquisition import Acquisition, Request, release_metadata
 from .availability import jellyfin_episodes, jellyfin_title, nearby_titles, same_media
 from .clients.ai import ChatAPI
 from .clients.arr import Arr, records
@@ -19,6 +19,8 @@ from .clients.prowlarr import Prowlarr, filter_releases, qb_client_categories
 from .clients.qb import QBittorrent
 from .cloud_voice import CloudVoice
 from .db import ACQUISITION_OPERATIONS
+from .dialogue import MediaReference
+from .discovery import PROVIDERS, movie_release_day
 from .guided_jobs import GuidedJobs
 from .recommendations import rank
 from .security import check_source_addresses
@@ -142,6 +144,51 @@ class Operations:
             rows = [row for row in rows if row.get("tvdbId") == external]
         return [arr_view(row) for row in rows if args.year is None or row.get("year") == args.year][:18]
 
+    def media_reference(self, kind, row):
+        external_id = row.get(self.arr[kind].external)
+        if type(external_id) is int and external_id > 0:
+            return MediaReference(kind, external_id, row["title"], row.get("year") or None, row.get("id") or None)
+
+    async def refresh_media(self, reference):
+        service = self.arr[reference.kind]
+        if reference.item_id:
+            try:
+                row = await service.item(reference.item_id)
+            except ServiceError as exc:
+                if exc.status != 404:
+                    raise
+            else:
+                if row.get(service.external) == reference.external_id:
+                    return row
+        rows = await service.lookup(f"{PROVIDERS[reference.kind]}:{reference.external_id}", refresh=True)
+        return next((row for row in rows if row.get(service.external) == reference.external_id), None)
+
+    async def movie_sequels(self, title, year):
+        radarr = self.arr["movie"]
+        collection, matches = await asyncio.gather(
+            self.availability_rows(radarr.collection), self.acquisition.lookup(Request(title, "movie", year)))
+        exact, _ = matches
+        movies = collection or []
+        bases = {row[radarr.external]: row for _, row in exact}
+        bases.update({row[radarr.external]: row for row in matching_series(movies, title, year)})
+        results = []
+        for base in bases.values():
+            group = (base.get("collection") or {}).get("tmdbId")
+            base_release = movie_release_day(base)
+            if not group:
+                continue
+            for movie in movies:
+                if (not movie.get(radarr.external) or movie[radarr.external] == base[radarr.external] or
+                        (movie.get("collection") or {}).get("tmdbId") != group):
+                    continue
+                release = movie_release_day(movie)
+                newer = release > base_release if release and base_release else (
+                    (movie.get("year") or 0) > (base.get("year") or 9999))
+                if newer:
+                    results.append((base, movie))
+        results.sort(key=lambda result: result[1].get("year") or 0)
+        return results, collection is not None
+
     async def find_library_series(self, title, year, *, allow_suggestions=False):
         sonarr = self.arr["series"]
         collection = await sonarr.collection()
@@ -243,7 +290,7 @@ class Operations:
                 return "not_found" if rows is not None else "unavailable"
             return None
 
-        result = {"status": "found", kind: compact(arr_row or anchor, "title year"),
+        result = {"status": "found", kind: compact(arr_row or anchor, f"title year id {service.external}"),
                   "catalog": source_status(service.endpoint.url, catalog, arr_row),
                   "jellyfin": source_status(self.c.jellyfin.url, library, jelly_row)}
         if kind == "movie":

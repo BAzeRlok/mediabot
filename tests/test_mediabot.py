@@ -2,7 +2,7 @@ import asyncio
 import json
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, call
+from unittest.mock import AsyncMock, call, patch
 
 import httpx
 
@@ -558,6 +558,86 @@ class GuidedDownloadTests(Harness):
         sonarr.write.assert_not_awaited()
         self.assertIsNone(await self.db.search_context(actor.key))
 
+    async def test_recent_movie_requests_use_catalogue_facts_and_windows_changes_topic(self):
+        ops, actor = await self.set_up_download()
+        radarr = ops.arr["movie"]
+        group = {"tmdbId": 1458846}
+        base = {"title": "Однажды в… Голливуде", "tmdbId": 466272, "year": 2019, "collection": group}
+        alternative = {"title": "Однажды в Голливуде", "tmdbId": 8944, "year": 2008}
+        sequel = {"title": "Новые похождения Клиффа Бута", "tmdbId": 1457866, "year": 2026, "id": 191,
+                  "collection": group, "hasFile": False, "inCinemas": "2026-11-25T00:00:00Z",
+                  "digitalRelease": "2026-12-23T00:00:00Z"}
+        radarr.collection = AsyncMock(return_value=[sequel])
+        radarr.lookup = AsyncMock(side_effect=lambda term: [base, alternative] if "голливуде" in term.casefold() else [sequel])
+        radarr.item = AsyncMock(return_value=sequel)
+        self.tg.ai.ask = AsyncMock(side_effect=AssertionError("verified catalogue facts need no model"))
+        for request in ("Найди продолжение фильма однажды в Голливуде", "Подожди, вышел же фильм про Клиффа Бута",
+                        "Поищи фильм похождения Клиффа Бута", "Ошибаешься"):
+            await self.tg.process_text(None, actor, request)
+            response = self.tg.display.await_args.args[1]
+            self.assertIn(sequel["title"], response)
+            self.assertIn("23.12.2026", response)
+            self.assertIn("файла нет", response)
+        radarr.item.assert_has_awaits([call(191), call(191)])
+        self.assertEqual((await ops.db.dialogue(actor.key)).media.external_id, 1457866)
+        ops.acquisition.propose = AsyncMock(return_value=SearchResult("Раздачи для выбранного фильма"))
+        await self.tg.process_text(None, actor, "Скачай его")
+        old = await self.tg.current_search_context(actor)
+        self.assertEqual(old.selected[1]["tmdbId"], 1457866)
+        await self.tg.process_text(None, actor, "Найди мне торрент с windows 11 и пришли ссылку, на последний дистрибутив")
+        toolbar = self.tg.display.await_args.args[2].inline_keyboard
+        self.assertIn("microsoft.com/software-download/windows11", toolbar[0][0].url)
+        self.tg.guides.clear()
+        await self.tg.process_text(None, actor, "Скачай его")
+        self.assertIn("Какой фильм или сериал скачать?", self.tg.display.await_args.args[1])
+        self.assertEqual((await ops.db.search_context(actor.key))["topic"], old.topic)
+        ops.acquisition.propose.assert_awaited_once()
+        self.assertEqual(self.writes, [])
+
+    async def test_slow_sonarr_is_hedged_filter_reuses_results_and_confirmation_checks_new_metadata(self):
+        ops, actor = await self.set_up_download()
+        sonarr = ops.arr["series"]
+        series = {"id": 28, "tvdbId": 367506, "title": "The Lord of the Rings: The Rings of Power", "year": 2022,
+                  "path": "/tv/Rings", "qualityProfileId": 7, "seasons": [
+                      {"seasonNumber": 1, "statistics": {"totalEpisodeCount": 8, "episodeFileCount": 0}}]}
+        sonarr.collection = AsyncMock(return_value=[series])
+        sonarr.roots = AsyncMock(return_value=[{"id": 7, "path": "/tv", "freeSpace": 10**12}])
+        sonarr.profiles = AsyncMock(return_value=[{"id": 7, "name": "Custom"}])
+        sonarr.get = AsyncMock(return_value=[{"name": "Tracker", "enableInteractiveSearch": True, "protocol": "torrent"}])
+        cancelled = asyncio.Event()
+
+        async def slow_sonarr(*_):
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        sonarr.acquisition_releases = AsyncMock(side_effect=slow_sonarr)
+        ops.import_client = AsyncMock(return_value=("sonarr", 12))
+        ops.prowlarr.grab = AsyncMock()
+        standard = {"title": f"{series['title']} S01 1440p WEB-DL H.264 RHS", "guid": "sdr", "indexer": "Tracker",
+                    "indexerId": 8, "size": 10**9, "seeders": 5, "protocol": "torrent"}
+        hdr = standard | {"guid": "hdr", "title": standard["title"].replace("1440p", "2160p HDR")}
+        ops.prowlarr.search = AsyncMock(return_value=[standard, hdr])
+        msg = SimpleNamespace(message_id=55)
+        with patch("mediabot.acquisition.SONARR_HEAD_START_SECONDS", 0.02):
+            async with asyncio.timeout(3):
+                await self.tg.process_text(msg, actor, "Найти недостающие сезоны The Lord of the Rings: The Rings of Power (2022)")
+                await self.tg.process_text(msg, actor, "авто")
+                self.assertTrue(cancelled.is_set())
+                await self.tg.process_text(msg, actor, "Ищи без HDR и желательно в 2К")
+        ops.prowlarr.search.assert_awaited_once()
+        sonarr.acquisition_releases.assert_awaited_once()
+        draft = self.tg.guides[actor.key]
+        self.assertTrue(draft.request.no_hdr)
+        self.assertEqual(draft.request.preferred_quality, "1440p")
+        self.assertEqual(draft.batch_choices[1].offer.plan.release_guid, "sdr")
+        ops.prowlarr.search.return_value = [standard | {"description": "Video: HDR10"}]
+        await self.tg.safe(msg, actor, self.tg.handle_callback(msg, actor, "c:" + draft.proposal))
+        self.assertEqual(ops.prowlarr.search.await_count, 2)
+        self.assertIn("параметры подтверждённой раздачи изменились", self.tg.display.await_args.args[1])
+        ops.prowlarr.grab.assert_not_awaited()
+
     def test_release_evidence_understands_numbered_audio_and_distinguishes_subtitle_tracks(self):
         row = {"title": "The X-Files S01 1080p H.264 MKV", "protocol": "torrent"}
         self.assertEqual(evidence(row | {"description": "Аудио #1: AAC, 2 ch, (Russian) - Дубляж ТВ-3"}),
@@ -575,6 +655,8 @@ class GuidedDownloadTests(Harness):
 
     def test_russian_requests_keep_season_scope_and_search_mode(self):
         examples = (
+            ("Найти недостающие сезоны The Lord of the Rings: The Rings of Power (2022)",
+             ("The Lord of the Rings: The Rings of Power", True, False, None, ())),
             ("Найди и скачай отсутствующие сезоны сериала секретные материалы",
              ("секретные материалы", True, False, None, ())),
             ("Найди автоматически оставшиеся сезоны x-files", ("x-files", True, True, None, ())),

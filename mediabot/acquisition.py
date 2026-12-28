@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
-from . import models as m
+from . import metrics, models as m
 from .clients.http import ServiceError
 from .clients.prowlarr import LEGACY_IMPORT_CATEGORY, describe_release, preferred_group, release_preference_rejection
 from .series import catalog_titles, localized_series_id, series_label, title_key
@@ -18,7 +18,8 @@ ACQUISITION = (r"(?:(?:нужно|надо|хочу)\s+)?(?:найди|найт�
                r"нужно скачать|надо скачать|хочу скачать|"
                r"скачай|докачай|загрузи|поставь на загрузку")
 DOWNLOAD_COMMAND = re.compile(rf"^(?:пожалуйста[, ]+)?(?:{ACQUISITION})\s+", re.I)
-PREFIX = re.compile(rf"^(?:пожалуйста[, ]+)?(?:{ACQUISITION}|найди|поищи|ищи|(?:нужно|надо|хочу) найти)(?: мне)?\s+", re.I)
+PREFIX = re.compile(rf"^(?:пожалуйста[, ]+)?(?:{ACQUISITION}|найди|поищи|ищи|"
+                    rf"(?:(?:нужно|надо|хочу)\s+)?найти|поискать)(?: мне)?\s+", re.I)
 KIND = re.compile(r"^(?:(?:советский|российский)\s+)?(мультфильм|сериал|фильм)\s+", re.I)
 ROOT = re.compile(r"(?:\s+и\s+(?:положи|сохрани|помести|закинь)(?:\s+(?:его|её|их))?)?"
                   r"\s+в\s+(?:(?:каталог|папку|директорию)\s+)?(?P<root>/[\w/ .-]+|мультфильмы|мультики|фильмы|сериалы)\s*$", re.I)
@@ -27,7 +28,7 @@ YEAR = re.compile(r"(?:\s+|\s*\()((?:19|20)\d{2})\)?\s*$")
 ANIMATED_SUFFIX = re.compile(r"\s+(?:советский\s+)?мультфильм\s*$", re.I)
 YEAR_REPLY = re.compile(r"((?:18|19|20)\d{2}|\d{2})(?:\s*(г(?:од(?:а|у|е)?)?\.?))?", re.I)
 DOWNLOAD_REPLY = re.compile(r"(?:(?:нужно|надо|хочу|давай|попробуй)\s+)?(?:скачай|скачать|скачаем|загрузи|загрузить)"
-                            r"(?:\s+(?:его|е[её]|их|это|этот фильм|этот мультфильм))?", re.I)
+                            r"(?:\s+(?:его|е[её]|их|это|этот фильм|этот сериал|этот мультфильм))?", re.I)
 SEASON = re.compile(r"\b(?:сезон\s+(\d{1,2})|(\d{1,2})\s+сезон)\b", re.I)
 SEASON_NUMBER = r"[1-9]\d?"
 SEASON_TERM = rf"{SEASON_NUMBER}(?:\s*[-–—]\s*{SEASON_NUMBER})?"
@@ -73,6 +74,8 @@ COLLECTION = re.compile(r"\b(?:сборник|коллекция|collection)\b|(
 UNKNOWN_QUALITY = "Unknown is not wanted in profile"
 MINIMUM_SEEDERS = re.compile(r"Not enough seeders: \d+\. Minimum seeders: (\d+)", re.I)
 ALREADY_DOWNLOADED = "Уже скачан."
+RELEASE_CACHE_SECONDS = 45
+SONARR_HEAD_START_SECONDS = 1.5
 
 
 class SubmissionUncertain(ServiceError):
@@ -327,6 +330,11 @@ def same_title(query, title):
         for left, right in zip(entered, actual))
 
 
+def partial_title(query, title):
+    phrase = words(query)
+    return bool(phrase and f" {phrase} " in f" {words(title)} ")
+
+
 def nominative_query(query):
     endings = {"у": "а", "ю": "я"}
     return " ".join(word[:-1] + endings[word[-1]] if len(word) >= 4 and word[-1] in endings else word
@@ -553,6 +561,8 @@ class Acquisition:
         self.ops = ops
         self.lock = asyncio.Lock()
         self.sonarr_retry_at = 0.0
+        self.release_cache = {}
+        self.topic_cache = {}
 
     async def lookup(self, request):
         known_series = localized_series_id(request.title) if request.kind != "movie" else None
@@ -645,8 +655,8 @@ class Acquisition:
             raise ServiceError("Профиль", "укажите профиль качества")
         return profile
 
-    async def propose(self, actor, request, kind, media):
-        result = await self.preview(actor, request, kind, media)
+    async def propose(self, actor, request, kind, media, *, reuse_releases=False):
+        result = await self.preview(actor, request, kind, media, reuse_releases=reuse_releases)
         if result.preferred is None:
             return result
         return replace(result, proposal=await self.confirm(actor, result.preferred))
@@ -678,7 +688,87 @@ class Acquisition:
                 self.sonarr_retry_at = time.monotonic() + 120
             return []
 
-    async def preview(self, actor, request, kind, media, *, inputs=None, prowlarr_only=False):
+    async def cached_read(self, cache, key, fetch, *, reuse=True):
+        if reuse and (cached := self.cached_value(cache, key)) is not None:
+            return cached
+        result = await fetch()
+        if result:
+            if len(cache) >= 96 and key not in cache:
+                cache.pop(next(iter(cache)))
+            cache[key] = time.monotonic() + RELEASE_CACHE_SECONDS, result
+        else:
+            cache.pop(key, None)
+        return result
+
+    @staticmethod
+    def cached_value(cache, key):
+        if (cached := cache.get(key)) and cached[0] > time.monotonic():
+            return cached[1]
+
+    async def search_prowlarr(self, query, *, retry=True, reuse=False):
+        return await self.cached_read(self.release_cache, ("Prowlarr", query),
+                                      lambda: self.ops.prowlarr.search(query, retry=retry), reuse=reuse)
+
+    async def search_arr(self, service, item_id, season, available, *, gate=None, reuse=False):
+        async def fetch():
+            if gate is not None:
+                async with gate:
+                    return await self.interactive_releases(service, item_id, season, available)
+            if self.ops.c.prowlarr.url:
+                return await self.interactive_releases(service, item_id, season, available)
+            return await service.acquisition_releases(item_id, season)
+
+        return await self.cached_read(self.release_cache, (service.kind, item_id, season), fetch, reuse=reuse)
+
+    async def season_sources(self, sonarr, prowlarr):
+        """Give Sonarr a head start, then accept the first usable automatic choice."""
+        async def read(fetch):
+            try:
+                return await fetch()
+            except ServiceError as exc:
+                return exc
+
+        def result(task):
+            return task.result() if task.done() else None
+
+        def preferred(value):
+            return isinstance(value, SearchResult) and value.preferred is not None
+
+        primary = asyncio.create_task(read(sonarr))
+        tasks = [primary]
+        try:
+            done, _ = await asyncio.wait(tasks, timeout=SONARR_HEAD_START_SECONDS)
+            if preferred(result(primary)):
+                return result(primary)
+            backup = asyncio.create_task(read(prowlarr))
+            tasks.append(backup)
+            pending = set(tasks) - done
+            while pending:
+                _, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                first, second = result(primary), result(backup)
+                if preferred(first):
+                    return first
+                if preferred(second):
+                    return merge_release_results(second, first.releases) if isinstance(first, SearchResult) else second
+            if isinstance(first, ServiceError):
+                if isinstance(second, ServiceError):
+                    raise second
+                return second
+            if isinstance(second, ServiceError):
+                if not first.releases:
+                    raise second
+                return first
+            if any(row.offer for row in first.releases) and not any(row.offer for row in second.releases):
+                return merge_release_results(first, second.releases)
+            return merge_release_results(second, first.releases)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def preview(self, actor, request, kind, media, *, inputs=None, reuse_releases=False):
+        metrics.route("release_preview", default=True)
         inputs = inputs or await self.search_inputs(actor, kind)
         service = self.ops.arr[kind]
         external = media[service.external]
@@ -699,34 +789,50 @@ class Acquisition:
             term += f" S{request.season:02d}"
         elif media.get("year"):
             term += f" {media['year']}"
-        fallback_query = term if (request.redownload or prowlarr_only) and self.ops.c.prowlarr.url else None
-        if fallback_query:
-            rows = await self.ops.prowlarr.search(fallback_query, retry=inputs.sonarr_gate is None)
-        elif existing:
-            if self.ops.c.prowlarr.url:
-                if inputs.sonarr_gate is not None:
-                    async with inputs.sonarr_gate:
-                        rows = await self.interactive_releases(service, existing["id"], request.season, available)
-                else:
-                    rows = await self.interactive_releases(service, existing["id"], request.season, available)
-                if not rows:
-                    fallback_query = term
-                    if inputs.sonarr_gate is not None:
-                        rows = await self.ops.prowlarr.search(fallback_query, retry=False)
-                    else:
-                        rows = await self.ops.prowlarr.search(fallback_query)
-            else:
-                if not available:
-                    raise ServiceError(service.kind, "нет торрентовых индексаторов для поиска")
-                rows = await service.acquisition_releases(existing["id"], request.season)
-        else:
-            if not available:
-                raise ServiceError(service.kind, "нет торрентовых индексаторов для поиска")
-            # Search configured indexers before creating anything in Radarr or Sonarr.
-            search_title = media["title"]
-            rows = await self.ops.prowlarr.search(term)
-            if not rows and term != search_title:
-                rows = await self.ops.prowlarr.search(search_title)
+        async def evaluate(rows, fallback_query=None):
+            return await self.evaluate_releases(request, kind, media, inputs, service, existing, root,
+                                                available, rows, fallback_query)
+
+        async def arr_rows():
+            return await self.search_arr(service, existing["id"], request.season, available, gate=inputs.sonarr_gate,
+                                         reuse=reuse_releases)
+
+        backup_result = None
+
+        async def prowlarr_result():
+            nonlocal backup_result
+            if backup_result is None:
+                rows = await self.search_prowlarr(term, retry=inputs.sonarr_gate is None and kind != "series",
+                                                  reuse=reuse_releases)
+                backup_result = await evaluate(rows, fallback_query=term)
+            return backup_result
+
+        if request.redownload and self.ops.c.prowlarr.url:
+            return await prowlarr_result()
+        if existing and self.ops.c.prowlarr.url:
+            if kind == "series":
+                async def sonarr_result():
+                    return await evaluate(await arr_rows())
+
+                if (reuse_releases and self.cached_value(self.release_cache, ("Prowlarr", term)) is not None and
+                        self.cached_value(self.release_cache, (service.kind, existing["id"], request.season)) is None):
+                    result = await prowlarr_result()
+                    if result.preferred:
+                        return result
+                return await self.season_sources(sonarr_result, prowlarr_result)
+            rows = await arr_rows()
+            return await evaluate(rows) if rows else await prowlarr_result()
+        if not available:
+            raise ServiceError(service.kind, "нет торрентовых индексаторов для поиска")
+        if existing:
+            return await evaluate(await arr_rows())
+        # Inspect the indexer results before creating a catalogue entry.
+        rows = await self.search_prowlarr(term, reuse=reuse_releases)
+        if not rows and term != media["title"]:
+            rows = await self.search_prowlarr(media["title"], reuse=reuse_releases)
+        return await evaluate(rows)
+
+    async def evaluate_releases(self, request, kind, media, inputs, service, existing, root, available, rows, fallback_query):
         eligible = []
         prefs = {"audio_preference": "ru", **inputs.preferences}
         minimum = max(1, prefs.get("min_seeds") or 0)
@@ -755,8 +861,11 @@ class Acquisition:
                    and (address := public_topic(row))][:6]
         if missing:
             async with httpx.AsyncClient(timeout=6, follow_redirects=False, trust_env=False) as http:
-                descriptions = await asyncio.gather(*(topic_description(http, address) for _, address in missing))
-            enriched = {id(row): text for (row, _), text in zip(missing, descriptions) if text}
+                addresses = tuple(dict.fromkeys(address for _, address in missing))
+                descriptions = await asyncio.gather(*(self.cached_read(self.topic_cache, address,
+                    lambda address=address: topic_description(http, address)) for address in addresses))
+            by_address = dict(zip(addresses, descriptions, strict=True))
+            enriched = {id(row): by_address[address] for row, address in missing if by_address[address]}
             eligible = [row | {"description": enriched[id(row)]} if id(row) in enriched else row for row in eligible]
         checked = []
         folder = existing["path"] if existing else root["path"]
@@ -818,14 +927,6 @@ class Acquisition:
         source = "Prowlarr" if fallback_query else service.kind
         if not candidates:
             details = tuple(release_detail(row, proof, excluded, False, source) for row, proof, excluded, _ in checked)
-            if kind == "series" and existing and not fallback_query and self.ops.c.prowlarr.url:
-                try:
-                    fallback = await self.preview(actor, request, kind, media, inputs=inputs, prowlarr_only=True)
-                except ServiceError:
-                    if not details:
-                        raise
-                else:
-                    return merge_release_results(fallback, details)
             if verified and existing:
                 profile = self.profile(request, inputs.profiles, existing, "")
                 row, proof, _ = verified[0]
@@ -866,12 +967,13 @@ class Acquisition:
                      + (seed_warning + "\n" if seed_warning else "") + "\nСкачать?")
             info_hash = row.get("infoHash")
             queue_title = sonarr_queue_title(row["title"], media, request.season) if kind == "series" else ""
-            plan = m.AcquisitionPlan(kind=kind, external_id=external, root_id=root["id"], root_path=root["path"],
+            plan = m.AcquisitionPlan(kind=kind, external_id=media[service.external], root_id=root["id"], root_path=root["path"],
                                      profile_id=profile["id"], season=request.season, item_id=existing["id"] if existing else None,
                                      release_guid=row["guid"], indexer=row["indexer"], release_title=row["title"], size=row["size"],
                                      manual_quality=manual_quality, release_topic=public_topic(row) if manual_quality else None,
                                      manual_seeds=row.get("seeders") is None or row["seeders"] < max(minimum, seed_rejection_minimum(row)),
                                      redownload=request.redownload,
+                                     quality=request.quality or None, no_hdr=request.no_hdr,
                                      prowlarr_indexer_id=row.get("indexerId") if fallback_query else None,
                                      prowlarr_query=fallback_query, import_category=import_category or None,
                                      queue_title=queue_title or None,
@@ -917,17 +1019,9 @@ class Acquisition:
         else:
             note = "Откройте «Релизы» для ручного выбора." if offers else "Причины отказа указаны в «Релизах»."
             text = f"«{series_label(media)}»\n{note}"
-        result = SearchResult(text, details, preferred=preferred)
-        if kind == "series" and existing and not preferred and not fallback_query and self.ops.c.prowlarr.url:
-            try:
-                fallback = await self.preview(actor, request, kind, media, inputs=inputs, prowlarr_only=True)
-            except ServiceError:
-                return result
-            if fallback.preferred or any(release.offer for release in fallback.releases):
-                return merge_release_results(fallback, details)
-        return result
+        return SearchResult(text, details, preferred=preferred)
 
-    async def preview_seasons(self, actor, request, media, seasons):
+    async def preview_seasons(self, actor, request, media, seasons, *, reuse_releases=False):
         if not seasons:
             return []
         inputs = await self.search_inputs(actor, "series", batch=True)
@@ -936,7 +1030,8 @@ class Acquisition:
         async def preview_one(season):
             async with slots:
                 try:
-                    result = await self.preview(actor, replace(request, season=season), "series", media, inputs=inputs)
+                    result = await self.preview(actor, replace(request, season=season), "series", media, inputs=inputs,
+                                                reuse_releases=reuse_releases)
                 except ServiceError as exc:
                     return season, None, exc
                 release = result.releases[0] if result.preferred else None
@@ -960,6 +1055,17 @@ class Acquisition:
     async def confirm(self, actor, offer):
         result = await self.ops.propose(actor, "guided_download", offer.plan.model_dump(), offer.text)
         return result["подтверждение"]
+
+    async def verify_release_filters(self, plan, row, service):
+        if not (plan.quality or plan.no_hdr):
+            return
+        description = str(row.get("description") or "")
+        if not description and (address := public_topic(row)):
+            async with httpx.AsyncClient(timeout=6, follow_redirects=False, trust_env=False) as http:
+                description = await topic_description(http, address)
+        if (plan.no_hdr and HDR_FORMAT.search(row["title"] + " " + description) or
+                plan.quality and release_metadata(row | {"description": description}).quality != plan.quality):
+            raise ServiceError(service, "параметры подтверждённой раздачи изменились. Повторите поиск")
 
     async def execute(self, plan):
         async with self.lock:
@@ -1011,6 +1117,7 @@ class Acquisition:
             if len(matches) != 1:
                 raise ServiceError(service.kind, added + "Подтверждённый релиз недоступен или отклонён профилем")
             row = matches[0]
+            await self.verify_release_filters(plan, row, service.kind)
             manual_quality = plan.manual_quality and profile_quality_rejection(row) and (
                 row["guid"] == plan.release_guid or plan.item_id is None and plan.release_topic
                 and public_topic(row) == plan.release_topic)
@@ -1032,14 +1139,16 @@ class Acquisition:
     async def execute_prowlarr(self, plan, media, category, client_id):
         service = self.ops.prowlarr
         rows = await service.search(plan.prowlarr_query)
-        if not any(row.get("guid") == plan.release_guid and row.get("indexerId") == plan.prowlarr_indexer_id
-                   and same_indexer(row.get("indexer") or "") == same_indexer(plan.indexer)
-                   and row.get("title") == plan.release_title and row.get("size") == plan.size
-                   and row.get("protocol") == "torrent" and not rejected(row) and not disc_or_archive(row)
-                   and (plan.manual_seeds or (row.get("seeders") or 0) > 0)
-                   and matching_release(row, media, plan.kind, plan.season)
-                   for row in rows):
+        match = next((row for row in rows if row.get("guid") == plan.release_guid
+                      and row.get("indexerId") == plan.prowlarr_indexer_id
+                      and same_indexer(row.get("indexer") or "") == same_indexer(plan.indexer)
+                      and row.get("title") == plan.release_title and row.get("size") == plan.size
+                      and row.get("protocol") == "torrent" and not rejected(row) and not disc_or_archive(row)
+                      and (plan.manual_seeds or (row.get("seeders") or 0) > 0)
+                      and matching_release(row, media, plan.kind, plan.season)), None)
+        if not match:
             raise ServiceError("Prowlarr", "подтверждённая раздача изменилась или недоступна")
+        await self.verify_release_filters(plan, match, "Prowlarr")
         name = sonarr_queue_title(plan.release_title, media, plan.season) if plan.kind == "series" else ""
         pending_rename, previous = False, set()
         if name:

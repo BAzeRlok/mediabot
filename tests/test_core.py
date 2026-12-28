@@ -21,7 +21,7 @@ from aiogram.exceptions import TelegramNetworkError
 from aiogram.methods import SendMessage
 from pydantic import ValidationError
 
-from mediabot import models as m
+from mediabot import metrics, models as m
 from mediabot.assistant import Assistant, Redactor, Reply
 from mediabot.clients.http import API, ServiceError
 from mediabot.clients.prowlarr import filter_releases
@@ -120,6 +120,23 @@ class ConfirmationTests(Harness):
 
 
 class ClientTests(Harness):
+    async def test_request_latency_connects_route_and_http_without_recording_arguments(self):
+        client = await self.client(lambda request: httpx.Response(200, json={"ok": True}))
+        api = API(client, "Radarr", Endpoint("https://radarr.example", "secret-api-key"))
+        with self.assertLogs("mediabot.metrics", level="INFO") as logs:
+            with metrics.trace_request("message"):
+                metrics.begin_routing()
+                metrics.route("movie_catalog")
+                await api.request("GET", "/lookup", params={"term": "private film title"})
+        output = "\n".join(logs.output)
+        ids = {line.partition("id=")[2].split()[0] for line in logs.output}
+        self.assertEqual(len(ids), 1)
+        self.assertIn("stage=routing route=movie_catalog", output)
+        self.assertIn("stage=http_get service=Radarr outcome=200 elapsed_ms=", output)
+        self.assertIn("source=message route=movie_catalog outcome=ok", output)
+        for value in ("private film title", "https://radarr.example", "secret-api-key"):
+            self.assertNotIn(value, output)
+
     async def test_http_failure_logs_service_without_url_or_credentials(self):
         private_url = "https://private.example"
         api = API(await self.client(lambda req: httpx.Response(403, text="private-server-response")),
@@ -649,6 +666,32 @@ class AssistantTests(Harness):
             await ops.call(ops.actor(1), "downloads", {"target": "all"})
 
 class PersistenceTests(Harness):
+    async def test_notification_polls_follow_subscriptions_and_keep_tracking(self):
+        ops = await self.ops()
+        notifications = Notifications(ops, None, Redactor(()))
+        ops.guided_jobs.poll = AsyncMock()
+        for name in ("poll_torrents", "poll_status", "poll_disk", "poll_indexers", "poll_air", "poll_imports", "poll_jelly"):
+            setattr(notifications, name, AsyncMock())
+        await self.db.record_events("torrents", {"old": ["завершена", "Релиз"]}, [])
+        now = datetime.now(timezone.utc)
+        with patch("mediabot.notifications.update_tracking", new_callable=AsyncMock) as tracking:
+            await notifications.poll_cycle(0, now)
+            self.assertIsNone(await self.db.snapshot("torrents"))
+            notifications.poll_torrents.assert_not_awaited()
+            notifications.poll_disk.assert_not_awaited()
+            notifications.poll_status.assert_not_awaited()
+            await self.db.update_preferences("tg:1", {"notifications": ["downloads", "disk"]})
+            await notifications.poll_cycle(1, now)
+            await notifications.poll_cycle(2, now)
+            self.assertEqual(notifications.poll_torrents.await_count, 2)
+            notifications.poll_disk.assert_awaited_once()
+            notifications.poll_jelly.assert_not_awaited()
+            await self.db.update_preferences("tg:1", {"notifications": []})
+            await notifications.poll_cycle(4, now)
+            self.assertEqual(notifications.poll_torrents.await_count, 2)
+            self.assertEqual(tracking.await_count, 4)
+            self.assertEqual(ops.guided_jobs.poll.await_count, 4)
+
     async def test_guided_batch_resumes_only_unsent_steps_and_recovers_queue_results(self):
         ops = await self.ops()
         actor = ops.actor(1)

@@ -2,27 +2,32 @@ import asyncio
 import io
 import logging
 import re
+import secrets
 import time
 from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime
 from textwrap import shorten
+from zoneinfo import ZoneInfo
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.types import BotCommand, BufferedInputFile, CallbackQuery, InputMediaPhoto, LinkPreviewOptions, Message
 from pydantic import ValidationError
 
-from . import models as m
-from .acquisition import (DOWNLOAD_COMMAND, DOWNLOAD_REPLY, YEAR_REPLY, ReleaseDetail, ReleaseOffer, Request, SearchResult, refine, request_from_text,
+from . import metrics, models as m
+from .acquisition import (DOWNLOAD_COMMAND, DOWNLOAD_REPLY, YEAR_REPLY, ReleaseDetail, ReleaseOffer, Request, SearchResult, partial_title, refine, request_from_text,
                           same_title, season_selection)
 from .availability import is_availability_question
 from .clients.http import ServiceError
 from .cloud_voice import priority as voice_priority, sources as voice_sources, speech_request, voice_key
+from .dialogue import (CORRECTION, FOLLOW_UP, INSTALL_MEDIA, MOVIE_LOOKUP, RELEASE_QUESTION, SERVICE_REQUEST,
+                       WINDOWS, WINDOWS_DOWNLOAD, MediaReference, sequel_title)
 from .discovery import (EARLIEST_PREMIERE, PROVIDERS, DiscoveryRequest, PremiereResults, discovery_request,
-                        premiere_countries, premiere_keys, premiere_poster, recent_premieres)
+                        premiere_countries, premiere_day, premiere_keys, premiere_poster, recent_premieres)
 from .notifications import CATEGORIES, LABELS
 from .security import RateLimit, magnet_link, torrent_file
 from .semantic_search import description_search
-from .series import catalog_titles, series_label
+from .series import catalog_titles, contextual_season_question, series_label, title_and_year
 from .settings_menu import (OPTIONS, PRESETS, SCHEDULE, SPEECH_LANGUAGES, parent as settings_parent, preference_input,
                             preference_prompt, preset_screen, screen as settings_screen, setting_button,
                             wants_voiceover_list)
@@ -99,6 +104,9 @@ class SearchDraft:
     can_redownload: bool = False
     batch_results: dict[int, SearchResult] = field(default_factory=dict)
     batch_choices: dict[int, ReleaseDetail] = field(default_factory=dict)
+    topic: str = ""
+    revision: str = field(default_factory=lambda: secrets.token_urlsafe(7))
+    reuse_releases: bool = False
 
 
 @dataclass
@@ -135,7 +143,9 @@ class Guard(BaseMiddleware):
                 await event.answer("Слишком много запросов. Подождите.", show_alert=True)
             return
         data["actor"] = actor
-        return await handler(event, data)
+        source = "callback" if isinstance(event, CallbackQuery) else "voice" if getattr(event, "voice", None) else "message"
+        with metrics.trace_request(source):
+            return await handler(event, data)
 
 
 class Telegram:
@@ -168,19 +178,22 @@ class Telegram:
 
     async def display(self, message, text, markup=None):
         text = self.ai.redact.text(text)[:3800] or "Нет данных"
-        try:
-            return await message.edit_text(text, reply_markup=markup, link_preview_options=NO_PREVIEW)
-        except TelegramBadRequest as exc:
-            if "message is not modified" not in str(exc).casefold():
-                return await message.answer(text, reply_markup=markup, link_preview_options=NO_PREVIEW)
-            return message
+        with metrics.stage("telegram_display", "Telegram"):
+            try:
+                return await message.edit_text(text, reply_markup=markup, link_preview_options=NO_PREVIEW)
+            except TelegramBadRequest as exc:
+                if "message is not modified" not in str(exc).casefold():
+                    return await message.answer(text, reply_markup=markup, link_preview_options=NO_PREVIEW)
+                return message
 
     async def initial(self, message, text="Проверяю…"):
-        return await message.answer(text, link_preview_options=NO_PREVIEW)
+        with metrics.stage("telegram_acknowledge", "Telegram"):
+            return await message.answer(text, link_preview_options=NO_PREVIEW)
 
     def option(self, actor, label_, action, value):
-        token = self.ops.store(actor, "ui", (action, value), ttl=None if action.startswith("guided-") else 600)
-        return button(label_, ("g:" if action.startswith("guided-") else "u:") + token)
+        guided = action.startswith("guided-")
+        token = self.ops.store(actor, "ui", (action, value), ttl=None if guided else 600)
+        return button(label_, f"g:{value[0].revision}:{token}" if guided else "u:" + token)
 
     async def command(self, message: Message, actor):
         command, _, value = message.text[1:].partition(" ")
@@ -192,18 +205,23 @@ class Telegram:
         try:
             await coro
         except ServiceError as exc:
+            metrics.failure(type(exc).__name__)
             log.debug("telegram_request_failed service=%s status=%s", exc.service, exc.status)
             await self.display(message, str(exc), keys([[back()]]))
         except (ValidationError, ValueError):
+            metrics.failure("invalid_request")
             await self.display(message, "Проверьте параметры запроса.", keys([[back()]]))
         except TimeoutError:
+            metrics.failure("timeout")
             await self.display(message, "Сервис отвечает слишком долго. Проверьте очередь, если запрос уже принят.",
                                keys([[back()]]))
         except Exception as exc:
+            metrics.failure(type(exc).__name__)
             log.warning("telegram_operation_failed type=%s actor=%s", type(exc).__name__, actor.key)
             await self.display(message, "Не удалось получить ответ сервиса.", keys([[back()]]))
 
     async def route(self, msg, actor, target, value=""):
+        metrics.route("command_" + target if target in DIRECT or target in COMMANDS else "command")
         self.waiting.pop(actor.key, None)
         if target == "start":
             return await self.display(msg, "MediaBot · напишите название фильма или сериала.", menu())
@@ -215,7 +233,7 @@ class Telegram:
             return await self.display(msg, "Напишите запрос или пришлите голосовое сообщение. "
                                       "Например, «Что появилось в медиатеке за неделю?»", keys([[back()]]))
         if target == "cancel":
-            await self.clear_search_context(actor)
+            await self.clear_search_context(actor, clear_focus=True)
             await self.ops.db.cancel(actor.key)
             return await self.display(msg, "Ожидающие подтверждения отменены.", menu())
         if target == "reset":
@@ -260,6 +278,8 @@ class Telegram:
         if target == "search":
             request = request_from_text(value, force=True)
             if request:
+                if MOVIE_LOOKUP.match(value) and request.kind == "movie" and not request.root and not request.quality:
+                    return await self.lookup_movie(msg, actor, request, value)
                 fallback = None if DOWNLOAD_COMMAND.match(value) else (value, False)
                 return await self.guided(msg, actor, request, fallback=fallback)
             return await self.ask_text(msg, actor, value)
@@ -276,19 +296,115 @@ class Telegram:
             args.update(query=match[1], year=int(match[2]))
         return await self.query(msg, actor, ("search_media", args, "Результаты поиска", "find-" + target, target))
 
+    async def lookup_movie(self, msg, actor, request, text, *, dialogue=None, voice=False):
+        metrics.route("movie_catalog")
+        dialogue = dialogue or await self.ops.db.start_dialogue(actor.key, "media")
+        exact, similar = await self.ops.acquisition.lookup(request)
+        # A partial title can surface a confirmed catalogue card. It cannot itself select a download.
+        found = exact or [(kind, row) for kind, row in similar if any(
+            partial_title(request.title, name) for name in catalog_titles(row))]
+        if not found:
+            return await self.ask_text(msg, actor, text, voice=voice, media_kind="movie", dialogue=dialogue)
+        if len(found) == 1:
+            return await self.show_catalog_movie(msg, actor, dialogue, found[0][1],
+                                                 intro="" if exact else "Близкое совпадение", user_text=text, voice=voice)
+        return await self.movie_choices(msg, actor, [row for _, row in found], "Выберите фильм")
+
+    async def movie_choices(self, msg, actor, movies, title):
+        rows = []
+        for movie in movies:
+            if reference := self.ops.media_reference("movie", movie):
+                rows.append([self.option(actor, series_label(movie)[:60], "catalog-movie", reference)])
+        return await self.display(msg, title, keys(rows + [[back()]]))
+
+    async def show_catalog_movie(self, msg, actor, dialogue, movie, *, intro="", user_text="", voice=False):
+        reference = self.ops.media_reference("movie", movie)
+        if reference:
+            await self.ops.db.set_dialogue_media(actor.key, dialogue.topic, reference)
+        lines = [*([intro] if intro else []), series_label(movie)]
+        today = datetime.now(ZoneInfo(self.ops.c.timezone)).date()
+        for field, name in (("inCinemas", "В кино"), ("digitalRelease", "Цифровой релиз"),
+                            ("physicalRelease", "На носителях")):
+            if day := premiere_day(movie.get(field)):
+                scheduled = " (запланировано)" if day > today else ""
+                lines.append(f"{name} · {day:%d.%m.%Y}{scheduled}")
+        if movie.get("id"):
+            lines.append("Radarr · файл импортирован" if movie.get("hasFile") else "Radarr · в каталоге, файла нет")
+        elif reference:
+            lines.append("Источник · каталог Radarr / TMDB")
+        text = "\n".join(lines)
+        if user_text:
+            await self.ops.db.remember(actor.key, self.ai.redact.text(user_text), self.ai.redact.text(text),
+                                       topic=dialogue.topic)
+        rows = [[back()]]
+        if reference:
+            rows.insert(0, [button("TMDB", url=f"https://www.themoviedb.org/movie/{reference.external_id}")])
+            if actor.admin:
+                rows.insert(0, [self.option(actor, "Найти релизы", "catalog-releases", reference)])
+        shown = await self.display(msg, text, keys(rows))
+        await self.speak_reply(msg, actor, text, voice=voice)
+        return shown
+
+    async def show_sequel(self, msg, actor, title, year, text, *, voice=False):
+        metrics.route("movie_sequel")
+        dialogue = await self.ops.db.start_dialogue(actor.key, "media")
+        matches, available = await self.ops.movie_sequels(title, year)
+        if len(matches) == 1:
+            base, movie = matches[0]
+            return await self.show_catalog_movie(msg, actor, dialogue, movie,
+                intro=f"Продолжение «{series_label(base)}» по данным коллекции Radarr", user_text=text, voice=voice)
+        if matches:
+            movies = list({movie["tmdbId"]: movie for _, movie in matches}.values())
+            return await self.movie_choices(msg, actor, movies[:8], "Более поздние фильмы из той же коллекции")
+        message = (f"В доступной коллекции Radarr нет подтверждённого продолжения для «{title}». "
+                   "Если известно его название, напишите его." if available else
+                   "Radarr сейчас недоступен. Повторите поиск продолжения позже.")
+        await self.ops.db.remember(actor.key, self.ai.redact.text(text), message, topic=dialogue.topic)
+        shown = await self.display(msg, message, keys([[back()]]))
+        await self.speak_reply(msg, actor, message, voice=voice)
+        return shown
+
+    async def check_catalog_title(self, msg, actor, dialogue, reference, *, text="", voice=False):
+        metrics.route("verify_catalog")
+        item = await self.ops.refresh_media(reference)
+        if item is None:
+            return await self.display(msg, f"Не удалось подтвердить «{reference.title}» в каталоге. Укажите точное название.")
+        if reference.kind == "movie":
+            return await self.show_catalog_movie(msg, actor, dialogue, item, user_text=text, voice=voice)
+        if current := self.ops.media_reference("series", item):
+            await self.ops.db.set_dialogue_media(actor.key, dialogue.topic, current)
+        lines = [series_label(item)]
+        if item.get("id"):
+            for season in await self.ops.series_file_counts(item):
+                lines.append(f"Сезон {season['number']} · файлов {season['episodes_with_file']} из {season['total_episodes']}")
+        reply = "\n".join(lines)
+        shown = await self.display(msg, reply, keys([[back()]]))
+        await self.speak_reply(msg, actor, reply, voice=voice)
+        return shown
+
     async def show_premieres(self, msg, actor, request):
+        metrics.route("premieres")
+        dialogue = await self.ops.db.start_dialogue(actor.key, "media")
         catalogs = {}
         results = await recent_premieres(self.ops, actor, request, catalogs=catalogs)
-        return await self.show_cards(msg, actor, results, request, catalogs=catalogs)
+        return await self.show_cards(msg, actor, results, request, catalogs=catalogs, dialogue=dialogue)
 
     async def show_description_search(self, msg, actor, request, text, *, voice=False):
         if request.kind is None:
-            return await self.ask_text(msg, actor, text, voice=voice)
+            dialogue = await self.ops.db.start_dialogue(actor.key, "media") if " с " in request.query.casefold() else None
+            return await self.ask_text(msg, actor, text, voice=voice, dialogue=dialogue)
+        metrics.route("description_search")
+        dialogue = await self.ops.db.start_dialogue(actor.key, "media")
         await self.display(msg, "Уточняю название и проверяю каталоги…")
         results = await self.ai.find_by_description(actor, request)
-        return await self.show_cards(msg, actor, results)
+        return await self.show_cards(msg, actor, results, dialogue=dialogue)
 
-    async def show_cards(self, msg, actor, results, request=None, *, catalogs=None):
+    async def show_cards(self, msg, actor, results, request=None, *, catalogs=None, dialogue=None):
+        if dialogue and len(results.items) == 1:
+            item = results.items[0]
+            if item.identity.isascii() and item.identity.isdecimal() and int(item.identity) > 0:
+                await self.ops.db.set_dialogue_media(actor.key, dialogue.topic, MediaReference(
+                    item.kind, int(item.identity), item.title, item.release_year))
         pager = PremierePager(request, results, time.monotonic() + PREMIERE_SESSION_SECONDS, catalogs=catalogs or {})
         if not results.items and not pager.can_expand:
             self.premiere_pagers.pop(actor.key, None)
@@ -448,6 +564,8 @@ class Telegram:
             "batch_choices": {n: self.pack_release(row) for n, row in draft.batch_choices.items()},
             "choices": draft.choices,
             "can_redownload": draft.can_redownload,
+            "topic": draft.topic,
+            "revision": draft.revision,
         })
 
     async def current_search_context(self, actor):
@@ -460,7 +578,7 @@ class Telegram:
         fields = saved["request"]
         fields["seasons"] = tuple(fields.get("seasons") or ())
         selected = tuple(saved["selected"]) if saved.get("selected") else None
-        draft = SearchDraft(Request(**fields), selected)
+        draft = SearchDraft(Request(**fields), selected, topic=saved.get("topic", ""), revision=saved.get("revision", ""))
         draft.proposal = saved.get("proposal")
         draft.offer = saved.get("offer", "")
         draft.releases = tuple(map(self.restore_release, saved.get("releases", ())))
@@ -474,18 +592,35 @@ class Telegram:
             expires = await self.ops.db.pending_confirmation(actor.key, draft.proposal)
             if expires is not None:
                 draft.offer_expires = time.monotonic() + max(0, expires - time.time())
-        self.guides[actor.key] = draft
-        return draft
+        return self.guides.setdefault(actor.key, draft)
 
-    async def clear_search_context(self, actor):
+    async def clear_search_context(self, actor, *, clear_focus=False):
         self.guides.pop(actor.key, None)
         await self.ops.db.clear_search_context(actor.key)
+        dialogue = await self.ops.db.dialogue(actor.key)
+        if dialogue and dialogue.mode == "guide":
+            if dialogue.media and not clear_focus:
+                await self.ops.db.start_dialogue(actor.key, "media", topic=dialogue.topic, media=dialogue.media)
+            else:
+                await self.ops.db.start_dialogue(actor.key, "general")
 
-    async def guided(self, msg, actor, request, selected=None, *, fallback=None):
+    async def activate_guide(self, actor, draft):
+        dialogue = await self.ops.db.dialogue(actor.key)
+        if draft.topic and dialogue and dialogue.topic == draft.topic and dialogue.mode == "guide":
+            return False
+        reference = self.ops.media_reference(*draft.selected) if draft.selected else None
+        dialogue = await self.ops.db.start_dialogue(actor.key, "guide", topic=draft.topic, media=reference)
+        draft.topic = dialogue.topic
+        if not draft.revision:
+            draft.revision = secrets.token_urlsafe(7)
+        return True
+
+    async def guided(self, msg, actor, request, selected=None, *, fallback=None, reuse_releases=False):
         old = await self.current_search_context(actor)
         library_action = request.missing_seasons or request.monitor_seasons is not None or bool(request.seasons)
         matches = None
         if fallback and selected is None and request.title and request.season is None and self.ai.configured:
+            focus = await self.ops.db.dialogue(actor.key)
             try:
                 if library_action:
                     series = await self.ops.find_library_series(request.title, request.year)
@@ -496,9 +631,19 @@ class Telegram:
                 pass
             if self.guides.get(actor.key) is not old:
                 return
+            latest = await self.ops.db.dialogue(actor.key)
+            if (focus.topic if focus else None) != (latest.topic if latest else None):
+                return await self.display(msg, "Начат другой диалог. Повторите поиск, чтобы вернуться к нему.")
             if not matches or not matches[0]:
-                text, voice = fallback
-                return await self.ask_text(msg, actor, text, voice=voice)
+                nearby = [(kind, row) for kind, row in (matches[1] if matches else ())
+                          if row.get(self.ops.arr[kind].external) and any(
+                              partial_title(request.title, name) for name in catalog_titles(row))]
+                if nearby:
+                    matches = ([], nearby)
+                else:
+                    text, voice = fallback
+                    return await self.ask_text(msg, actor, text, voice=voice, media_kind=request.kind)
+        metrics.route("guided_download")
         if library_action and not request.title:
             last = await self.ops.db.last_series(actor.key)
             if old and old.selected and old.selected[0] == "series" and (
@@ -513,11 +658,13 @@ class Telegram:
                 request = replace(request, title=old.request.title, year=old.request.year)
             elif last:
                 request = replace(request, title=last["title"], year=last["year"])
-        draft = SearchDraft(request, selected)
+        draft = SearchDraft(request, selected, reuse_releases=reuse_releases)
         if old and (old.selected and old.selected == selected or same_title(old.request.title, request.title)):
             draft.poster_ids = old.poster_ids
             draft.version_cards = old.version_cards
+            draft.topic = old.topic
         self.guides[actor.key] = draft
+        await self.activate_guide(actor, draft)
         if old and old.proposal:
             await self.ops.db.cancel(actor.key, old.proposal)
         await self.save_search_context(actor, draft)
@@ -560,6 +707,8 @@ class Telegram:
         request = replace(request, kind=kind, year=item.get("year") or None)
         draft.request, draft.selected = request, selected
         await self.save_search_context(actor, draft)
+        if reference := self.ops.media_reference(kind, item):
+            await self.ops.db.set_dialogue_media(actor.key, draft.topic, reference)
         if kind == "series":
             await self.ops.db.remember_series(actor.key, item)
         if getattr(msg, "photo", None):
@@ -612,7 +761,7 @@ class Telegram:
                                                 f"{item['title']} · напишите номер или перечислите сезоны.{known}",
                                                 keys(rows) if rows else None)
         await self.display(msg, f"Ищу раздачу для «{item['title']}»…")
-        result = await self.ops.acquisition.propose(actor, request, kind, item)
+        result = await self.ops.acquisition.propose(actor, request, kind, item, reuse_releases=draft.reuse_releases)
         if self.guides.get(actor.key) is not draft:
             if result.proposal:
                 await self.ops.db.cancel(actor.key, result.proposal)
@@ -656,7 +805,7 @@ class Telegram:
             lines.append("Для ручного поиска напишите номер сезона.")
         rows = [buttons[i:i + 4] for i in range(0, len(buttons), 4)]
         rows.append([self.option(actor, "Автоподбор всех сезонов", "guided-auto", (draft, None))])
-        await self.ops.db.remember(actor.key, f"Найти недостающие сезоны {title}", "\n".join(lines))
+        await self.ops.db.remember(actor.key, f"Найти недостающие сезоны {title}", "\n".join(lines), topic=draft.topic)
         return await self.display(msg, "\n".join(lines), keys(rows))
 
     async def find_all_seasons(self, msg, actor, draft):
@@ -672,7 +821,10 @@ class Telegram:
         scope = "сезонов " + ", ".join(map(str, seasons)) if draft.request.seasons else "недостающих сезонов"
         try:
             await self.display(msg, f"Ищу раздачи {scope} «{series_label(series)}»…")
-            results = await self.ops.acquisition.preview_seasons(actor, draft.request, series, seasons)
+            if draft.reuse_releases:
+                results = await self.ops.acquisition.preview_seasons(actor, draft.request, series, seasons, reuse_releases=True)
+            else:
+                results = await self.ops.acquisition.preview_seasons(actor, draft.request, series, seasons)
             if self.guides.get(actor.key) is not draft:
                 return
             draft.batch_results = {season: result for season, _, result in results
@@ -826,6 +978,7 @@ class Telegram:
                     cards.message_ids.difference_update(batch)
 
     async def show_search_result(self, msg, actor, draft, *, with_poster=False):
+        metrics.route("guide_result", default=True)
         rows = []
         if draft.proposal:
             if draft.offer_expires <= time.monotonic():
@@ -852,6 +1005,7 @@ class Telegram:
         return await self.display(msg, draft.offer, markup)
 
     async def show_releases(self, msg, actor, draft, page, *, season=None):
+        metrics.route("guide_releases", default=True)
         page_size = 4
         start = page * page_size
         catalog = draft.batch_results[season].releases if season is not None else draft.releases
@@ -1041,6 +1195,8 @@ class Telegram:
             draft, selected = value
             if self.guides.get(actor.key) is not draft:
                 raise ServiceError("Поиск", "выбор устарел. Повторите запрос")
+            if await self.activate_guide(actor, draft):
+                await self.save_search_context(actor, draft)
             if action == "guided-choice":
                 return await self.guided(msg, actor, draft.request, selected)
             if getattr(msg, "photo", None):
@@ -1065,6 +1221,11 @@ class Telegram:
             return await self.guided(msg, actor, replace(draft.request, season=selected, seasons=(), redownload=False), draft.selected)
         if action == "query":
             return await self.query(msg, actor, value)
+        if action in {"catalog-movie", "catalog-releases"}:
+            if action == "catalog-releases":
+                return await self.download_reference(msg, actor, value)
+            dialogue = await self.ops.db.start_dialogue(actor.key, "media", media=value)
+            return await self.check_catalog_title(msg, actor, dialogue, value)
         if action == "premiere-more":
             await self.next_premieres(msg, actor, *value)
             if msg.reply_markup:
@@ -1404,6 +1565,8 @@ class Telegram:
 
     async def handle_callback(self, msg, actor, data):
         action, _, value = data.partition(":")
+        metrics.route("callback_" + action if action in {"m", "s", "n", "l", "a", "u", "g", "p", "d", "x", "x2", "c", "y"}
+                      else "callback")
         if action == "m":
             return await self.route(msg, actor, value)
         if action == "s":
@@ -1419,17 +1582,23 @@ class Telegram:
                 return await self.query(msg, actor, ("manage_catalog", {"kind": kind, "view": view}, ARR_MODES[view], kind, ""))
         if action in {"u", "g"}:
             if action == "g":
+                revision, separator, token = value.partition(":")
+                if not separator:
+                    revision, token = "", revision
                 try:
-                    self.ops.resolve(actor, "ui", value)
+                    self.ops.resolve(actor, "ui", token)
                 except ServiceError:
                     draft = await self.current_search_context(actor)
-                    if draft:
+                    if draft and draft.revision == revision:
+                        if await self.activate_guide(actor, draft):
+                            await self.save_search_context(actor, draft)
                         if draft.offer:
                             return await self.show_search_result(msg, actor, draft)
                         if draft.choices:
                             return await self.choose_version(msg, actor, draft)
                         return await self.guided(msg, actor, draft.request, draft.selected)
                     raise
+                return await self.ui(msg, actor, token)
             return await self.ui(msg, actor, value)
         if action in {"p", "d"}:
             token, _, index = value.partition(":")
@@ -1444,6 +1613,8 @@ class Telegram:
         if action in {"c", "y"}:
             draft = await self.current_search_context(actor)
             guided = draft and draft.proposal == value
+            if guided:
+                metrics.route("confirm_download" if draft.request.monitor_seasons is None else "confirm_monitoring")
             if guided and draft.offer_expires <= time.monotonic():
                 return await self.show_search_result(msg, actor, draft)
             if getattr(msg, "photo", None):
@@ -1468,26 +1639,66 @@ class Telegram:
         msg = await self.initial(message, "Анализирую запрос…")
         await self.safe(msg, actor, self.process_text(msg, actor, message.text))
 
+    async def download_reference(self, msg, actor, reference):
+        match = await self.ops.refresh_media(reference)
+        if not match:
+            return await self.display(msg, f"Не удалось найти «{reference.title}» по ID каталога. Укажите название.")
+        return await self.guided(msg, actor, Request(reference.title, reference.kind, reference.year),
+                                 (reference.kind, match))
+
     async def process_text(self, msg, actor, text, voice=False):
+        metrics.begin_routing()
         waiting = self.waiting.get(actor.key)
         now = time.monotonic()
         target = waiting[0] if waiting and waiting[1] > now else None
         if target and target.startswith("pref:"):
+            metrics.route("preference")
             self.waiting.pop(actor.key, None)
             return await self.setting_value(msg, actor, target.removeprefix("pref:"), text)
         raw_magnet = text.strip()
         if raw_magnet[:7].casefold() == "magnet:":
+            metrics.route("magnet")
             if not await self.ops.upload_allowed(actor):
                 raise ServiceError("qBittorrent", "прямую загрузку включает администратор в «Настройки → Медиа → Торренты»")
             hosts = magnet_link(raw_magnet)
             return await self.show_upload(msg, actor, {"magnet": raw_magnet}, "magnet-ссылка", hosts)
-        if is_availability_question(text):
-            return await self.ask_text(msg, actor, text, voice=voice)
         self.waiting.pop(actor.key, None)
         answer = " ".join(text.strip(" .!?").casefold().split())
+        dialogue = await self.ops.db.dialogue(actor.key)
+        reference = dialogue.media if dialogue else None
+        if WINDOWS.search(text) and INSTALL_MEDIA.search(text):
+            metrics.route("official_download")
+            dialogue = await self.ops.db.start_dialogue(actor.key, "general")
+            reply = "Актуальный ISO Windows 11 и Media Creation Tool доступны на странице Microsoft."
+            await self.ops.db.remember(actor.key, self.ai.redact.text(text), reply + "\n" + WINDOWS_DOWNLOAD,
+                                       topic=dialogue.topic)
+            shown = await self.display(msg, reply, keys([[button("Скачать Windows 11 · Microsoft", url=WINDOWS_DOWNLOAD)],
+                                                        [back()]]))
+            await self.speak_reply(msg, actor, reply, voice=voice)
+            return shown
+        if sequel := sequel_title(text):
+            return await self.show_sequel(msg, actor, *sequel, text, voice=voice)
+        if release := RELEASE_QUESTION.fullmatch(text.strip(" .!?")):
+            title = release["title"]
+            if reference and reference.kind == "movie" and (not title or partial_title(title, reference.title)):
+                return await self.check_catalog_title(msg, actor, dialogue, reference, text=text, voice=voice)
+            if title:
+                title, year = title_and_year(title)
+                return await self.lookup_movie(msg, actor, Request(title, "movie", year), text, voice=voice)
+            return await self.display(msg, "Укажите название фильма, чтобы проверить дату выхода.")
+        if CORRECTION.fullmatch(answer):
+            if reference:
+                return await self.check_catalog_title(msg, actor, dialogue, reference, text=text, voice=voice)
+            if dialogue and dialogue.mode != "guide":
+                return await self.ask_text(msg, actor, text, voice=voice, dialogue=dialogue)
+            return await self.display(msg, "Какой факт нужно перепроверить?")
+        if is_availability_question(text):
+            return await self.ask_text(msg, actor, text, voice=voice, dialogue=dialogue if contextual_season_question(text) else None)
         if answer.replace("ё", "е") in MORE_PREMIERES and (pager := self.premiere_pagers.get(actor.key)):
             return await self.next_premieres(msg, actor, pager)
-        draft = await self.current_search_context(actor)
+        draft = await self.current_search_context(actor) if dialogue is None or dialogue.mode == "guide" else None
+        if draft and dialogue and draft.topic != dialogue.topic:
+            draft = None
         request = request_from_text(text, force=target == "search")
         selected_series = draft and draft.selected and draft.selected[0] == "series"
         numbers = request.seasons if request and request.seasons else (
@@ -1501,6 +1712,11 @@ class Telegram:
                                   preferred_quality=draft.request.preferred_quality, no_hdr=draft.request.no_hdr)
             return await self.guided(msg, actor, request, draft.selected if selected_series else None)
         if request and (request.missing_seasons or request.monitor_seasons is not None):
+            if dialogue and not draft and not request.title:
+                if reference and reference.kind == "series":
+                    request = replace(request, title=reference.title, year=reference.year)
+                else:
+                    return await self.display(msg, "Укажите название сериала.")
             if request.missing_seasons and request.title and draft and draft.selected and draft.selected[0] == "series" and any(
                     same_title(request.title, name) for name in catalog_titles(draft.selected[1])):
                 previous = draft.request
@@ -1518,6 +1734,9 @@ class Telegram:
                 return await self.show_description_search(msg, actor, description, text, voice=voice)
             if target and target != "search":
                 return await self.search(msg, actor, target, text)
+            if request and request.kind == "movie" and MOVIE_LOOKUP.match(text.strip()) and not (
+                    request.root or request.quality or request.no_hdr or request.preferred_quality):
+                return await self.lookup_movie(msg, actor, request, text, voice=voice)
         if draft and (draft.request.missing_seasons or draft.request.monitor_seasons is not None):
             correction = re.fullmatch(r"нет\s*[,—–-]\s*(.+)", text.strip(), re.I)
             if correction and (corrected := request_from_text(correction[1], force=True)):
@@ -1543,7 +1762,10 @@ class Telegram:
                 return await self.display(msg, "Для текущего поиска доступных постеров нет.")
             return
         if DOWNLOAD_REPLY.fullmatch(answer):
-            if not draft:
+            if not draft or dialogue is None and not (draft.selected or draft.choices):
+                if reference:
+                    return await self.download_reference(msg, actor, reference)
+                metrics.route("clarify_download")
                 return await self.display(msg, "Какой фильм или сериал скачать? Напишите название.")
             if draft.request.monitor_seasons is not None:
                 return await self.guided(msg, actor, replace(draft.request, monitor_seasons=None, missing_seasons=True))
@@ -1566,12 +1788,16 @@ class Telegram:
             if answer in {"да", "давай", "качаем", "подтверждаю"}:
                 return await self.display(msg, "Подтверждать пока нечего. Можете указать год, сезон или качество.")
             if answer in {"нет", "отмена", "отмени"}:
-                await self.clear_search_context(actor)
+                await self.clear_search_context(actor, clear_focus=True)
                 if draft.proposal:
                     await self.ops.db.cancel(actor.key, draft.proposal)
                 return await self.display(msg, "Поиск отменён.")
             years = [item.get("year") for _, item in draft.choices]
             if updated := refine(draft.request, text, years):
+                if updated == draft.request and draft.offer:
+                    return await self.show_search_result(msg, actor, draft)
+                reuse_releases = updated == replace(draft.request, quality=updated.quality,
+                    preferred_quality=updated.preferred_quality, no_hdr=updated.no_hdr)
                 if updated.season is not None:
                     updated = replace(updated, seasons=())
                 elif updated.missing_seasons and updated.monitor_seasons is None and (
@@ -1582,7 +1808,7 @@ class Telegram:
                     numbers = ", ".join(map(str, draft.missing_seasons))
                     return await self.display(msg, f"В списке недостающих сезонов — {numbers}. Укажите один из них.")
                 selected = draft.selected if (updated.kind, updated.year) == (draft.request.kind, draft.request.year) else None
-                return await self.guided(msg, actor, updated, selected)
+                return await self.guided(msg, actor, updated, selected, reuse_releases=reuse_releases)
         if (year_reply := YEAR_REPLY.fullmatch(answer)) and year_reply[2]:
             return await self.display(msg, "Укажите год четырьмя цифрами." if draft else "Напишите название вместе с годом.")
         if request:
@@ -1610,9 +1836,18 @@ class Telegram:
             return await self.guided(msg, actor, request, fallback=None if direct_download else (text, voice))
         return await self.ask_text(msg, actor, text, voice=voice)
 
-    async def ask_text(self, msg, actor, text, *, voice=False, media_kind=None):
-        if not is_availability_question(text) and not self.rate.allow("ai:" + actor.key, 6, 90):
+    async def ask_text(self, msg, actor, text, *, voice=False, media_kind=None, dialogue=None):
+        availability = is_availability_question(text)
+        if not availability and not self.rate.allow("ai:" + actor.key, 6, 90):
             raise ServiceError("AI", "лимит запросов исчерпан. Попробуйте через минуту")
+        if dialogue is None:
+            mode = "media" if (availability or media_kind or SERVICE_REQUEST.search(text)) else "general"
+            previous = await self.ops.db.dialogue(actor.key)
+            if previous and (previous.mode == mode or previous.mode == "guide" and mode == "media") and FOLLOW_UP.match(text.strip()):
+                dialogue = previous
+            else:
+                dialogue = await self.ops.db.start_dialogue(actor.key, mode)
+        metrics.route("availability" if availability else "ai_media" if dialogue.mode != "general" else "ai_general")
         last, last_text = 0.0, ""
 
         async def progress(stage):
@@ -1622,16 +1857,18 @@ class Telegram:
                 last, last_text = time.monotonic(), stage
 
         try:
-            result = await self.ai.ask(actor, text, progress, media_kind=media_kind)
+            result = await self.ai.ask(actor, text, progress, media_kind=media_kind, dialogue=dialogue)
         except (ServiceError, TimeoutError):
             prefs = await self.ops.db.preferences(actor.key)
             if "ai" in prefs.get("notifications", []) and self.rate.allow("ai-error:" + actor.key, 1, 1800):
                 await self.ops.db.enqueue(actor.key, "ai", "AI не ответил на запрос. Проверьте доступность провайдера.")
             raise
+        if result.media:
+            await self.ops.db.set_dialogue_media(actor.key, dialogue.topic, result.media)
         if result.proposals:
             return await self.confirmation(msg, result.proposals[0], result.text[:900])
         if result.cards is not None:
-            return await self.show_cards(msg, actor, result.cards)
+            return await self.show_cards(msg, actor, result.cards, dialogue=dialogue)
         rows = []
         if result.results and all(isinstance(row, dict) for row in result.results):
             kind = "jelly" if result.results[0].get("Id") else "release" if "название" in result.results[0] else (
@@ -1639,17 +1876,22 @@ class Telegram:
             token = self.ops.store(actor, "page", ("Найденные варианты", kind, result.results, None))
             rows.append([button("Подробнее", f"p:{token}:0")])
         await self.display(msg, result.text, keys(rows + [[back()]]))
+        await self.speak_reply(msg, actor, result.text, voice=voice)
+
+    async def speak_reply(self, msg, actor, text, *, voice=False):
         configured = voice_sources(self.ops.c, "tts")
         if configured and (voice or not voice_sources(self.ops.c, "stt")):
             prefs = await self.ops.db.preferences(actor.key)
             if prefs.get("voice_reply"):
                 try:
-                    audio = await speech_request(
-                        configured, prefs.get("tts_priority"),
-                        lambda: synthesize(self.ops.c, result.text, voice=prefs.get("tts_voice")),
-                        lambda: self.cloud_voice.synthesize(result.text, prefs.get(voice_key(self.ops.c, "api"))),
-                    )
-                    await msg.answer_voice(BufferedInputFile(audio, filename="reply.ogg"))
+                    with metrics.stage("tts"):
+                        audio = await speech_request(
+                            configured, prefs.get("tts_priority"),
+                            lambda: synthesize(self.ops.c, text, voice=prefs.get("tts_voice")),
+                            lambda: self.cloud_voice.synthesize(text, prefs.get(voice_key(self.ops.c, "api"))),
+                        )
+                    with metrics.stage("telegram_voice", "Telegram"):
+                        await msg.answer_voice(BufferedInputFile(audio, filename="reply.ogg"))
                 except ServiceError as exc:
                     log.warning("tts_failed service=%s reason=%s", exc.service, self.ai.redact.text(exc.reason))
                 except TimeoutError:
@@ -1665,13 +1907,15 @@ class Telegram:
         configured = voice_sources(self.ops.c, "stt")
         if not configured:
             raise ServiceError("Голос", "распознавание не настроено")
-        f = await self.bot.download(file_id, destination=io.BytesIO(), timeout=12)
+        with metrics.stage("telegram_download_voice", "Telegram"):
+            f = await self.bot.download(file_id, destination=io.BytesIO(), timeout=12)
         prefs = await self.ops.db.preferences(actor.key)
         language = prefs.get("stt_language") or self.ops.c.language
         ogg = f.getvalue()
-        text = await speech_request(configured, prefs.get("stt_priority"),
-                                    lambda: transcribe(replace(self.ops.c, language=language), ogg),
-                                    lambda: self.cloud_voice.transcribe(ogg, language))
+        with metrics.stage("stt"):
+            text = await speech_request(configured, prefs.get("stt_priority"),
+                                        lambda: transcribe(replace(self.ops.c, language=language), ogg),
+                                        lambda: self.cloud_voice.transcribe(ogg, language))
         await self.display(msg, "Распознано\n" + text)
         await self.process_text(msg, actor, text, voice=True)
 

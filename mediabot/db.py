@@ -2,14 +2,18 @@ import asyncio
 import json
 import secrets
 import time
+from dataclasses import asdict
 from pathlib import Path
 
 import aiosqlite
 
+from .dialogue import Dialogue, MediaReference
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS turns (
-    id INTEGER PRIMARY KEY, actor TEXT NOT NULL, user TEXT NOT NULL, answer TEXT NOT NULL, at INTEGER NOT NULL
+    id INTEGER PRIMARY KEY, actor TEXT NOT NULL, user TEXT NOT NULL, answer TEXT NOT NULL, at INTEGER NOT NULL,
+    topic TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS turns_actor ON turns(actor, id);
 CREATE TABLE IF NOT EXISTS series_context (
@@ -22,6 +26,7 @@ CREATE TABLE IF NOT EXISTS proposals (
 CREATE INDEX IF NOT EXISTS proposals_actor ON proposals(actor, expires);
 CREATE TABLE IF NOT EXISTS preferences (actor TEXT PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS search_context (actor TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS dialogue (actor TEXT PRIMARY KEY, topic TEXT NOT NULL, mode TEXT NOT NULL, media TEXT);
 CREATE TABLE IF NOT EXISTS snapshots (kind TEXT PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS outbox (
     id INTEGER PRIMARY KEY, actor TEXT NOT NULL, category TEXT NOT NULL,
@@ -62,6 +67,8 @@ class Database:
             await self.conn.execute("BEGIN IMMEDIATE")
             if not any(row["name"] == "retry_at" for row in await self.rows("PRAGMA table_info(outbox)")):
                 await self.conn.execute("ALTER TABLE outbox ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0")
+            if not any(row["name"] == "topic" for row in await self.rows("PRAGMA table_info(turns)")):
+                await self.conn.execute("ALTER TABLE turns ADD COLUMN topic TEXT NOT NULL DEFAULT ''")
             await self.conn.execute("CREATE INDEX IF NOT EXISTS outbox_pending ON outbox(id) WHERE sent=0")
             await self.conn.commit()
         except BaseException:
@@ -77,14 +84,16 @@ class Database:
         async with self.conn.execute(sql, args) as cursor:
             return await cursor.fetchall()
 
-    async def history(self, actor):
-        rows = await self.rows("SELECT user,answer FROM turns WHERE actor=? ORDER BY id DESC LIMIT 8", (actor,))
+    async def history(self, actor, topic=None):
+        rows = await self.rows("""
+            SELECT user,answer FROM turns WHERE actor=? AND (? IS NULL OR topic=?) ORDER BY id DESC LIMIT 8
+        """, (actor, topic, topic))
         return [dict(row) for row in reversed(rows)]
 
-    async def remember(self, actor, user, answer):
+    async def remember(self, actor, user, answer, *, topic=""):
         async with self.lock:
-            await self.conn.execute("INSERT INTO turns(actor,user,answer,at) VALUES (?,?,?,?)",
-                                    (actor, user[:1400], answer[:2400], int(time.time())))
+            await self.conn.execute("INSERT INTO turns(actor,user,answer,at,topic) VALUES (?,?,?,?,?)",
+                                    (actor, user[:1400], answer[:2400], int(time.time()), topic))
             await self.conn.execute("""
                 DELETE FROM turns WHERE actor=? AND id NOT IN
                 (SELECT id FROM turns WHERE actor=? ORDER BY id DESC LIMIT 12)
@@ -93,6 +102,7 @@ class Database:
     async def reset(self, actor):
         async with self.lock:
             await self.clear_search_context(actor)
+            await self.conn.execute("DELETE FROM dialogue WHERE actor=?", (actor,))
             await self.conn.execute("DELETE FROM turns WHERE actor=?", (actor,))
             await self.conn.execute("DELETE FROM series_context WHERE actor=?", (actor,))
             await self.cancel(actor)
@@ -192,6 +202,24 @@ class Database:
     async def clear_search_context(self, actor):
         await self.conn.execute("DELETE FROM search_context WHERE actor=?", (actor,))
 
+    async def dialogue(self, actor):
+        rows = await self.rows("SELECT topic,mode,media FROM dialogue WHERE actor=?", (actor,))
+        if rows:
+            row = rows[0]
+            return Dialogue(row["topic"], row["mode"], MediaReference(**json.loads(row["media"])) if row["media"] else None)
+
+    async def start_dialogue(self, actor, mode, *, topic=None, media=None):
+        topic = topic or secrets.token_urlsafe(8)
+        await self.conn.execute("""
+            INSERT INTO dialogue VALUES (?,?,?,?)
+            ON CONFLICT(actor) DO UPDATE SET topic=excluded.topic, mode=excluded.mode, media=excluded.media
+        """, (actor, topic, mode, encode(asdict(media)) if media else None))
+        return Dialogue(topic, mode, media)
+
+    async def set_dialogue_media(self, actor, topic, media):
+        await self.conn.execute("UPDATE dialogue SET media=? WHERE actor=? AND topic=?",
+                                (encode(asdict(media)), actor, topic))
+
     async def preferences(self, actor):
         rows = await self.rows("SELECT data FROM preferences WHERE actor=?", (actor,))
         return json.loads(rows[0]["data"]) if rows else {}
@@ -207,6 +235,9 @@ class Database:
     async def snapshot(self, kind):
         rows = await self.rows("SELECT data FROM snapshots WHERE kind=?", (kind,))
         return json.loads(rows[0]["data"]) if rows else None
+
+    async def clear_snapshots(self, kinds):
+        await self.conn.executemany("DELETE FROM snapshots WHERE kind=?", [(kind,) for kind in kinds])
 
     async def record_events(self, kind, current, messages):
         async with aiosqlite.connect(self.path, isolation_level="IMMEDIATE") as conn:

@@ -18,6 +18,9 @@ log = logging.getLogger(__name__)
 CATEGORIES = ("downloads", "imports", "episodes", "library", "disk", "services", "indexers", "ai", "summary")
 LABELS = dict(zip(CATEGORIES, ("Загрузки", "Импорт", "Новые серии", "Jellyfin", "Диски", "Сервисы",
                                "Индексаторы", "AI", "Сводки")))
+SNAPSHOTS = {"downloads": ("torrents",), "imports": ("import:movie", "import:series"),
+             "episodes": ("aired", "jelly:Episode"), "library": ("jelly:Movie",),
+             "disk": ("disk:v3",), "services": ("status",), "indexers": ("indexers",)}
 
 
 def quiet(prefs, hour):
@@ -31,6 +34,7 @@ class Notifications:
     def __init__(self, ops, bot, redact):
         self.ops, self.bot, self.db, self.c, self.redact = ops, bot, ops.db, ops.c, redact
         self.service_status = {}
+        self.subscribed = None
         self.delivery_lock = asyncio.Lock()
         self.delivery_paused_until = 0.0
 
@@ -146,10 +150,10 @@ class Notifications:
                    for i, row in enumerate(rows) if "index" in str(row.get("source", "")).casefold()}
         await self.changes("indexers", current, "indexers", lambda _, value, old: f"Prowlarr · {value}")
 
-    async def digests(self, now):
-        for uid in self.c.allowed:
+    async def digests(self, now, preferences):
+        active = None
+        for uid, prefs in preferences.items():
             actor = f"tg:{uid}"
-            prefs = await self.db.preferences(actor)
             if "summary" not in prefs.get("notifications", []):
                 continue
             if now.weekday() == 0 and prefs.get("weekly_hour", -1) == now.hour:
@@ -163,8 +167,14 @@ class Notifications:
                     continue
                 calendar = await self.ops.calendar(Actor(actor, uid), m.Calendar(days=days))
                 rows = [r for result in calendar.values() if isinstance(result, list) for r in result]
-                torrents = await self.db.snapshot("torrents") or {}
-                active = sum(row[0] == "загружается" for row in torrents.values())
+                if active is None:
+                    torrents = await self.db.snapshot("torrents")
+                    if torrents is None and self.c.qb_url and self.c.qb_password:
+                        try:
+                            torrents = {row["hash"]: (torrent_step(row),) for row in await self.ops.qb.list()}
+                        except ServiceError:
+                            pass
+                    active = sum(row[0] == "загружается" for row in torrents.values()) if torrents is not None else "нет данных"
                 titles = "\n".join(f"• {row.get('сериал') or row.get('title', '—')}" for row in rows[:8])
                 text = f"Сводка на {days} дн.\nАктивных загрузок {active}.\nБлижайшие релизы\n{titles or 'Нет данных'}"
                 await self.db.digest(actor, key, self.redact.text(text))
@@ -205,28 +215,46 @@ class Notifications:
                     per_user[uid] = per_user.get(uid, 0) + 1
                     await asyncio.sleep(0.35)
 
+    async def poll_cycle(self, cycle, now):
+        users = tuple(self.c.allowed)
+        values = await asyncio.gather(*(self.db.preferences(f"tg:{uid}") for uid in users))
+        preferences = dict(zip(users, values, strict=True))
+        subscribed = {tag for prefs in values for tag in prefs.get("notifications", [])}
+        previous = self.subscribed
+        stopped = (set(SNAPSHOTS) if previous is None else previous) - subscribed
+        if stale := [name for tag in stopped for name in SNAPSHOTS.get(tag, ())]:
+            await self.db.clear_snapshots(stale)
+        self.subscribed = subscribed
+        jobs = [update_tracking(self.ops, self.bot, self.redact), self.ops.guided_jobs.poll(self.bot, self.redact)]
+        if "downloads" in subscribed:
+            jobs.append(self.poll_torrents())
+        due = subscribed if cycle % 4 == 0 else subscribed - (previous or set())
+        if "services" in due and (cycle or not self.service_status):
+            jobs.append(self.poll_status())
+        if "disk" in due:
+            jobs.append(self.poll_disk())
+        if "indexers" in due:
+            jobs.append(self.poll_indexers())
+        if "episodes" in due:
+            jobs.extend((self.poll_air(), self.poll_jelly("Episode", "episodes", "В Jellyfin появилась серия")))
+        if "imports" in due:
+            jobs.extend(self.poll_imports(kind) for kind in ("movie", "series"))
+        if "library" in due:
+            jobs.append(self.poll_jelly("Movie", "library", "В Jellyfin появился фильм"))
+        for result in await asyncio.gather(*jobs, return_exceptions=True):
+            if isinstance(result, Exception) and not isinstance(result, ServiceError):
+                log.info("notification_poll_failed type=%s", type(result).__name__)
+        if "summary" in subscribed:
+            await self.digests(now, preferences)
+        await self.deliver(now.hour)
+        if cycle % 10 == 0:
+            await self.db.cleanup()
+
     async def run(self):
         cycle = 0
         while True:
             try:
-                now = datetime.now(ZoneInfo(self.c.timezone))
-                jobs = [self.poll_torrents, lambda: update_tracking(self.ops, self.bot, self.redact),
-                        lambda: self.ops.guided_jobs.poll(self.bot, self.redact)]
-                if cycle % 4 == 0:
-                    if cycle or not self.service_status:
-                        jobs.append(self.poll_status)
-                    jobs += [self.poll_disk, self.poll_indexers, self.poll_air,
-                             lambda: self.poll_imports("movie"), lambda: self.poll_imports("series"),
-                             lambda: self.poll_jelly("Movie", "library", "В Jellyfin появился фильм"),
-                             lambda: self.poll_jelly("Episode", "episodes", "В Jellyfin появилась серия")]
-                results = await asyncio.gather(*(job() for job in jobs), return_exceptions=True)
-                for result in results:
-                    if isinstance(result, Exception) and not isinstance(result, ServiceError):
-                        log.info("notification_poll_failed type=%s", type(result).__name__)
-                await self.digests(now)
-                await self.deliver(now.hour)
-                if cycle % 10 == 0:
-                    await self.db.cleanup()
+                await self.poll_cycle(cycle, datetime.now(ZoneInfo(self.c.timezone)))
             except Exception as exc:
                 log.info("scheduler_failed type=%s", type(exc).__name__)
             cycle += 1

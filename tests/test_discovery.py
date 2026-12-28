@@ -8,6 +8,7 @@ import httpx
 
 from mediabot.assistant import Assistant
 from mediabot.config import Endpoint
+from mediabot.dialogue import MediaReference
 from mediabot.semantic_search import description_search
 from mediabot.telegram import Telegram
 from test_core import Harness
@@ -180,6 +181,22 @@ class DescriptionSearchTests(Harness):
                 self.assertIn("На общие вопросы отвечай", tg.ai.complete.await_args.args[0][0]["content"])
         tg.ops.acquisition.lookup.assert_awaited_once()
         msg.edit_media.assert_not_awaited()
+
+    async def test_general_question_uses_its_own_history_without_media_filters_or_tools(self):
+        tg, actor, msg = await self.set_up_search()
+        dialogue = await self.db.start_dialogue(actor.key, "guide", media=MediaReference("series", 367506, "Кольца власти"))
+        await self.db.remember(actor.key, "Без HDR в 2К", "Ищу первый сезон", topic=dialogue.topic)
+        tg.ai.complete = AsyncMock(return_value={"content": "Серию представили в августе 2018 года."})
+        await tg.process_text(msg, actor, "Когда вышла 20 серия видеокарт нвидиа")
+        messages, schemas = tg.ai.complete.await_args.args
+        self.assertEqual(schemas, [])
+        self.assertNotIn("Кольца власти", str(messages))
+        self.assertNotIn("Без HDR", str(messages))
+        await tg.process_text(msg, actor, "А когда появилась RTX 2060?")
+        messages, schemas = tg.ai.complete.await_args.args
+        self.assertIn("Когда вышла 20 серия видеокарт нвидиа", str(messages))
+        self.assertEqual(schemas, [])
+        self.assertNotIn("Кольца власти", str(messages))
 
     async def test_misspelled_actor_requests_return_poster_and_actions(self):
         cases = (

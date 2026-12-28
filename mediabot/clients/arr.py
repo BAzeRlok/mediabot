@@ -31,10 +31,10 @@ class Arr(API):
     async def write(self, method, route, **kwargs):
         return await self.request(method, "/api/v3/" + route, **kwargs)
 
-    async def lookup(self, term):
+    async def lookup(self, term, *, refresh=False):
         key = term.casefold()
         cached = self.cache.get(key)
-        if cached and cached[0] > time.monotonic():
+        if not refresh and cached and cached[0] > time.monotonic():
             return cached[1]
         result = await self.get(self.entity + "/lookup", term=term)
         if len(self.cache) >= 128:

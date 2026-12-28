@@ -111,6 +111,8 @@ class AcquisitionPlan(Model):
     manual_quality: bool = False
     manual_seeds: bool = False
     redownload: bool = False
+    quality: Short | None = None
+    no_hdr: bool = False
     release_topic: Annotated[str, Field(max_length=400)] | None = None
     prowlarr_indexer_id: Positive | None = None
     prowlarr_query: Query | None = None
