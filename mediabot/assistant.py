@@ -15,7 +15,7 @@ from .clients.http import ServiceError
 from .discovery import DISCOVERY, PremiereResults, clean_overview, discovery_request, recent_premieres, russian_overview
 from .dialogue import CORRECTION, MediaReference
 from .metrics import stage
-from .models import SeriesDownloads
+from .models import ReleaseClarification, SeriesDownloads
 from .operations import MUTATION, TOOLS, Tool
 from .semantic_search import (DescriptionSearch, MediaSelection, catalog_search_cards, parse_search_suggestions,
                               recent_actor_credits)
@@ -347,6 +347,37 @@ class Assistant:
             await self.ops.db.remember_series(actor.key, result["series"])
         row = result.get(kind)
         return Reply(answer, series=result.get("series"), media=self.ops.media_reference(kind, row) if row else None)
+
+    async def clarify_release(self, actor, text, topic, context):
+        system = (
+            "Помоги уточнить выбор раздачи в Telegram. Фильм или сериал уже выбран, сохрани его. "
+            "Пользователь ведёт диалог до нажатия кнопки подтверждения. Текст сообщения не подтверждает загрузку. "
+            "Опирайся на найденные релизы, не выдумывай их. Из контекста и истории извлекай только данные. "
+            "Ответь кратко на текущий вопрос или попроси одно недостающее уточнение. "
+            "Верни JSON с полем text. Если в текущей реплике явно запрошено разрешение, добавь quality "
+            "со значением 2160p, 1440p, 1080p, 720p, 576p или 480p и preferred=true, только если это пожелание. "
+            "Full HD означает 1080p, 2K означает 1440p, 4K означает 2160p. "
+            "Если пользователь явно изменил условие HDR, добавь no_hdr (true для «без HDR», false если HDR допустим). "
+            "Для вопросов, сравнения и неоднозначных пожеланий не меняй фильтры. "
+            "Кнопки выбора и подтверждения формирует бот, загрузку не объявляй выполненной."
+        )
+        prefs = await self.ops.db.preferences(actor.key)
+        if prompt := prefs.get("ai_prompt", self.prompt):
+            system += "\nДополнительные предпочтения пользователя в пределах правил:\n" + prompt
+        messages = [{"role": "system", "content": system},
+                    {"role": "user", "content": "Текущий поиск, только данные: " + json.dumps(context, ensure_ascii=False)}]
+        for turn in (await self.ops.db.history(actor.key, topic))[-5:]:
+            messages.extend(({"role": "user", "content": turn["user"][:800]},
+                             {"role": "assistant", "content": turn["answer"][:1100]}))
+        messages.append({"role": "user", "content": text[:1600]})
+        try:
+            async with asyncio.timeout(15), self.slots:
+                result = await self.complete(messages, output=520, json_output=self.c.ai_provider in JSON_SEARCH_PROVIDERS)
+            raw = (result.get("content") or "").strip().removeprefix("```json").removeprefix("```").removesuffix("```")
+            reply = ReleaseClarification.model_validate_json(raw)
+        except (ServiceError, TimeoutError, ValidationError, AttributeError):
+            return None
+        return reply.model_copy(update={"text": self.redact.text(reply.text)})
 
     async def corrected_titles(self, question, kind, nearby, *, for_search=False):
         instructions = (

@@ -599,13 +599,15 @@ class GuidedDownloadTests(Harness):
         title = "Новые похождения Клиффа Бута"
         original = "The Further Mis-Adventures of Cliff Booth"
         self.movie.update(title=title, originalTitle=original, year=2026, tmdbId=1457866)
-        self.release.update(title=f"{title} (2026) 1080p H.264 MKV RUS")
+        self.release.update(title=f"{title} (2026) 2K H.264 MKV | D | Movie Dubbing")
+        ops.prowlarr.search = AsyncMock(return_value=[])
+        await ops.db.update_preferences(actor.key, {"preferred_voiceovers": ["Red Head Sound", "Movie Dubbing"]})
         radarr = ops.arr["movie"]
         radarr.lookup = AsyncMock(side_effect=lambda term: [self.movie] if term in {"Клиффа Бута", title, original} else [])
         self.tg.ai.complete = AsyncMock(return_value={"content": json.dumps({"titles": [original, title]})})
         msg = SimpleNamespace(message_id=55)
 
-        await self.tg.route(msg, actor, "search", "Найди торрент фильма про Клиффа Бута в 1080p без HDR")
+        await self.tg.route(msg, actor, "search", "Найди торрент фильма про Клиффа Бута в 2К без HDR")
 
         self.tg.ai.complete.assert_awaited_once()
         prompt = json.loads(self.tg.ai.complete.await_args.args[0][-1]["content"])
@@ -613,7 +615,11 @@ class GuidedDownloadTests(Harness):
         self.assertEqual(prompt["близкие названия"], [f"{title} (2026)"])
         text, markup = self.tg.display.await_args.args[1:]
         self.assertIn(title, text)
-        self.assertIn("1080p", text)
+        self.assertIn("1440p", text)
+        self.assertIn("Поиск через Radarr", text)
+        ops.prowlarr.search.assert_not_awaited()
+        self.assertIn("Русская озвучка — по названию релиза · Movie Dubbing", text)
+        self.assertIn("Совпадение с приоритетом озвучек — №2 Movie Dubbing", text)
         download = markup.inline_keyboard[0][0]
         self.assertEqual(download.text, "Скачать")
         self.assertTrue(self.tg.guides[actor.key].request.no_hdr)
@@ -622,6 +628,151 @@ class GuidedDownloadTests(Harness):
         self.assertEqual(self.writes, [])
         await self.tg.handle_callback(msg, actor, download.callback_data)
         self.assertEqual(self.writes, [("release", {"guid": "arr-guid", "indexerId": 8})])
+
+    async def test_movie_quality_followup_uses_prowlarr_only_after_filtering_radarr(self):
+        ops, actor = await self.set_up_download(existing=True)
+        reference = ops.media_reference("movie", self.movie)
+        await ops.db.start_dialogue(actor.key, "catalog", media=reference)
+        radarr = ops.arr["movie"]
+        radarr.acquisition_releases = AsyncMock(return_value=[
+            self.release | {"indexerId": 8, "approved": True},
+        ])
+        release = self.release | {"title": "Царевна-лягушка (1954) 2 К H.264 MKV RHS", "indexerId": 8}
+        ops.prowlarr.search = AsyncMock(return_value=[release])
+        ops.import_client = AsyncMock(return_value=("radarr", 4))
+        ops.prowlarr.grab = AsyncMock()
+
+        await self.tg.process_text(None, actor, "Скачай его в 2К без HDR")
+
+        draft = self.tg.guides[actor.key]
+        self.assertEqual(draft.request.quality, "1440p")
+        self.assertEqual(draft.selected[1]["tmdbId"], self.movie["tmdbId"])
+        radarr.acquisition_releases.assert_awaited_once_with(40, None)
+        ops.prowlarr.search.assert_awaited_once_with("Царевна-лягушка 1954", retry=True)
+        self.assertEqual(draft.releases[0].quality, "1440p")
+        self.assertEqual(draft.releases[1].status, "Требуется 1440p")
+        self.assertIn("Через Prowlarr", draft.offer)
+        ops.prowlarr.grab.assert_not_awaited()
+        self.assertEqual(self.writes, [])
+        await ops.approve(actor, draft.proposal)
+        ops.prowlarr.grab.assert_awaited_once_with(8, release["guid"], client_id=4)
+
+    async def test_movie_redownload_keeps_the_dialogue_and_waits_for_the_button(self):
+        ops, actor = await self.set_up_download(existing=True)
+        title, original = "Новые похождения Клиффа Бута", "The Further Mis-Adventures of Cliff Booth"
+        self.movie.update(id=40, title=title, originalTitle=original, year=2026, tmdbId=1457866,
+                          hasFile=True, monitored=False,
+                          movieFile={"quality": {"quality": {"name": "WEBDL-2160p"}}})
+        cutoff = "Existing file meets cutoff: WEB 2160p (WEBDL-2160p, WEBRip-2160p) []"
+        self.release.update(title=f"{title} / {original} (2026) WEB-DL 1080p H.264 MKV Movie Dubbing",
+                            approved=False, rejections=[cutoff], arr_guid="replacement")
+        self.other_releases = [
+            self.release | {"title": self.release["title"].replace("1080p", "2160p"),
+                            "arr_guid": "4k"},
+            self.release | {"title": self.release["title"].replace("1080p", "720p"),
+                            "arr_guid": "blocked", "rejections": [cutoff, "Torrent is blocked"]},
+        ]
+        radarr = ops.arr["movie"]
+        radarr.lookup = AsyncMock(side_effect=lambda term: (
+            [self.movie] if term in {"похождения Клиффа Бута", title, original} else []))
+        self.tg.ai.complete = AsyncMock(side_effect=[
+            {"content": json.dumps({"titles": [original, title]})},
+            {"content": json.dumps({"text": "В выдаче есть 1080p и 2160p."})},
+            {"content": json.dumps({"text": "Подберу 1080p без HDR.", "quality": "1080p", "no_hdr": True})},
+            {"content": json.dumps({"text": "В релизе указана Movie Dubbing."})},
+        ])
+        ops.prowlarr.search = AsyncMock(return_value=[])
+        msg = SimpleNamespace(message_id=55)
+
+        await self.tg.process_text(msg, actor, "Хочу перекачать в другом качестве")
+        self.assertIn("Какой фильм или сериал перекачать?", self.tg.display.await_args.args[1])
+        topic = (await ops.db.dialogue(actor.key)).topic
+
+        await self.tg.process_text(msg, actor, "Найди фильм про похождения Клиффа Бута, я хочу перекачать в другом качестве")
+        draft = self.tg.guides[actor.key]
+        self.assertEqual(draft.topic, topic)
+        self.assertEqual(draft.selected[1]["tmdbId"], 1457866)
+        self.assertTrue(draft.request.redownload)
+        self.assertIsNone(draft.proposal)
+        self.assertIn("Текущее качество · WEBDL-2160p", draft.offer)
+        self.assertEqual([row.quality for row in draft.releases if row.offer], ["1080p", "2160p"])
+        self.assertTrue(all("перекач" not in invocation.args[0] for invocation in radarr.lookup.await_args_list))
+
+        await self.tg.process_text(msg, actor, "Почему стоит выбрать 1080p?")
+        self.assertIn("В выдаче есть 1080p и 2160p", self.tg.display.await_args.args[1])
+        self.assertIs(self.tg.guides[actor.key], draft)
+        self.tg.guides.clear()
+        await self.tg.process_text(msg, actor, "Тогда хочу фулл хд без HDR")
+        prompt = self.tg.ai.complete.await_args.args[0]
+        self.assertTrue(any("Почему стоит выбрать 1080p?" == msg["content"] for msg in prompt))
+        self.assertTrue(any(title in msg["content"] for msg in prompt))
+        draft = self.tg.guides[actor.key]
+        self.assertEqual(draft.topic, topic)
+        self.assertEqual(draft.request.quality, "1080p")
+        self.assertTrue(draft.request.no_hdr)
+        self.assertTrue(draft.request.redownload)
+        markup = self.tg.display.await_args.args[2]
+        download = markup.inline_keyboard[0][0]
+        self.assertEqual(download.text, "Скачать")
+        await self.tg.process_text(msg, actor, "А какая озвучка в этой раздаче?")
+        self.assertIn("В релизе указана Movie Dubbing.", self.tg.display.await_args.args[1])
+        self.assertEqual(self.tg.display.await_args.args[2].inline_keyboard[0][0].callback_data, download.callback_data)
+        await self.tg.process_text(msg, actor, "да")
+        self.assertEqual(self.writes, [])
+        ops.prowlarr.search.assert_not_awaited()
+
+        self.release["rejections"] = [cutoff, "Torrent is blocked"]
+        with self.assertRaisesRegex(ServiceError, "отклонён профилем"):
+            await ops.acquisition.execute(draft.releases[0].offer.plan)
+        self.assertEqual(self.writes, [])
+        self.release["rejections"] = [cutoff]
+        await self.tg.handle_callback(msg, actor, download.callback_data)
+        self.assertEqual(self.writes, [("release", {"indexerId": 8, "guid": "replacement", "movieId": 40})])
+
+    async def test_movie_card_offers_monitoring_and_redownload_without_mutating_the_catalogue(self):
+        ops, actor = await self.set_up_download(existing=True)
+        self.movie.update(id=40, hasFile=True, monitored=False, qualityProfileId=7, path="/Mult/Царевна-лягушка")
+        radarr = ops.arr["movie"]
+        radarr.item = AsyncMock(side_effect=lambda _: self.movie.copy())
+
+        async def write(method, route, **kwargs):
+            self.movie.update(kwargs["json"])
+            return self.movie.copy()
+
+        radarr.write = AsyncMock(side_effect=write)
+        msg = SimpleNamespace(message_id=57)
+        await self.tg.process_text(msg, actor, "Найди фильм Царевна-лягушка")
+        text, markup = self.tg.display.await_args.args[1:]
+        self.assertIn("Мониторинг выключен", text)
+        buttons = {entry.text: entry.callback_data for row in markup.inline_keyboard for entry in row}
+        self.assertIn("Скачать заново", buttons)
+
+        found = ops.store(actor, "page", ("Фильмы", "find-movie", [self.movie.copy()], None))
+        await self.tg.details(msg, actor, found, 0)
+        markup = self.tg.display.await_args.args[2]
+        detail_labels = {entry.text for row in markup.inline_keyboard for entry in row}
+        self.assertTrue({"Скачать заново", "Включить мониторинг"} <= detail_labels)
+
+        await self.tg.handle_callback(msg, actor, buttons["Включить мониторинг"])
+        text, confirmation = self.tg.display.await_args.args[1:]
+        self.assertIn("Включить мониторинг · Radarr", text)
+        radarr.write.assert_not_awaited()
+        await self.tg.handle_callback(msg, actor, confirmation.inline_keyboard[0][0].callback_data)
+        radarr.write.assert_awaited_once()
+        self.assertEqual(radarr.write.await_args.args, ("PUT", "movie/40"))
+        self.assertTrue(radarr.write.await_args.kwargs["json"]["monitored"])
+        self.assertEqual(radarr.write.await_args.kwargs["json"]["qualityProfileId"], 7)
+
+        await self.tg.handle_callback(msg, actor, buttons["Скачать заново"])
+        draft = self.tg.guides[actor.key]
+        self.assertTrue(draft.request.redownload)
+        self.assertIsNone(draft.proposal)
+        markup = self.tg.display.await_args.args[2]
+        choices = {entry.text: entry.callback_data for row in markup.inline_keyboard for entry in row}
+        self.assertIn("Выключить мониторинг", choices)
+        await self.tg.handle_callback(msg, actor, choices["1080p"])
+        self.assertIsNotNone(self.tg.guides[actor.key].proposal)
+        radarr.write.assert_awaited_once()
 
     async def test_movie_description_does_not_substitute_the_unrelated_suggestion(self):
         ops, actor = await self.set_up_download()
@@ -640,7 +791,7 @@ class GuidedDownloadTests(Harness):
         self.assertIsNone((await ops.db.dialogue(actor.key)).media)
         self.assertEqual(self.writes, [])
 
-    async def test_slow_sonarr_is_hedged_filter_reuses_results_and_confirmation_checks_new_metadata(self):
+    async def test_quality_followup_waits_for_sonarr_and_confirmation_checks_new_metadata(self):
         ops, actor = await self.set_up_download()
         sonarr = ops.arr["series"]
         series = {"id": 28, "tvdbId": 367506, "title": "The Lord of the Rings: The Rings of Power", "year": 2022,
@@ -651,20 +802,36 @@ class GuidedDownloadTests(Harness):
         sonarr.profiles = AsyncMock(return_value=[{"id": 7, "name": "Custom"}])
         sonarr.get = AsyncMock(return_value=[{"name": "Tracker", "enableInteractiveSearch": True, "protocol": "torrent"}])
         cancelled = asyncio.Event()
+        backup_checked = asyncio.Event()
+        standard = {"title": f"{series['title']} S01 1440p WEB-DL H.264 RHS", "guid": "sdr", "indexer": "Tracker",
+                    "indexerId": 8, "size": 10**9, "seeders": 5, "protocol": "torrent"}
+        primary = standard | {"guid": "sonarr-2k", "title": standard["title"].replace("1440p", "2K")}
 
         async def slow_sonarr(*_):
+            if cancelled.is_set():
+                await backup_checked.wait()
+                await asyncio.sleep(0.02)
+                return [primary]
             try:
                 await asyncio.Future()
             finally:
                 cancelled.set()
 
         sonarr.acquisition_releases = AsyncMock(side_effect=slow_sonarr)
+        sonarr.write = AsyncMock()
         ops.import_client = AsyncMock(return_value=("sonarr", 12))
         ops.prowlarr.grab = AsyncMock()
-        standard = {"title": f"{series['title']} S01 1440p WEB-DL H.264 RHS", "guid": "sdr", "indexer": "Tracker",
-                    "indexerId": 8, "size": 10**9, "seeders": 5, "protocol": "torrent"}
         hdr = standard | {"guid": "hdr", "title": standard["title"].replace("1440p", "2160p HDR")}
         ops.prowlarr.search = AsyncMock(return_value=[standard, hdr])
+        evaluate = ops.acquisition.evaluate_releases
+
+        async def evaluate_sources(*args):
+            result = await evaluate(*args)
+            if args[-1] and cancelled.is_set():
+                backup_checked.set()
+            return result
+
+        ops.acquisition.evaluate_releases = evaluate_sources
         msg = SimpleNamespace(message_id=55)
         with patch("mediabot.acquisition.SONARR_HEAD_START_SECONDS", 0.02):
             async with asyncio.timeout(3):
@@ -673,15 +840,18 @@ class GuidedDownloadTests(Harness):
                 self.assertTrue(cancelled.is_set())
                 await self.tg.process_text(msg, actor, "Ищи без HDR и желательно в 2К")
         ops.prowlarr.search.assert_awaited_once()
-        sonarr.acquisition_releases.assert_awaited_once()
+        self.assertEqual(sonarr.acquisition_releases.await_args_list, [call(28, 1), call(28, 1)])
         draft = self.tg.guides[actor.key]
         self.assertTrue(draft.request.no_hdr)
         self.assertEqual(draft.request.preferred_quality, "1440p")
-        self.assertEqual(draft.batch_choices[1].offer.plan.release_guid, "sdr")
-        ops.prowlarr.search.return_value = [standard | {"description": "Video: HDR10"}]
+        self.assertEqual(draft.batch_choices[1].offer.plan.release_guid, "sonarr-2k")
+        self.assertIsNone(draft.batch_choices[1].offer.plan.prowlarr_query)
+        sonarr.acquisition_releases.side_effect = None
+        sonarr.acquisition_releases.return_value = [primary | {"description": "Video: HDR10"}]
         await self.tg.safe(msg, actor, self.tg.handle_callback(msg, actor, "c:" + draft.proposal))
-        self.assertEqual(ops.prowlarr.search.await_count, 2)
+        self.assertEqual(sonarr.acquisition_releases.await_count, 3)
         self.assertIn("параметры подтверждённой раздачи изменились", self.tg.display.await_args.args[1])
+        sonarr.write.assert_not_awaited()
         ops.prowlarr.grab.assert_not_awaited()
 
     def test_release_evidence_understands_numbered_audio_and_distinguishes_subtitle_tracks(self):
@@ -698,6 +868,51 @@ class GuidedDownloadTests(Harness):
         self.assertEqual(proof.named_voiceovers, ("Red Head Sound", "TVShows"))
         self.assertIsNone(evidence(row | {"title": row["title"] + " | субтитры RHS",
                                         "description": "Аудио: English\nСубтитры: Russian, RHS"}))
+
+    async def test_catalog_release_list_shows_voiceover_from_metadata(self):
+        ops, actor = await self.set_up_download(existing=True)
+        self.release.update(title="Царевна-лягушка (1954) 1080p H.264 MKV",
+                            description="Аудио #1: Русский, Movie Dubbing")
+        plan = ("find_releases", {"kind": "movie", "target": 40}, "Релизы Radarr", "release", "")
+
+        await self.tg.query(None, actor, plan)
+
+        text = self.tg.display.await_args.args[1]
+        self.assertIn("Русская озвучка — по метаданным · Movie Dubbing", text)
+        self.assertEqual(self.writes, [])
+
+    async def test_preview_reads_the_track_name_when_arr_reports_only_russian(self):
+        ops, actor = await self.set_up_download(existing=True)
+        self.release.update(indexer="RuTor", infoUrl="https://rutor.info/torrent/1234/",
+                            languages=[{"name": "Russian"}],
+                            description="Audio #1\nLanguage : Russian")
+        self.release["arr_overrides"] = {"indexer": "RuTor (Prowlarr)"}
+        radarr = ops.arr["movie"]
+        get = radarr.get
+
+        async def read(route, **params):
+            if route == "indexer":
+                return [{"name": "RuTor (Prowlarr)", "enableInteractiveSearch": True, "protocol": "torrent"}]
+            return await get(route, **params)
+
+        radarr.get = read
+        await ops.db.update_preferences(actor.key, {"preferred_voiceovers": ["Red Head Sound", "Movie Dubbing"]})
+        topic = "Перевод: Профессиональный (дублированный), Movie Dubbing"
+        with patch("mediabot.acquisition.topic_description", new=AsyncMock(return_value=topic)) as description:
+            await self.tg.process_text(None, actor, "Царевна лягушка 1954")
+        description.assert_awaited_once()
+        draft = self.tg.guides[actor.key]
+        self.assertIn("Русская озвучка — по метаданным · Movie Dubbing · дубляж", draft.releases[0].audio)
+        self.assertIn("Совпадение с приоритетом озвучек — №2 Movie Dubbing", draft.offer)
+        self.assertEqual(self.writes, [])
+
+    def test_release_metadata_keeps_source_of_audio_and_accepts_explicit_1440_height(self):
+        row = {"title": "Film (2026) H.264 MKV", "languages": [{"name": "Russian"}],
+               "quality": {"quality": {"name": "WEBDL-1080p"}}}
+        proof = release_metadata(row, topic="Video\nHeight : 1 440 pixels\nText #1\nTitle : Movie Dubbing")
+        self.assertEqual(proof.quality, "1440p")
+        self.assertIn("Студия неизвестна", proof.audio_summary)
+        self.assertNotIn("Movie Dubbing", proof.audio_summary)
 
     def test_russian_requests_keep_season_scope_and_search_mode(self):
         examples = (

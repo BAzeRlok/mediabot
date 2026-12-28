@@ -20,7 +20,7 @@ def qb_client_categories(rows, field_name):
 
 
 KEYS = {
-    "разрешение": {"2160p": r"(?<!\w)(?:2160p|4k)(?!\w)", "1440p": r"1440[pр]|(?<!\w)2[kк](?!\w)", "1080p": r"1080[pi]",
+    "разрешение": {"2160p": r"(?<!\w)(?:2160p|4k)(?!\w)", "1440p": r"(?<![^\W_])(?:1440[pр]|2[ \t]*[kк])(?![^\W_])", "1080p": r"1080[pi]",
                    "720p": r"720p", "480p": r"480p"},
     "кодек": {"HEVC": r"(?:hevc|[xh][. ]?265)", "H.264": r"(?:avc|[xh][. ]?264)", "AV1": r"\bav1\b"},
     "видео": {"HDR10+": r"hdr10\+|hdr10plus", "HDR": r"\bhdr(?:10)?\b",
@@ -110,6 +110,8 @@ def filter_releases(rows, filters, prefs, *, proof_for=None):
         if filters.audio and (not all(voice in voices for voice in requested_voices) if requested_voices
                               else filters.audio.casefold() not in combined):
             continue
+        if proof and (audio := proof.audio_summary):
+            view["озвучка"] = audio
         preferred = prefs.get("preferred") or []
         score = sum(term.casefold() in combined for term in preferred)
         score += 2 * preferred_group(row, prefs)

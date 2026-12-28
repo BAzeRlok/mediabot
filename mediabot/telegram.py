@@ -16,7 +16,8 @@ from pydantic import ValidationError
 
 from . import metrics, models as m
 from .acquisition import (DOWNLOAD_COMMAND, DOWNLOAD_REPLY, YEAR_REPLY, ReleaseDetail, ReleaseOffer, Request,
-                          SearchResult, partial_title, refine, request_from_text, same_title, season_selection)
+                          SearchResult, arr_quality_name, partial_title, redownload_from_text, refine, request_from_text,
+                          same_title, season_selection)
 from .availability import is_availability_question
 from .clients.http import ServiceError
 from .cloud_voice import priority as voice_priority, sources as voice_sources, speech_request, voice_key
@@ -43,6 +44,9 @@ POSTER_REPLY = re.compile(r"(?:(?:покажи(?:те)?|пришли(?:те)?|о
                           r"(?:все\s+)?постеры?(?:\s+вариантов)?(?:,?\s+пожалуйста)?")
 MORE_PREMIERES = {"еще", "покажи еще", "искать еще", "найди еще", "следующая страница"}
 RELEASE_REPLY = re.compile(r"(?:(?:найди|поищи|покажи)\s+)?(?:релизы|раздачи|торренты?)")
+RELEASE_FOLLOW_UP = re.compile(r"\b(?:качеств\w*|разрешени\w*|раздач\w*|релиз\w*|вариант\w*|формат\w*|озвучк\w*|"
+                               r"дорожк\w*|дубляж|hdr|sdr|full[ -]?hd|фулл[ -]?хд|фхд|uhd|сид\w*|"
+                               r"поменьше|побольше|тяжелее|полегче)\b", re.I)
 PREMIERE_PAGE_SIZE = 4
 PREMIERE_SESSION_SECONDS = 600
 DIRECT = {
@@ -272,7 +276,7 @@ class Telegram:
     async def search(self, msg, actor, target, value):
         if is_availability_question(value):
             return await self.ask_text(msg, actor, value)
-        if target == "search" and DOWNLOAD_COMMAND.match(value.strip()):
+        if target == "search" and (DOWNLOAD_COMMAND.match(value.strip()) or redownload_from_text(value)):
             return await self.process_text(msg, actor, value)
         if request := discovery_request(value, target):
             return await self.show_premieres(msg, actor, request)
@@ -368,6 +372,11 @@ class Telegram:
                 rows.append([self.option(actor, series_label(movie)[:60], "catalog-movie", reference)])
         return await self.display(msg, title, keys(rows + [[back()]]))
 
+    def movie_monitor_button(self, actor, movie):
+        enabled = bool(movie.get("monitored"))
+        return self.option(actor, "Выключить мониторинг" if enabled else "Включить мониторинг", "media",
+                           {"kind": "movie", "target": movie["id"], "operation": "monitor", "monitored": not enabled})
+
     async def show_catalog_movie(self, msg, actor, dialogue, movie, *, intro="", user_text="", voice=False):
         reference = self.ops.media_reference("movie", movie)
         if reference:
@@ -381,6 +390,9 @@ class Telegram:
                 lines.append(f"{name} · {day:%d.%m.%Y}{scheduled}")
         if movie.get("id"):
             lines.append("Radarr · файл импортирован" if movie.get("hasFile") else "Radarr · в каталоге, файла нет")
+            if quality := arr_quality_name(movie.get("movieFile") or {}):
+                lines.append(f"Текущее качество · {quality}")
+            lines.append("Мониторинг включён" if movie.get("monitored") else "Мониторинг выключен")
         elif reference:
             lines.append("Источник · каталог Radarr / TMDB")
         text = "\n".join(lines)
@@ -391,7 +403,11 @@ class Telegram:
         if reference:
             rows.insert(0, [button("TMDB", url=f"https://www.themoviedb.org/movie/{reference.external_id}")])
             if actor.admin:
-                rows.insert(0, [self.option(actor, "Найти релизы", "catalog-releases", reference)])
+                if reference.item_id:
+                    rows.insert(0, [self.movie_monitor_button(actor, movie)])
+                label, action = ("Скачать заново", "catalog-redownload") if movie.get("hasFile") else (
+                    "Найти релизы", "catalog-releases")
+                rows.insert(0, [self.option(actor, label, action, reference)])
         shown = await self.display(msg, text, keys(rows))
         await self.speak_reply(msg, actor, text, voice=voice)
         return shown
@@ -632,7 +648,10 @@ class Telegram:
         fields = saved["request"]
         fields["seasons"] = tuple(fields.get("seasons") or ())
         selected = tuple(saved["selected"]) if saved.get("selected") else None
-        draft = SearchDraft(Request(**fields), selected, topic=saved.get("topic", ""), revision=saved.get("revision", ""))
+        request = Request(**fields)
+        if not selected and not request.redownload and (repeat := redownload_from_text(request.title)):
+            request = replace(request, title=repeat.title, redownload=True)
+        draft = SearchDraft(request, selected, topic=saved.get("topic", ""), revision=saved.get("revision", ""))
         draft.proposal = saved.get("proposal")
         draft.offer = saved.get("offer", "")
         draft.releases = tuple(map(self.restore_release, saved.get("releases", ())))
@@ -670,7 +689,7 @@ class Telegram:
         return True
 
     async def guided(self, msg, actor, request, selected=None, *, fallback=None, resolve_title=False,
-                     reuse_releases=False):
+                     reuse_releases=False, intro="", user_text=""):
         old = await self.current_search_context(actor)
         library_action = request.missing_seasons or request.monitor_seasons is not None or bool(request.seasons)
         matches = None
@@ -707,18 +726,23 @@ class Telegram:
                 selected = old.selected
                 request = replace(request, title=selected[1]["title"], year=selected[1].get("year"),
                                   root=request.root or old.request.root, profile=request.profile or old.request.profile,
-                                  quality=request.quality or old.request.quality,
-                                  preferred_quality=request.preferred_quality or old.request.preferred_quality,
+                                  quality=request.quality or ("" if request.preferred_quality else old.request.quality),
+                                  preferred_quality=request.preferred_quality or ("" if request.quality else old.request.preferred_quality),
                                   no_hdr=request.no_hdr or old.request.no_hdr)
             elif request.missing_seasons and old and old.request.missing_seasons and old.request.title and not old.selected:
                 request = replace(request, title=old.request.title, year=old.request.year)
             elif last:
                 request = replace(request, title=last["title"], year=last["year"])
         draft = SearchDraft(request, selected, reuse_releases=reuse_releases)
-        if old and (old.selected and old.selected == selected or same_title(old.request.title, request.title)):
+        if old and (old.selected and old.selected == selected or same_title(old.request.title, request.title)
+                    or request.redownload and old.request.redownload and not old.request.title):
             draft.poster_ids = old.poster_ids
             draft.version_cards = old.version_cards
             draft.topic = old.topic
+        if selected and (reference := self.ops.media_reference(*selected)):
+            focus = await self.ops.db.dialogue(actor.key)
+            if focus and focus.media and (focus.media.kind, focus.media.external_id) == (reference.kind, reference.external_id):
+                draft.topic = focus.topic
         self.guides[actor.key] = draft
         await self.activate_guide(actor, draft)
         if old and old.proposal:
@@ -732,6 +756,11 @@ class Telegram:
             else:
                 selected = ("series", actual)
         if selected is None:
+            if request.redownload and not request.title:
+                prompt = "Какой фильм или сериал перекачать? Напишите название и желаемое разрешение."
+                if user_text:
+                    await self.ops.db.remember(actor.key, self.ai.redact.text(user_text), prompt, topic=draft.topic)
+                return await self.display(msg, prompt)
             if matches is not None:
                 exact, similar = matches
             elif library_action:
@@ -776,10 +805,10 @@ class Telegram:
             await self.ops.db.remember_series(actor.key, item)
         if getattr(msg, "photo", None):
             msg = await self.initial(msg)
-            return await self.safe(msg, actor, self.finish_guided(msg, actor, draft))
-        return await self.finish_guided(msg, actor, draft)
+            return await self.safe(msg, actor, self.finish_guided(msg, actor, draft, intro=intro, user_text=user_text))
+        return await self.finish_guided(msg, actor, draft, intro=intro, user_text=user_text)
 
-    async def finish_guided(self, msg, actor, draft):
+    async def finish_guided(self, msg, actor, draft, *, intro="", user_text=""):
         await self.clear_version_cards(actor, draft, keep=getattr(msg, "message_id", None))
         if self.guides.get(actor.key) is not draft:
             return
@@ -835,7 +864,10 @@ class Telegram:
         draft.can_redownload = result.can_redownload
         draft.offer_expires = time.monotonic() + self.ops.c.confirmation_seconds
         await self.save_search_context(actor, draft)
-        return await self.show_search_result(msg, actor, draft, with_poster=True)
+        if user_text:
+            await self.ops.db.remember(actor.key, self.ai.redact.text(user_text), self.ai.redact.text(result.text),
+                                       topic=draft.topic)
+        return await self.show_search_result(msg, actor, draft, with_poster=not intro, intro=intro)
 
     async def show_missing_seasons(self, msg, actor, draft, series, *, notice=""):
         stats = await self.ops.series_file_counts(series)
@@ -1040,7 +1072,7 @@ class Telegram:
                 else:
                     cards.message_ids.difference_update(batch)
 
-    async def show_search_result(self, msg, actor, draft, *, with_poster=False):
+    async def show_search_result(self, msg, actor, draft, *, with_poster=False, intro=""):
         metrics.route("guide_result", default=True)
         rows = []
         if draft.proposal:
@@ -1054,6 +1086,12 @@ class Telegram:
                 return await self.guided(msg, actor, draft.request, draft.selected)
             label_ = "Подтвердить" if draft.request.monitor_seasons is not None else "Скачать"
             rows.append([button(label_, "c:" + draft.proposal), button("Отмена", "x:" + draft.proposal)])
+        if draft.request.redownload and draft.request.kind == "movie" and not draft.proposal and not (
+                draft.request.quality or draft.request.preferred_quality):
+            qualities = list(dict.fromkeys(release.quality for release in draft.releases
+                                           if release.offer and re.fullmatch(r"\d+p", release.quality)))
+            buttons = [self.option(actor, quality, "guided-quality", (draft, quality)) for quality in qualities]
+            rows.extend(buttons[index:index + 4] for index in range(0, len(buttons), 4))
         if draft.releases:
             rows.append([self.option(actor, f"Релизы · {len(draft.releases)}", "guided-releases", (draft, 0))])
         if draft.batch_results:
@@ -1062,10 +1100,13 @@ class Telegram:
             rows.extend([buttons[i:i + 2] for i in range(0, len(buttons), 2)])
         if draft.can_redownload:
             rows.append([self.option(actor, "Скачать заново", "guided-redownload", (draft, None))])
+        if actor.admin and draft.selected and draft.selected[0] == "movie" and draft.selected[1].get("id"):
+            rows.append([self.movie_monitor_button(actor, draft.selected[1])])
         markup = keys(rows) if rows else None
+        text = f"{intro}\n\n{draft.offer}" if intro else draft.offer
         if with_poster:
-            return await self.show_selected(msg, actor, draft, draft.offer, markup)
-        return await self.display(msg, draft.offer, markup)
+            return await self.show_selected(msg, actor, draft, text, markup)
+        return await self.display(msg, text, markup)
 
     async def show_releases(self, msg, actor, draft, page, *, season=None):
         metrics.route("guide_releases", default=True)
@@ -1189,6 +1230,8 @@ class Telegram:
         if not 0 <= index < len(rows):
             raise ServiceError("Бот", "позиция отсутствует")
         data = rows[index]
+        if kind == "find-movie" and data.get("id") and data.get("tmdbId"):
+            kind = "movie"
         detail_buttons = []
         footer = [button("‹ К списку", f"p:{token}:{index // 5}"), back()]
         if data.get("Id") and data.get("SupportsRemoteControl") and actor.admin:
@@ -1221,9 +1264,12 @@ class Telegram:
             external = data.get("tmdbId" if catalog_kind == "movie" else "tvdbId")
             if external:
                 detail_buttons.append([self.option(actor, "Постер", "arr-poster", (catalog_kind, external))])
-        if kind == "movie" and data.get("id") and data.get("tmdbId"):
-            detail_buttons.append([self.option(actor, "Найти релизы", "query",
-                                   ("find_releases", {"kind": "movie", "target": data["id"]}, "Релизы Radarr", "release", ""))])
+        if kind == "movie" and data.get("id") and (reference := self.ops.media_reference("movie", data)):
+            actions = [self.option(actor, "Найти релизы", "query",
+                                   ("find_releases", {"kind": "movie", "target": data["id"]}, "Релизы Radarr", "release", ""))]
+            if actor.admin and data.get("hasFile"):
+                actions.append(self.option(actor, "Скачать заново", "catalog-redownload", reference))
+            detail_buttons.append(actions)
         if kind == "series" and data.get("id") and data.get("tvdbId"):
             detail_buttons.append([self.option(actor, "Серии", "query",
                                    ("manage_catalog", {"kind": "series", "view": "episodes", "target": data["id"]},
@@ -1235,13 +1281,14 @@ class Telegram:
                 data.get("tmdbId") if kind == "movie" else data.get("tvdbId")):
             item = data["id"]
             action = {"kind": kind, "target": item}
+            monitoring = self.movie_monitor_button(actor, data) if kind == "movie" else self.option(
+                actor, "Изменить мониторинг", "media", action | {"operation": "monitor", "monitored": not data.get("monitored", True)})
             detail_buttons += [
                 [self.option(actor, "Запустить поиск", "media", action | {"operation": "search"}),
                  self.option(actor, "Обновить метаданные", "media", action | {"operation": "refresh"})],
                 [self.option(actor, "Сменить профиль", "change-profile", (kind, item)),
                  self.option(actor, "Удаление…", "media-delete", action)],
-                [self.option(actor, "Изменить мониторинг", "media", action |
-                             {"operation": "monitor", "monitored": not data.get("monitored", True)})],
+                [monitoring],
             ]
             if kind == "series" and data.get("seasons"):
                 detail_buttons.append([self.option(actor, "Сезоны", "seasons", (item, data["seasons"]))])
@@ -1254,7 +1301,7 @@ class Telegram:
         action, value = self.ops.resolve(actor, "ui", token)
         if action in {"guided-choice", "guided-season", "guided-releases", "guided-result", "guided-release",
                       "guided-release-now", "guided-batch-releases", "guided-batch-choice",
-                      "guided-auto", "guided-redownload"}:
+                      "guided-auto", "guided-redownload", "guided-quality"}:
             draft, selected = value
             if self.guides.get(actor.key) is not draft:
                 raise ServiceError("Поиск", "выбор устарел. Повторите запрос")
@@ -1281,12 +1328,18 @@ class Telegram:
                 return await self.find_all_seasons(msg, actor, draft)
             if action == "guided-redownload":
                 return await self.guided(msg, actor, replace(draft.request, redownload=True), draft.selected)
-            return await self.guided(msg, actor, replace(draft.request, season=selected, seasons=(), redownload=False), draft.selected)
+            if action == "guided-quality":
+                request = replace(draft.request, quality=selected, preferred_quality="")
+                return await self.guided(msg, actor, request, draft.selected, reuse_releases=True)
+            redownload = draft.request.redownload and draft.request.season in {None, selected}
+            return await self.guided(msg, actor, replace(draft.request, season=selected, seasons=(), redownload=redownload),
+                                     draft.selected)
         if action == "query":
             return await self.query(msg, actor, value)
-        if action in {"catalog-movie", "catalog-releases"}:
-            if action == "catalog-releases":
-                return await self.download_reference(msg, actor, value)
+        if action in {"catalog-movie", "catalog-releases", "catalog-redownload"}:
+            if action != "catalog-movie":
+                request = Request(value.title, value.kind, value.year, redownload=action == "catalog-redownload")
+                return await self.download_reference(msg, actor, value, request=request)
             dialogue = await self.ops.db.start_dialogue(actor.key, "media", media=value)
             return await self.check_catalog_title(msg, actor, dialogue, value)
         if action == "premiere-more":
@@ -1702,12 +1755,62 @@ class Telegram:
         msg = await self.initial(message, "Анализирую запрос…")
         await self.safe(msg, actor, self.process_text(msg, actor, message.text))
 
-    async def download_reference(self, msg, actor, reference):
+    async def download_reference(self, msg, actor, reference, *, request=None, user_text=""):
         match = await self.ops.refresh_media(reference)
         if not match:
             return await self.display(msg, f"Не удалось найти «{reference.title}» по ID каталога. Укажите название.")
-        return await self.guided(msg, actor, Request(reference.title, reference.kind, reference.year),
-                                 (reference.kind, match))
+        request = request or Request(reference.title, reference.kind, reference.year)
+        if reference.kind == "movie" and match.get("hasFile") and (request.quality or request.preferred_quality or request.no_hdr):
+            request = replace(request, redownload=True)
+        return await self.guided(msg, actor, request, (reference.kind, match), user_text=user_text)
+
+    async def repeat_download(self, msg, actor, request, draft, reference, text):
+        if request.title:
+            return await self.guided(msg, actor, request, resolve_title=True, user_text=text)
+        if draft and draft.selected:
+            kind, item = draft.selected
+            request = replace(request, title=item["title"], kind=kind, year=item.get("year"),
+                              season=draft.request.season, root=draft.request.root, profile=draft.request.profile,
+                              no_hdr=request.no_hdr or draft.request.no_hdr)
+            return await self.guided(msg, actor, request, draft.selected, reuse_releases=True, user_text=text)
+        if reference:
+            request = replace(request, title=reference.title, kind=reference.kind, year=reference.year)
+            return await self.download_reference(msg, actor, reference, request=request, user_text=text)
+        return await self.guided(msg, actor, request, user_text=text)
+
+    async def release_dialogue(self, msg, actor, draft, text, *, voice=False):
+        request = draft.request
+        context = {
+            "позиция": request.title, "год": request.year, "тип": request.kind, "сезон": request.season,
+            "запрошенное разрешение": request.quality or request.preferred_quality, "без HDR": request.no_hdr,
+            "качество текущего файла": arr_quality_name(draft.selected[1].get("movieFile") or {}),
+            "повторная загрузка": request.redownload, "есть подтверждение": bool(draft.proposal),
+            "раздачи": [{"разрешение": release.quality, "озвучка": release.audio, "видео": release.video,
+                         "байты": release.size, "сиды": release.seeds, "статус": release.status}
+                        for release in draft.releases[:8]],
+        }
+        reply = await self.ai.clarify_release(actor, text, draft.topic, context)
+        focus = await self.ops.db.dialogue(actor.key)
+        if self.guides.get(actor.key) is not draft or not focus or focus.mode != "guide" or focus.topic != draft.topic:
+            return
+        if reply is None:
+            return await self.show_search_result(msg, actor, draft, intro="Укажите разрешение или выберите вариант кнопкой.")
+        await self.ops.db.remember(actor.key, self.ai.redact.text(text), reply.text, topic=draft.topic)
+        updated = request
+        if reply.quality:
+            updated = replace(updated, quality="" if reply.preferred else reply.quality,
+                              preferred_quality=reply.quality if reply.preferred else "")
+        if reply.no_hdr is not None:
+            updated = replace(updated, no_hdr=reply.no_hdr)
+        if updated != request:
+            if draft.can_redownload and request.kind == "movie":
+                updated = replace(updated, redownload=True)
+            return await self.guided(msg, actor, updated, draft.selected, reuse_releases=True, intro=reply.text)
+        if draft.offer:
+            await self.show_search_result(msg, actor, draft, intro=reply.text)
+        else:
+            await self.display(msg, reply.text)
+        return await self.speak_reply(msg, actor, reply.text, voice=voice)
 
     async def process_text(self, msg, actor, text, voice=False):
         metrics.begin_routing()
@@ -1762,7 +1865,17 @@ class Telegram:
         draft = await self.current_search_context(actor) if dialogue is None or dialogue.mode == "guide" else None
         if draft and dialogue and draft.topic != dialogue.topic:
             draft = None
+        if repeat := redownload_from_text(text):
+            return await self.repeat_download(msg, actor, repeat, draft, reference, text)
         request = request_from_text(text, force=target == "search")
+        if draft and draft.request.redownload and not draft.request.title:
+            if updated := refine(draft.request, text):
+                return await self.guided(msg, actor, updated, user_text=text)
+            if request:
+                if not (request.quality or request.preferred_quality):
+                    request = replace(request, quality=draft.request.quality, preferred_quality=draft.request.preferred_quality)
+                request = replace(request, redownload=True, no_hdr=request.no_hdr or draft.request.no_hdr)
+                return await self.repeat_download(msg, actor, request, draft, reference, text)
         selected_series = draft and draft.selected and draft.selected[0] == "series"
         numbers = request.seasons if request and request.seasons else (
             season_selection(text, allow_bare=True) if selected_series else ())
@@ -1784,8 +1897,8 @@ class Telegram:
                     same_title(request.title, name) for name in catalog_titles(draft.selected[1])):
                 previous = draft.request
                 request = replace(request, root=request.root or previous.root, profile=request.profile or previous.profile,
-                                  quality=request.quality or previous.quality,
-                                  preferred_quality=request.preferred_quality or previous.preferred_quality,
+                                  quality=request.quality or ("" if request.preferred_quality else previous.quality),
+                                  preferred_quality=request.preferred_quality or ("" if request.quality else previous.preferred_quality),
                                   no_hdr=request.no_hdr or previous.no_hdr)
                 return await self.guided(msg, actor, request, draft.selected)
             return await self.guided(msg, actor, request)
@@ -1839,8 +1952,13 @@ class Telegram:
             if draft.request.missing_seasons and draft.request.season is None and draft.selected:
                 return await self.guided(msg, actor, replace(draft.request, auto_seasons=True), draft.selected)
             return await self.guided(msg, actor, draft.request, draft.selected)
-        if not draft and reference and reference.kind == "movie" and RELEASE_REPLY.fullmatch(answer):
-            return await self.download_reference(msg, actor, reference)
+        if not draft and reference and reference.kind == "movie":
+            if RELEASE_REPLY.fullmatch(answer):
+                return await self.download_reference(msg, actor, reference)
+            base = Request(reference.title, reference.kind, reference.year)
+            refined = refine(base, text)
+            if refined and (refined.quality or refined.preferred_quality or refined.no_hdr):
+                return await self.download_reference(msg, actor, reference, request=refined)
         if draft:
             if draft.proposal and answer in {"да", "давай", "качаем", "подтверждаю"}:
                 return await self.show_search_result(msg, actor, draft)
@@ -1859,6 +1977,9 @@ class Telegram:
                 return await self.display(msg, "Поиск отменён.")
             years = [item.get("year") for _, item in draft.choices]
             if updated := refine(draft.request, text, years):
+                if draft.can_redownload and draft.request.kind == "movie" and (
+                        updated.quality or updated.preferred_quality or updated.no_hdr):
+                    updated = replace(updated, redownload=True)
                 if updated == draft.request and draft.offer:
                     return await self.show_search_result(msg, actor, draft)
                 reuse_releases = updated == replace(draft.request, quality=updated.quality,
@@ -1874,6 +1995,10 @@ class Telegram:
                     return await self.display(msg, f"В списке недостающих сезонов — {numbers}. Укажите один из них.")
                 selected = draft.selected if (updated.kind, updated.year) == (draft.request.kind, draft.request.year) else None
                 return await self.guided(msg, actor, updated, selected, reuse_releases=reuse_releases)
+            if draft.selected and self.ai.configured and not direct_download and (
+                    RELEASE_FOLLOW_UP.search(text) or FOLLOW_UP.match(text.strip())
+                    or draft.request.redownload and not request):
+                return await self.release_dialogue(msg, actor, draft, text, voice=voice)
         if (year_reply := YEAR_REPLY.fullmatch(answer)) and year_reply[2]:
             return await self.display(msg, "Укажите год четырьмя цифрами." if draft else "Напишите название вместе с годом.")
         if request:
@@ -1887,8 +2012,9 @@ class Telegram:
                 previous = draft.request
                 request = replace(previous, kind=request.kind or previous.kind, year=request.year or previous.year,
                                   season=request.season if request.season is not None else previous.season,
-                                  root=request.root or previous.root, quality=request.quality or previous.quality,
-                                  preferred_quality=request.preferred_quality or previous.preferred_quality,
+                                  root=request.root or previous.root,
+                                  quality=request.quality or ("" if request.preferred_quality else previous.quality),
+                                  preferred_quality=request.preferred_quality or ("" if request.quality else previous.preferred_quality),
                                   no_hdr=request.no_hdr or previous.no_hdr,
                                   profile=request.profile or previous.profile, soviet=request.soviet or previous.soviet,
                                   animated=request.animated or previous.animated)

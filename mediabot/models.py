@@ -96,6 +96,13 @@ class AddMedia(Model):
     series_type: Literal["standard", "anime", "daily"] | None = None
 
 
+class ReleaseClarification(Model):
+    text: Annotated[str, Field(min_length=1, max_length=900)]
+    quality: Literal["2160p", "1440p", "1080p", "720p", "576p", "480p"] | None = None
+    preferred: bool = False
+    no_hdr: bool | None = None
+
+
 class AcquisitionPlan(Model):
     kind: Kind
     external_id: Positive

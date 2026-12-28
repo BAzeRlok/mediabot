@@ -100,9 +100,10 @@ def disk_overview(result):
 def release_summary(release, number):
     seeds = release.seeds if release.seeds is not None else "—"
     audio = release.audio or "Озвучка не указана"
+    source = f" · поиск через {release.source}" if release.source else ""
     return "\n".join((f"{number}. {release.title[:200]}",
                       f"{release.quality or 'качество не указано'} · {release.video or 'формат не указан'} · {disk_size(release.size)}",
-                      f"{release.indexer} · сиды {seeds}", audio, release.status))
+                      f"{release.indexer} · сиды {seeds}{source}", audio, release.status))
 
 
 def view_time(value):
@@ -162,8 +163,9 @@ def preview(row, index):
             info.append(unit(row["байты"]))
         if row.get("раздают") is not None:
             info.append(f"сидов {row['раздают']}")
-        info += row.get("озвучка_по_названию", [])
-        return title + ("\n   " + " · ".join(info for info in info if info) if any(info) else "")
+        facts = " · ".join(item for item in info if item)
+        audio = row.get("озвучка") or ", ".join(row.get("озвучка_по_названию", []))
+        return "\n   ".join(line for line in (title, facts, audio) if line)
     if "процент" in row:
         eta = row.get("ETA_сек")
         left = f", ещё ~{max(1, eta // 60)} мин" if eta else ""

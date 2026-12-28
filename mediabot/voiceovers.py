@@ -27,12 +27,14 @@ NAMES = {
     "Кипарис": r"кипарис|kiparis",
     "AniLibria": r"ani[ ._-]*libria|анилибрия",
     "AniDub": r"ani[ ._-]*dub|анидаб",
+    "Movie Dubbing": r"movie[ ._-]+dubbing",
 }
 
 VOICEOVER_PATTERNS = {
     name: re.compile(rf"(?<![^\W_])(?:{pattern})(?![^\W_])", re.I) for name, pattern in NAMES.items()
 }
-MEDIA_MARKER = re.compile(r"(?<!\d)\d{3,4}[piр](?!\w)|\b(?:web[ ._-]?(?:dl|rip)|"
+MEDIA_MARKER = re.compile(r"(?<![^\W_])(?:\d{3,4}[piр]|[24][ \t]*[kк])(?![^\W_])|"
+                          r"(?<!\d)\d{3,4}[ \t]*[xх×][ \t]*\d{3,4}(?!\d)|\b(?:web[ ._-]?(?:dl|rip)|"
                           r"(?:dvd|bd|hd|br)[ ._-]?rip|blu[ ._-]?ray|remux|hdtv|avc|hevc|"
                           r"[hx][. ]?26[45]|mkv|avi|mp4)\b", re.I)
 SUBTITLE = re.compile(r"\b(?:субтитр\w*|subtitles?|subs?)\b", re.I)
