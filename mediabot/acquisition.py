@@ -17,10 +17,12 @@ from .voiceovers import identify_voiceovers, title_voiceovers, voiceover_rank
 ACQUISITION = (r"(?:(?:нужно|надо|хочу)\s+)?(?:найди|найти|поискать)\s+и\s+(?:скачай|скачать|загрузи|загрузить)|"
                r"нужно скачать|надо скачать|хочу скачать|"
                r"скачай|докачай|загрузи|поставь на загрузку")
-DOWNLOAD_COMMAND = re.compile(rf"^(?:пожалуйста[, ]+)?(?:{ACQUISITION})\s+", re.I)
-PREFIX = re.compile(rf"^(?:пожалуйста[, ]+)?(?:{ACQUISITION}|найди|поищи|ищи|"
+RELEASE_SEARCH = (r"(?:найди(?:те)?|поищи(?:те)?|ищи|найти|покажи(?:те)?)\s+(?:мне\s+)?"
+                  r"(?:торрент(?:ы)?|раздач[уи]|релиз(?:ы)?)(?:\s+(?:для|на|с))?")
+DOWNLOAD_COMMAND = re.compile(rf"^(?:пожалуйста[, ]+)?(?:{ACQUISITION}|{RELEASE_SEARCH})\s+", re.I)
+PREFIX = re.compile(rf"^(?:пожалуйста[, ]+)?(?:{ACQUISITION}|{RELEASE_SEARCH}|найди|поищи|ищи|"
                     rf"(?:(?:нужно|надо|хочу)\s+)?найти|поискать)(?: мне)?\s+", re.I)
-KIND = re.compile(r"^(?:(?:советский|российский)\s+)?(мультфильм|сериал|фильм)\s+", re.I)
+KIND = re.compile(r"^(?:(?:советский|российский)\s+)?(мультфильм|сериал|фильм)(?:а|ом)?\s+", re.I)
 ROOT = re.compile(r"(?:\s+и\s+(?:положи|сохрани|помести|закинь)(?:\s+(?:его|её|их))?)?"
                   r"\s+в\s+(?:(?:каталог|папку|директорию)\s+)?(?P<root>/[\w/ .-]+|мультфильмы|мультики|фильмы|сериалы)\s*$", re.I)
 NAMED_ROOT = re.compile(r"\s+в\s+(?:каталог|папку|директорию)\s+(.+)$", re.I)
@@ -214,6 +216,7 @@ def request_from_text(text, force=False):
     kind = ("series" if kind_match[1].casefold() == "сериал" else "movie") if kind_match else (
         "movie" if animated else None)
     if kind_match:
+        animated = animated or kind_match[1].casefold() == "мультфильм"
         text = text[kind_match.end():]
     if missing or monitor:
         kind = "series"

@@ -594,6 +594,52 @@ class GuidedDownloadTests(Harness):
         ops.acquisition.propose.assert_awaited_once()
         self.assertEqual(self.writes, [])
 
+    async def test_movie_release_request_resolves_a_character_and_confirms_the_same_torrent(self):
+        ops, actor = await self.set_up_download(existing=True)
+        title = "Новые похождения Клиффа Бута"
+        original = "The Further Mis-Adventures of Cliff Booth"
+        self.movie.update(title=title, originalTitle=original, year=2026, tmdbId=1457866)
+        self.release.update(title=f"{title} (2026) 1080p H.264 MKV RUS")
+        radarr = ops.arr["movie"]
+        radarr.lookup = AsyncMock(side_effect=lambda term: [self.movie] if term in {"Клиффа Бута", title, original} else [])
+        self.tg.ai.complete = AsyncMock(return_value={"content": json.dumps({"titles": [original, title]})})
+        msg = SimpleNamespace(message_id=55)
+
+        await self.tg.route(msg, actor, "search", "Найди торрент фильма про Клиффа Бута в 1080p без HDR")
+
+        self.tg.ai.complete.assert_awaited_once()
+        prompt = json.loads(self.tg.ai.complete.await_args.args[0][-1]["content"])
+        self.assertEqual(prompt["название"], "про Клиффа Бута")
+        self.assertEqual(prompt["близкие названия"], [f"{title} (2026)"])
+        text, markup = self.tg.display.await_args.args[1:]
+        self.assertIn(title, text)
+        self.assertIn("1080p", text)
+        download = markup.inline_keyboard[0][0]
+        self.assertEqual(download.text, "Скачать")
+        self.assertTrue(self.tg.guides[actor.key].request.no_hdr)
+        self.assertEqual((await ops.db.dialogue(actor.key)).media.external_id, 1457866)
+        await self.tg.process_text(msg, actor, "да")
+        self.assertEqual(self.writes, [])
+        await self.tg.handle_callback(msg, actor, download.callback_data)
+        self.assertEqual(self.writes, [("release", {"guid": "arr-guid", "indexerId": 8})])
+
+    async def test_movie_description_does_not_substitute_the_unrelated_suggestion(self):
+        ops, actor = await self.set_up_download()
+        sequel = {"title": "Новые похождения Клиффа Бута", "year": 2026, "tmdbId": 1457866}
+        base = {"title": "Однажды в… Голливуде", "year": 2019, "tmdbId": 466272}
+        ops.arr["movie"].lookup = AsyncMock(side_effect=lambda term: {
+            "Клиффа Бута": [sequel], base["title"]: [base],
+        }.get(term, []))
+        self.tg.ai.complete = AsyncMock(return_value={"content": json.dumps({"titles": [base["title"]]})})
+
+        await self.tg.process_text(None, actor, "Найди фильм про Клиффа Бута")
+
+        text, markup = self.tg.display.await_args.args[1:]
+        self.assertEqual(text, "Подтвердите фильм")
+        self.assertEqual(markup.inline_keyboard[0][0].text, f"{sequel['title']} (2026)")
+        self.assertIsNone((await ops.db.dialogue(actor.key)).media)
+        self.assertEqual(self.writes, [])
+
     async def test_slow_sonarr_is_hedged_filter_reuses_results_and_confirmation_checks_new_metadata(self):
         ops, actor = await self.set_up_download()
         sonarr = ops.arr["series"]

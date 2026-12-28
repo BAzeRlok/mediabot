@@ -15,12 +15,12 @@ from aiogram.types import BotCommand, BufferedInputFile, CallbackQuery, InputMed
 from pydantic import ValidationError
 
 from . import metrics, models as m
-from .acquisition import (DOWNLOAD_COMMAND, DOWNLOAD_REPLY, YEAR_REPLY, ReleaseDetail, ReleaseOffer, Request, SearchResult, partial_title, refine, request_from_text,
-                          same_title, season_selection)
+from .acquisition import (DOWNLOAD_COMMAND, DOWNLOAD_REPLY, YEAR_REPLY, ReleaseDetail, ReleaseOffer, Request,
+                          SearchResult, partial_title, refine, request_from_text, same_title, season_selection)
 from .availability import is_availability_question
 from .clients.http import ServiceError
 from .cloud_voice import priority as voice_priority, sources as voice_sources, speech_request, voice_key
-from .dialogue import (CORRECTION, FOLLOW_UP, INSTALL_MEDIA, MOVIE_LOOKUP, RELEASE_QUESTION, SERVICE_REQUEST,
+from .dialogue import (CORRECTION, FOLLOW_UP, INSTALL_MEDIA, MOVIE_LOOKUP, MOVIE_SUBJECT, RELEASE_QUESTION, SERVICE_REQUEST,
                        WINDOWS, WINDOWS_DOWNLOAD, MediaReference, sequel_title)
 from .discovery import (EARLIEST_PREMIERE, PROVIDERS, DiscoveryRequest, PremiereResults, discovery_request,
                         premiere_countries, premiere_day, premiere_keys, premiere_poster, recent_premieres)
@@ -42,6 +42,7 @@ SEARCH = {"movie", "series", "search", "releases", "library-search"}
 POSTER_REPLY = re.compile(r"(?:(?:покажи(?:те)?|пришли(?:те)?|отправь(?:те)?|можно)\s+)?"
                           r"(?:все\s+)?постеры?(?:\s+вариантов)?(?:,?\s+пожалуйста)?")
 MORE_PREMIERES = {"еще", "покажи еще", "искать еще", "найди еще", "следующая страница"}
+RELEASE_REPLY = re.compile(r"(?:(?:найди|поищи|покажи)\s+)?(?:релизы|раздачи|торренты?)")
 PREMIERE_PAGE_SIZE = 4
 PREMIERE_SESSION_SECONDS = 600
 DIRECT = {
@@ -271,6 +272,8 @@ class Telegram:
     async def search(self, msg, actor, target, value):
         if is_availability_question(value):
             return await self.ask_text(msg, actor, value)
+        if target == "search" and DOWNLOAD_COMMAND.match(value.strip()):
+            return await self.process_text(msg, actor, value)
         if request := discovery_request(value, target):
             return await self.show_premieres(msg, actor, request)
         if request := description_search(value, target):
@@ -280,8 +283,7 @@ class Telegram:
             if request:
                 if MOVIE_LOOKUP.match(value) and request.kind == "movie" and not request.root and not request.quality:
                     return await self.lookup_movie(msg, actor, request, value)
-                fallback = None if DOWNLOAD_COMMAND.match(value) else (value, False)
-                return await self.guided(msg, actor, request, fallback=fallback)
+                return await self.guided(msg, actor, request, fallback=(value, False))
             return await self.ask_text(msg, actor, value)
         if target == "releases":
             return await self.query(msg, actor, ("find_releases", {"kind": "indexers", "query": value},
@@ -304,11 +306,60 @@ class Telegram:
         found = exact or [(kind, row) for kind, row in similar if any(
             partial_title(request.title, name) for name in catalog_titles(row))]
         if not found:
-            return await self.ask_text(msg, actor, text, voice=voice, media_kind="movie", dialogue=dialogue)
+            resolved, related = await self.resolve_catalogue_title(msg, request, similar)
+            latest = await self.ops.db.dialogue(actor.key)
+            if not latest or latest.topic != dialogue.topic:
+                return
+            found = resolved or [(kind, row) for kind, row in related if kind == "movie"]
+            if not found:
+                reply = "Не удалось подтвердить фильм в Radarr. Уточните название или год выпуска."
+                await self.ops.db.remember(actor.key, self.ai.redact.text(text), reply, topic=dialogue.topic)
+                shown = await self.display(msg, reply, keys([[back()]]))
+                await self.speak_reply(msg, actor, reply, voice=voice)
+                return shown
+            if not resolved:
+                return await self.movie_choices(msg, actor, [row for _, row in found], "Подтвердите фильм")
+            exact = resolved
         if len(found) == 1:
             return await self.show_catalog_movie(msg, actor, dialogue, found[0][1],
                                                  intro="" if exact else "Близкое совпадение", user_text=text, voice=voice)
         return await self.movie_choices(msg, actor, [row for _, row in found], "Выберите фильм")
+
+    async def resolve_catalogue_title(self, msg, request, nearby):
+        related = []
+        if request.kind != "series" and (sequel := sequel_title(request.title)):
+            base, year = sequel
+            base_year = year or request.year
+            matches, _ = await self.ops.movie_sequels(base, base_year)
+            if matches:
+                return list({movie["tmdbId"]: ("movie", movie) for _, movie in matches}.values())[:4], []
+            base_title = f"{base} ({base_year})" if base_year else base
+            request = replace(request, title=f"продолжение фильма {base_title}", kind="movie", year=None)
+        if request.kind != "series" and (subject := MOVIE_SUBJECT.fullmatch(request.title)):
+            exact, similar = await self.ops.acquisition.lookup(replace(request, title=subject[1], kind="movie"))
+            related = [(kind, row) for kind, row in (*exact, *similar) if any(
+                partial_title(subject[1], name) for name in catalog_titles(row))]
+        if not self.ai.configured:
+            return [], related
+        await self.display(msg, "Уточняю название через нейросеть…")
+        question = m.MediaTitle(query=request.title, year=request.year)
+        titles = await self.ai.corrected_titles(question, request.kind, [series_label(row) for _, row in related or nearby],
+                                               for_search=True)
+        lookups = await asyncio.gather(*(self.ops.acquisition.lookup(replace(request, title=title)) for title in titles),
+                                       return_exceptions=True)
+        anchors = {(kind, row[self.ops.arr[kind].external]) for kind, row in related}
+        found = {}
+        for result in lookups:
+            if isinstance(result, ServiceError):
+                continue
+            if isinstance(result, BaseException):
+                raise result
+            exact, _ = result
+            for kind, row in exact:
+                key = kind, row[self.ops.arr[kind].external]
+                if not anchors or key in anchors:
+                    found[key] = (kind, row)
+        return list(found.values())[:4], related
 
     async def movie_choices(self, msg, actor, movies, title):
         rows = []
@@ -390,6 +441,9 @@ class Telegram:
         return await self.show_cards(msg, actor, results, request, catalogs=catalogs, dialogue=dialogue)
 
     async def show_description_search(self, msg, actor, request, text, *, voice=False):
+        if request.kind == "movie" and len(request.query) <= 180 and MOVIE_SUBJECT.fullmatch(request.query.strip(" .!?")):
+            title, year = title_and_year(request.query)
+            return await self.lookup_movie(msg, actor, Request(title, "movie", year), text, voice=voice)
         if request.kind is None:
             dialogue = await self.ops.db.start_dialogue(actor.key, "media") if " с " in request.query.casefold() else None
             return await self.ask_text(msg, actor, text, voice=voice, dialogue=dialogue)
@@ -615,11 +669,13 @@ class Telegram:
             draft.revision = secrets.token_urlsafe(7)
         return True
 
-    async def guided(self, msg, actor, request, selected=None, *, fallback=None, reuse_releases=False):
+    async def guided(self, msg, actor, request, selected=None, *, fallback=None, resolve_title=False,
+                     reuse_releases=False):
         old = await self.current_search_context(actor)
         library_action = request.missing_seasons or request.monitor_seasons is not None or bool(request.seasons)
         matches = None
-        if fallback and selected is None and request.title and request.season is None and self.ai.configured:
+        if (fallback and not resolve_title and request.kind != "movie" and selected is None and request.title
+                and request.season is None and self.ai.configured):
             focus = await self.ops.db.dialogue(actor.key)
             try:
                 if library_action:
@@ -693,6 +749,12 @@ class Telegram:
                 exact, similar = await self.ops.acquisition.lookup(request)
             if self.guides.get(actor.key) is not draft:
                 return
+            if not exact and not library_action and (resolve_title or request.kind == "movie"):
+                exact, related = await self.resolve_catalogue_title(msg, request, similar)
+                latest = await self.ops.db.dialogue(actor.key)
+                if self.guides.get(actor.key) is not draft or not latest or latest.topic != draft.topic:
+                    return
+                similar = related or similar
             choices = exact or similar
             if not choices:
                 if library_action:
@@ -704,7 +766,8 @@ class Telegram:
                 return await self.choose_version(msg, actor, draft)
             selected = exact[0]
         kind, item = selected
-        request = replace(request, kind=kind, year=item.get("year") or None)
+        request = replace(request, title=item["title"] if kind == "movie" else request.title,
+                          kind=kind, year=item.get("year") or None)
         draft.request, draft.selected = request, selected
         await self.save_search_context(actor, draft)
         if reference := self.ops.media_reference(kind, item):
@@ -1776,10 +1839,12 @@ class Telegram:
             if draft.request.missing_seasons and draft.request.season is None and draft.selected:
                 return await self.guided(msg, actor, replace(draft.request, auto_seasons=True), draft.selected)
             return await self.guided(msg, actor, draft.request, draft.selected)
+        if not draft and reference and reference.kind == "movie" and RELEASE_REPLY.fullmatch(answer):
+            return await self.download_reference(msg, actor, reference)
         if draft:
             if draft.proposal and answer in {"да", "давай", "качаем", "подтверждаю"}:
                 return await self.show_search_result(msg, actor, draft)
-            if answer in {"релизы", "покажи релизы", "подробнее", "подробности релизов", "подробности"}:
+            if RELEASE_REPLY.fullmatch(answer) or answer in {"подробнее", "подробности релизов", "подробности"}:
                 if draft.releases:
                     return await self.show_releases(msg, actor, draft, 0)
                 if draft.batch_results:
@@ -1832,8 +1897,9 @@ class Telegram:
                 if (request.kind, request.year) == (previous.kind, previous.year):
                     if request == previous and draft.proposal and draft.offer_expires > now:
                         return await self.show_search_result(msg, actor, draft)
-                    return await self.guided(msg, actor, request, draft.selected)
-            return await self.guided(msg, actor, request, fallback=None if direct_download else (text, voice))
+                    return await self.guided(msg, actor, request, draft.selected, resolve_title=bool(direct_download))
+            return await self.guided(msg, actor, request, fallback=None if direct_download else (text, voice),
+                                     resolve_title=bool(direct_download))
         return await self.ask_text(msg, actor, text, voice=voice)
 
     async def ask_text(self, msg, actor, text, *, voice=False, media_kind=None, dialogue=None):
