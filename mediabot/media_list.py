@@ -1,5 +1,4 @@
 import asyncio
-import logging
 import re
 import secrets
 import time
@@ -8,22 +7,22 @@ from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 from textwrap import shorten
 
-from aiogram.exceptions import TelegramAPIError
 from pydantic import Field
 
 from . import models as m
-from .acquisition import DOWNLOAD_COMMAND, ROOT_ALIASES, Request, partial_title
+from .acquisition import ALREADY_QUEUED, DOWNLOAD_COMMAND, ROOT_ALIASES, Request, partial_title
 from .availability import nearby_titles
 from .clients.http import ServiceError
 from .dialogue import MediaReference
+from .media_cards import overview
 from .series import catalog_titles, title_and_year, title_key
 from .telegram_ui import button, disk_size, keys
 
 
 SESSION_SECONDS = 1800
 PAGE_SIZE = 12
+REVIEW_PAGE_SIZE = 4
 MAX_TITLE_CHOICES = 4
-log = logging.getLogger(__name__)
 LIST_PROMPT = "Пришлите список одним сообщением, по одному названию на строку. Год можно указать в скобках."
 LIST_HEADER = re.compile(
     r"(?:(?:скачай(?:те)?|загрузи(?:те)?|добавь(?:те)?(?: и скачай(?:те)?)?|найди и скачай)(?: мне)?\s+)?"
@@ -141,6 +140,8 @@ class ListDraft(m.Model):
     heading: str = ""
     proposal: str | None = None
     confirm_until: int = 0
+    confirm_label: str = "Скачать найденное"
+    message_id: int | None = None
 
     def unresolved(self):
         return next(((index, item) for index, item in enumerate(self.entries) if not item.selected and not item.skipped), None)
@@ -158,20 +159,23 @@ class MediaLists:
         if saved := await self.ops.db.media_list(actor.key):
             return ListDraft.model_validate_json(saved)
 
-    async def save(self, actor, draft):
-        draft.revision = secrets.token_urlsafe(7)
+    async def save(self, actor, draft, *, new_revision=True):
+        if new_revision:
+            draft.revision = secrets.token_urlsafe(7)
         await self.ops.db.save_media_list(actor.key, draft.model_dump(mode="json"), int(time.time()) + SESSION_SECONDS)
 
-    async def discard(self, actor, draft):
+    async def discard(self, actor, draft, *, keep_message=None):
         if draft and draft.proposal:
             await self.ops.db.cancel(actor.key, draft.proposal)
         await self.ops.db.clear_media_list(actor.key)
+        if draft and draft.message_id != keep_message:
+            await self.tg.dismiss_card(actor, draft.message_id)
 
     def interrupt(self, actor):
         if pending := self.reads.get(actor.key):
             pending.cancel()
 
-    async def clear(self, actor, *, proposal=None):
+    async def clear(self, actor, *, proposal=None, keep_message=None):
         if proposal is None:
             self.interrupt(actor)
         elif not (draft := await self.load(actor)) or draft.proposal != proposal:
@@ -179,14 +183,23 @@ class MediaLists:
         async with self.locks[actor.key]:
             draft = await self.load(actor)
             if proposal is None or (draft and draft.proposal == proposal):
-                await self.discard(actor, draft)
+                await self.discard(actor, draft, keep_message=keep_message)
 
     async def show_expired(self, msg, actor, token):
-        draft = await self.load(actor)
-        if draft and draft.proposal == token and draft.confirm_until <= time.time():
-            await self.show(msg, draft)
-            return True
+        async with self.locks[actor.key]:
+            draft = await self.load(actor)
+            if draft and draft.proposal == token and draft.confirm_until <= time.time():
+                await self.show(msg, actor, draft)
+                return True
         return False
+
+    async def expire_review(self, actor):
+        async with self.locks[actor.key]:
+            draft = await self.load(actor)
+            if draft and draft.proposal and draft.confirm_until:
+                await self.ops.db.cancel(actor.key, draft.proposal)
+                draft.confirm_until = 0
+                await self.save(actor, draft, new_revision=False)
 
     async def read_many(self, actor, calls):
         pending = asyncio.gather(*calls)
@@ -333,14 +346,23 @@ class MediaLists:
     async def advance(self, msg, actor, draft):
         await self.save(actor, draft)
         if draft.unresolved():
-            return await self.show(msg, draft, with_posters=True)
-        kinds = sorted({item.selected.kind for item in draft.entries if item.selected})
-        if not kinds:
+            return await self.show(msg, actor, draft)
+        targets = defaultdict(set)
+        for item in draft.entries:
+            if item.selected:
+                targets[item.selected.kind].add(item.selected.external_id)
+        if not targets:
             draft.heading = "В списке нет подтверждённых названий."
             draft.review = [f"{index}. {item.query} · пропущено" for index, item in enumerate(draft.entries, 1)]
         else:
             draft.folders = []
             try:
+                kinds = sorted(targets)
+                catalogs = await asyncio.gather(*(self.ops.arr[kind].collection() for kind in kinds))
+                kinds = [kind for kind, catalog in zip(kinds, catalogs, strict=True)
+                         if targets[kind] - {row.get(self.ops.arr[kind].external) for row in catalog}]
+                if not kinds:
+                    return await self.prepare(msg, actor, draft, "")
                 roots = await asyncio.gather(*(self.ops.arr[kind].roots() for kind in kinds))
             except ServiceError as exc:
                 draft.folder_note = str(exc)
@@ -356,70 +378,91 @@ class MediaLists:
                 else:
                     draft.folder_note = f"В {self.ops.arr[kinds[0]].kind} нет доступной корневой папки."
         await self.save(actor, draft)
-        return await self.show(msg, draft)
+        return await self.show(msg, actor, draft)
 
     def choice(self, draft, label, action, index=0):
         return button(label, f"b:{draft.revision}:{action}:{index}")
 
-    async def show_candidate_posters(self, msg, choices):
-        async def load(number, ref):
+    async def card_details(self, refs, *, photos):
+        async def load(ref):
+            if ref is None:
+                return "", None
             try:
                 async with asyncio.timeout(8):
                     media = await self.ops.refresh_media(ref)
-                    poster = await self.tg.search_poster(ref.kind, media) if media else None
+                    if media:
+                        poster = await self.tg.search_poster(ref.kind, media) if photos else None
+                        return overview(media, width=85), poster
             except (ServiceError, TimeoutError):
-                return
-            if poster:
-                poster.caption = self.tg.ai.redact.text(f"{number}. {media_label(ref)}")
-                return poster
+                pass
+            return "", None
+        return await asyncio.gather(*(load(ref) for ref in refs))
 
-        posters = [poster for poster in await asyncio.gather(*(load(number, ref) for number, ref in enumerate(choices, 1)))
-                   if poster]
-        try:
-            if len(posters) == 1:
-                poster = posters[0]
-                await msg.answer_photo(poster.media, caption=poster.caption, disable_notification=True)
-            elif posters:
-                await msg.answer_media_group(posters, disable_notification=True)
-        except TelegramAPIError as exc:
-            log.info("list_poster_delivery_failed type=%s", type(exc).__name__)
+    async def deliver_card(self, msg, actor, draft, text, markup, posters=()):
+        shown = await self.tg.media_card(msg, actor, text, markup, posters)
+        current = getattr(shown, "message_id", None)
+        if type(current) is int and current != draft.message_id:
+            previous = draft.message_id
+            draft.message_id = current
+            await self.save(actor, draft, new_revision=False)
+            if previous != getattr(msg, "message_id", None):
+                await self.tg.dismiss_card(actor, previous)
+        return shown
 
-    async def show(self, msg, draft, page=0, *, with_posters=False):
+    async def show(self, msg, actor, draft, page=0):
         cancel = self.choice(draft, "Отмена", "cancel")
+        photos = msg is not None and hasattr(msg, "edit_media")
+        posters = []
         if pending := draft.unresolved():
             index, item = pending
             resolved = sum(item.selected is not None for item in draft.entries)
-            text = f"Уточните позицию {index + 1} из {len(draft.entries)} · «{item.query}»."
+            title = shorten(item.query, width=115, placeholder="…")
+            text = f"Уточните позицию {index + 1} из {len(draft.entries)} · «{title}»."
             text += f"\nРаспознано позиций · {resolved} из {len(draft.entries)}."
             if item.note:
                 text += "\n" + item.note
             text += "\nВыберите вариант или напишите название точнее, можно с годом." if item.choices else (
                 "\nНапишите название точнее, можно с годом. Кнопка «Пропустить» продолжит поиск по остальному списку.")
             rows = []
-            for number, ref in enumerate(item.choices):
+            details = await self.card_details(item.choices, photos=photos)
+            for number, (ref, (synopsis, poster)) in enumerate(zip(item.choices, details, strict=True)):
                 year = f" ({ref.year})" if ref.year else ""
                 kind = "сериал" if ref.kind == "series" else "фильм"
-                rows.append([self.choice(draft, f"{number + 1}. {ref.title[:45]}{year} · {kind}", "title", number)])
-            shown = await self.tg.display(msg, text, keys(rows + [[self.choice(draft, "Пропустить", "skip"), cancel]]))
-            if with_posters and item.choices and hasattr(msg, "answer_photo"):
-                await self.show_candidate_posters(msg, item.choices)
-            return shown
+                label = f"{number + 1}. {ref.title[:45]}{year} · {kind}"
+                rows.append([self.choice(draft, label, "title", number)])
+                text += f"\n{label}" + (f"\n{synopsis}" if synopsis else "")
+                if poster:
+                    posters.append((number + 1, poster))
+            rows.append([self.choice(draft, "Пропустить", "skip"), cancel])
+            return await self.deliver_card(msg, actor, draft, text, keys(rows), posters)
 
         entries = draft.review or draft.folders
-        start = min(page, max(0, (len(entries) - 1) // PAGE_SIZE)) * PAGE_SIZE
-        page = start // PAGE_SIZE
-        stop = start + PAGE_SIZE
+        page_size = REVIEW_PAGE_SIZE if draft.review else PAGE_SIZE
+        start = min(page, max(0, (len(entries) - 1) // page_size)) * page_size
+        page = start // page_size
+        stop = start + page_size
         nav = ([self.choice(draft, "‹", "page", page - 1)] if start else []) + (
             [self.choice(draft, "›", "page", page + 1)] if stop < len(entries) else [])
         if draft.review:
             rows = [nav]
             if draft.proposal and draft.confirm_until > time.time():
-                rows.append([button("Скачать найденное", "c:" + draft.proposal)])
-            elif draft.folder:
-                rows.append([self.choice(draft, "Обновить подбор", "refresh"),
-                             self.choice(draft, "Другой каталог", "folders")])
+                rows.append([button(draft.confirm_label, "c:" + draft.proposal)])
+            elif any(item.selected for item in draft.entries):
+                refresh = [self.choice(draft, "Обновить подбор", "refresh")]
+                if draft.folder:
+                    refresh.append(self.choice(draft, "Другой каталог", "folders"))
+                rows.append(refresh)
             rows.append([cancel])
-            text = "\n".join([draft.heading, "", *(line[:250] for line in entries[start:stop])])
+            refs = [entry.selected for entry in draft.entries[start:stop]]
+            details = await self.card_details(refs, photos=photos)
+            lines = [draft.heading[:180], f"Позиции {start + 1}–{min(stop, len(entries))} из {len(entries)}", ""]
+            for number, (report, (synopsis, poster)) in enumerate(zip(entries[start:stop], details, strict=True), start + 1):
+                lines.append(shorten(report, width=106, placeholder="…"))
+                if synopsis:
+                    lines.append(synopsis)
+                if poster:
+                    posters.append((number, poster))
+            text = "\n".join(lines)
         else:
             rows = [[self.choice(draft, path, "folder", index)] for index, path in enumerate(entries[start:stop], start)]
             rows.append(nav)
@@ -427,7 +470,7 @@ class MediaLists:
                 rows.append([self.choice(draft, "Обновить папки", "folders")])
             rows.append([cancel])
             text = "Выберите папку импорта для всего списка." if entries else draft.folder_note
-        return await self.tg.display(msg, text, keys(rows))
+        return await self.deliver_card(msg, actor, draft, text, keys(rows), posters)
 
     @staticmethod
     def folder_for_text(draft, answer):
@@ -460,7 +503,7 @@ class MediaLists:
                 await self.prepare(msg, actor, draft, folder)
                 return True
             if not pending or observed.revision != draft.revision:
-                await self.show(msg, draft)
+                await self.show(msg, actor, draft)
                 return True
             index, item = pending
             if answer == "пропустить":
@@ -473,7 +516,7 @@ class MediaLists:
                 elif matches:
                     item.choices = matches
                 else:
-                    await self.tg.display(msg, f"Проверяю уточнение к позиции {index + 1}…")
+                    await self.tg.progress_card(msg, f"Проверяю уточнение к позиции {index + 1}…")
                     result = await self.read_many(actor, [self.resolve_entries(item.query if year else text.strip(),
                                                                                year=year, animated=draft.animated)])
                     if result is None:
@@ -492,12 +535,12 @@ class MediaLists:
             if not draft or index < 0:
                 raise ServiceError("Список", "кнопка устарела. Используйте последнее сообщение со списком")
             if revision != draft.revision:
-                return await self.show(msg, draft, with_posters=True)
+                return await self.show(msg, actor, draft)
             if action == "cancel":
-                await self.discard(actor, draft)
-                return await self.tg.display(msg, "Загрузка списка отменена.")
+                await self.discard(actor, draft, keep_message=getattr(msg, "message_id", None))
+                return await self.tg.media_card(msg, actor, "Загрузка списка отменена.")
             if action == "page":
-                return await self.show(msg, draft, index)
+                return await self.show(msg, actor, draft, index)
             if pending := draft.unresolved():
                 _, item = pending
                 if action == "title" and index < len(item.choices):
@@ -512,7 +555,7 @@ class MediaLists:
                     await self.ops.db.cancel(actor.key, draft.proposal)
                 draft.proposal, draft.review = None, []
                 return await self.advance(msg, actor, draft)
-            if action == "refresh" and draft.review and draft.folder:
+            if action == "refresh" and draft.review and any(item.selected for item in draft.entries):
                 return await self.prepare(msg, actor, draft, draft.folder)
             if not draft.review and action == "folder" and index < len(draft.folders):
                 return await self.prepare(msg, actor, draft, draft.folders[index])
@@ -522,7 +565,8 @@ class MediaLists:
         if draft.proposal:
             await self.ops.db.cancel(actor.key, draft.proposal)
         draft.folder, draft.proposal = path, None
-        await self.tg.display(msg, f"Подбираю раздачи для списка. Папка импорта · {path}")
+        notice = f"Подбираю раздачи для списка. Папка для новых позиций · {path}" if path else "Проверяю позиции в каталогах и очереди."
+        await self.tg.progress_card(msg, notice)
         seen = {}
         reports = {}
         for index, item in enumerate(draft.entries):
@@ -538,10 +582,10 @@ class MediaLists:
 
         async def inputs(kind):
             try:
-                snapshot = await self.ops.acquisition.search_inputs(actor, kind, batch=True)
+                snapshot = await self.ops.acquisition.search_inputs(actor, kind, batch=True, check_queue=True)
             except ServiceError as exc:
                 return exc
-            return replace(snapshot, roots=[row for row in snapshot.roots if str(PurePosixPath(row["path"])) == path])
+            return snapshot
 
         kinds = sorted({kind for kind, _ in seen})
         snapshots = await self.read_many(actor, (inputs(kind) for kind in kinds))
@@ -557,11 +601,18 @@ class MediaLists:
             reports[index] = report
             plans.extend(prepared)
         draft.review = [f"{index + 1}. {reports[index]}" for index in range(len(draft.entries))]
-        lines = [f"Папка импорта · {path}"]
+        lines = [f"Папка для новых позиций · {path}" if path else "Импорт в текущие папки каталога."]
+        downloads = [plan for plan in plans if isinstance(plan, m.AcquisitionPlan)]
+        monitoring = len(plans) - len(downloads)
+        draft.confirm_label = ("Подтвердить список" if downloads and monitoring else
+                               "Включить мониторинг" if monitoring else "Скачать найденное")
         if len(plans) > m.MAX_ACQUISITION_PLANS:
-            lines.append(f"Найдено {len(plans)} раздач. Разделите список на пакеты по {m.MAX_ACQUISITION_PLANS} раздач.")
+            lines.append(f"Найдено {len(plans)} действий. Разделите список на пакеты до {m.MAX_ACQUISITION_PLANS} действий.")
         elif plans:
-            lines.append(f"Готово к загрузке · {len(plans)} раздач · {disk_size(sum(plan.size for plan in plans))}")
+            if downloads:
+                lines.append(f"Готово к загрузке · {len(downloads)} раздач · {disk_size(sum(plan.size for plan in downloads))}")
+            if monitoring:
+                lines.append(f"Действий мониторинга · {monitoring}")
             proposal = await self.ops.propose(actor, "guided_list", {"plans": [plan.model_dump() for plan in plans]},
                                               "Загрузка списка\n" + "\n".join(lines))
             draft.proposal = proposal["подтверждение"]
@@ -570,7 +621,7 @@ class MediaLists:
             lines.append("Подходящих раздач для загрузки нет.")
         draft.heading = "\n".join(lines)
         await self.save(actor, draft)
-        return await self.show(msg, draft)
+        return await self.show(msg, actor, draft)
 
     async def prepare_entry(self, actor, ref, path, inputs):
         label = media_label(ref)
@@ -579,40 +630,51 @@ class MediaLists:
         service = self.ops.arr[ref.kind]
         try:
             async with self.slots:
-                media = next((row for row in inputs.collection if row.get(service.external) == ref.external_id), None)
-                if ref.kind == "movie" and media and media.get("hasFile"):
-                    return f"{label} · уже скачан", []
-                media = media or await self.ops.refresh_media(ref)
+                existing = next((row for row in inputs.collection if row.get(service.external) == ref.external_id), None)
+                media = existing or await self.ops.refresh_media(ref)
         except ServiceError as exc:
             return f"{label} · {exc}", []
         if not media:
             return f"{label} · запись больше не найдена в каталоге", []
+        if not existing and not path:
+            return f"{label} · для добавления требуется папка импорта", []
         if ref.kind == "series":
             seasons = sorted({row["seasonNumber"] for row in media.get("seasons", []) if row["seasonNumber"] > 0})
             if not seasons:
-                return f"{label} · в Sonarr нет данных о сезонах", []
+                seasons = [None]
         else:
             seasons = [None]
 
         async def preview(season):
-            request = Request(ref.title, ref.kind, ref.year, season=season, root=path)
+            request = Request(ref.title, ref.kind, ref.year, season=season, root="" if existing else path,
+                              monitor_download=True)
             try:
                 async with self.slots:
                     result = await self.ops.acquisition.preview(actor, request, ref.kind, media, inputs=inputs)
             except ServiceError as exc:
                 return str(exc), None
             if offer := result.preferred:
-                quality = next((release.quality for release in result.releases if release.offer == offer), "")
+                release = next((release for release in result.releases if release.offer == offer), None)
+                quality = " ".join(filter(None, (release.quality, release.dynamic_range))) if release else ""
                 description = " · ".join(filter(None, ("к загрузке", quality, disk_size(offer.plan.size))))
                 return description, offer.plan.model_copy(update={"media_title": label})
+            if offer := result.monitoring:
+                state = ("уже скачан" if result.can_redownload else "уже в очереди" if result.text.startswith(ALREADY_QUEUED)
+                         else "без подходящей раздачи")
+                return f"{state} · включим мониторинг" if existing else "добавим для мониторинга", (
+                    offer.plan.model_copy(update={"media_title": label}))
+            if result.text == ALREADY_QUEUED:
+                return "уже в очереди", None
             return ("уже скачан" if result.can_redownload else "подходящей раздачи нет"), None
 
         results = await asyncio.gather(*(preview(season) for season in seasons))
         plans = [plan for _, plan in results if plan]
         if ref.kind == "movie":
-            return f"{label} · {results[0][0]}", plans
+            current = f" · {existing['path']}" if existing and path and not PurePosixPath(existing.get("path") or "/").is_relative_to(path) else ""
+            return f"{label} · {results[0][0]}{current}", plans
         notes = defaultdict(list)
         for season, (note, plan) in zip(seasons, results, strict=True):
-            notes["к загрузке" if plan else note].append(str(season))
-        report = "; ".join(f"{note} · сез. {', '.join(numbers)}" for note, numbers in notes.items())
+            notes["к загрузке" if isinstance(plan, m.AcquisitionPlan) else note].append(str(season) if season else "")
+        report = "; ".join(f"{note} · сез. {', '.join(numbers)}" if numbers[0] else note
+                           for note, numbers in notes.items())
         return f"{label} · {shorten(report, width=190, placeholder='…')}", plans

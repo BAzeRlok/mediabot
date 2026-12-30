@@ -9,7 +9,7 @@ from datetime import datetime, time as wall_time, timedelta
 from zoneinfo import ZoneInfo
 
 from . import files, models as m
-from .acquisition import Acquisition, Request, release_metadata
+from .acquisition import Acquisition, Request, jellyfin_format, release_metadata
 from .availability import jellyfin_episodes, jellyfin_title, nearby_titles, same_media
 from .clients.ai import ChatAPI
 from .clients.arr import Arr, records
@@ -388,10 +388,11 @@ class Operations:
         matches = filter_releases(rows, args, prefs, proof_for=release_metadata)
         output = []
         for raw, view in matches[:24]:
-            if actor.admin and actor.telegram and not raw.get("rejected") and raw.get("approved") is not False and raw.get("guid") and raw.get("indexerId"):
+            if (actor.admin and actor.telegram and not raw.get("rejected") and raw.get("approved") is not False
+                    and raw.get("guid") and raw.get("indexerId") and jellyfin_format(raw)):
                 view["выбор"] = self.store(actor, "release", {
                     "source": args.kind, "indexer": raw["indexerId"], "guid": raw["guid"], "target": args.target,
-                    "title": view["название"][:170],
+                    "title": view["название"][:170], "query": args.query,
                 })
             output.append(view)
         return output
@@ -558,7 +559,7 @@ class Operations:
         if operation in ACQUISITION_BATCH_OPERATIONS:
             args = m.AcquisitionBatch.model_validate(args).model_dump()
         elif operation == "guided_download":
-            args = m.AcquisitionPlan.model_validate(args).model_dump()
+            args = (m.MonitoringPlan if args.get("monitor_only") else m.AcquisitionPlan).model_validate(args).model_dump()
         token = await self.db.propose(actor.key, operation, args, title, self.c.confirmation_seconds)
         return {"подтверждение": token, "действие": title, "физическое_удаление": physical}
 
@@ -737,7 +738,8 @@ class Operations:
             if row["operation"] in ACQUISITION_OPERATIONS:
                 result = await self.guided_jobs.submit(token, media_list=row["operation"] == "guided_list")
                 outcome = "accepted"
-                return {"принято": result, "отслеживание": bool(message_id)}
+                downloads = any(not plan.get("monitor_only") for plan in args.get("plans", [args]))
+                return {"принято": result, "отслеживание": bool(message_id and downloads)}
             track = await self.tracking_target(row["operation"], args) if message_id else None
             result = await self.execute(actor, row["operation"], args)
             outcome = "accepted"
@@ -785,11 +787,21 @@ class Operations:
             p = m.Playback.model_validate(args)
             await self.jelly.playback(actor.user, p.session, p.command)
         elif name == "grab_release":
-            if args["source"] == "indexers":
+            source = args["source"]
+            if source == "indexers" and args.get("query"):
+                rows = await self.prowlarr.search(args["query"])
+            elif source in self.arr and args.get("target"):
+                rows = await self.arr[source].releases(args["target"])
+            else:
+                rows = []
+            match = next((row for row in rows if row.get("guid") == args["guid"] and row.get("indexerId") == args["indexer"]
+                          and not row.get("rejected") and row.get("approved") is not False and jellyfin_format(row)), None)
+            if not match:
+                raise ServiceError("Релиз", "формат для Jellyfin не подтверждён или раздача больше не доступна")
+            if source == "indexers":
                 await self.prowlarr.grab(args["indexer"], args["guid"])
             else:
-                await self.arr[args["source"]].write("POST", "release",
-                                                      json={"indexerId": args["indexer"], "guid": args["guid"]})
+                await self.arr[source].write("POST", "release", json={"indexerId": args["indexer"], "guid": args["guid"]})
         elif name == "upload":
             payload, category, hosts = self.resolve(actor, "upload", args["token"])
             if category not in await self.upload_categories(actor):

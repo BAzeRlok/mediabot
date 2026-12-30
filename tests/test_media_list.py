@@ -13,6 +13,7 @@ from mediabot.media_list import MediaListInput, MediaLists, media_request, parse
 from mediabot.telegram import Telegram
 
 from test_core import Harness
+from test_mediabot import poster_bytes
 
 
 class ListInputTests(TestCase):
@@ -49,6 +50,7 @@ class MediaListTests(Harness):
         ops = await self.ops(settings=config)
         tg = Telegram(ops, Assistant(ops))
         tg.display = AsyncMock()
+        tg.media_card = AsyncMock(wraps=tg.media_card)
         tg.initial = AsyncMock(return_value=SimpleNamespace(message_id=55))
         self.addAsyncCleanup(tg.bot.session.close)
         self.tg, self.actor, self.ops = tg, ops.actor(1), ops
@@ -57,6 +59,7 @@ class MediaListTests(Harness):
         self.movie_root = {"id": 7, "path": "/Mult", "freeSpace": 100 * 10**9}
         self.series_root = {"id": 17, "path": "/Mult", "freeSpace": 100 * 10**9}
         self.writes = []
+        self.monitoring_writes = []
         self.configure_arr(ops.arr["movie"], movies, self.movie_root, {"id": 8, "path": "/Movies"})
         self.configure_arr(ops.arr["series"], series, self.series_root, {"id": 18, "path": "/TV"})
 
@@ -81,7 +84,11 @@ class MediaListTests(Harness):
         async def add(external_id, profile_id, root_id, **params):
             item = next(item for item in entries if item[arr.external] == external_id)
             folder = next(row["path"] for row in (root, extra_root) if root_id == row["id"])
-            added = item | {"id": external_id + 100, "path": f"{folder}/{item['title']}", "qualityProfileId": profile_id}
+            added = item | {"id": external_id + 100, "path": f"{folder}/{item['title']}", "qualityProfileId": profile_id,
+                            "monitored": params["monitored"]}
+            if arr.kind == "Sonarr":
+                added["seasons"] = [row | {"monitored": params["monitored"] and row["seasonNumber"] == params["season"]}
+                                    for row in item["seasons"]]
             collection.append(added)
             self.writes.append((arr.kind, external_id, root_id))
             return added
@@ -97,12 +104,23 @@ class MediaListTests(Harness):
             return [self.make_release(term, guid) | {"approved": True}]
 
         arr.lookup = AsyncMock(side_effect=lookup)
+        async def monitor(item_id, *, monitored, season, all_seasons):
+            item = next(row for row in collection if row["id"] == item_id)
+            item["monitored"] = monitored
+            for row in item.get("seasons", []):
+                if row["seasonNumber"] == season or all_seasons and row["seasonNumber"] > 0:
+                    row["monitored"] = monitored
+            self.monitoring_writes.append((arr.kind, item_id, season))
+            return item
+
         arr.add = AsyncMock(side_effect=add)
+        arr.update_item = AsyncMock(side_effect=monitor)
         arr.roots = AsyncMock(return_value=[root, extra_root])
         arr.collection = AsyncMock(side_effect=lambda: list(collection))
         arr.profiles = AsyncMock(return_value=[{"id": 7, "name": "Any"}])
         arr.acquisition_releases = AsyncMock(side_effect=releases)
         arr.write = AsyncMock()
+        arr.queue = AsyncMock(return_value={"records": []})
         arr.get = AsyncMock(side_effect=lambda route, **_: [{"name": "Tracker", "enableInteractiveSearch": True,
                                                             "protocol": "torrent"}] if route == "indexer" else {})
 
@@ -112,7 +130,7 @@ class MediaListTests(Harness):
                 "size": 10**9, "seeders": 10, "protocol": "torrent"}
 
     def buttons(self):
-        markup = self.tg.display.await_args.args[2]
+        markup = self.tg.media_card.await_args.args[3]
         return {item.text: item.callback_data for row in markup.inline_keyboard for item in row}
 
     async def press(self, label):
@@ -127,9 +145,10 @@ class MediaListTests(Harness):
                   {"title": "Поющие облака", "year": 2001, "tmdbId": 44, "id": 144,
                    "hasFile": True, "path": "/Movies/Поющие облака"}]
         await self.create_bot(movies)
+        self.msg.edit_media = AsyncMock(return_value=self.msg)
         self.msg.answer_photo = AsyncMock()
         self.msg.answer_media_group = AsyncMock()
-        self.ops.arr["movie"].poster = AsyncMock(return_value=b"poster")
+        self.ops.arr["movie"].poster = AsyncMock(return_value=poster_bytes())
         self.tg.initial.return_value = self.msg
 
         async def correct(messages, **_):
@@ -140,28 +159,36 @@ class MediaListTests(Harness):
         self.tg.ai.complete.side_effect = correct
         await self.tg.command(SimpleNamespace(text="/batch\nЛес и море\nСад на крышэ\nНе помню название\n"
                                                    "Сад на крыше (2022)\nПоющие облака"), self.actor)
-        self.assertIn("Уточните позицию 1 из 5", self.tg.display.await_args.args[1])
-        photos = self.msg.answer_media_group.await_args.args[0]
-        self.assertEqual([photo.caption for photo in photos], ["1. Лес и море (2014)", "2. Лес и море (2024)"])
+        card = self.msg.edit_media.await_args.args[0]
+        self.assertIn("Уточните позицию 1 из 5", card.caption)
+        self.assertIn("1. Лес и море (2014)", card.caption)
+        self.assertIn("2. Лес и море (2024)", card.caption)
+        self.assertEqual(card.media.filename, "posters.jpg")
+        self.msg.answer_media_group.assert_not_awaited()
         self.assertEqual(self.tg.ai.complete.await_count, 2)
         self.assertEqual(self.writes, [])
         self.ops.prowlarr.search.assert_not_awaited()
 
         self.tg.media_lists = MediaLists(self.tg)
         await self.tg.process_text(self.msg, self.actor, "Лес и море\n2024 г.")
-        self.assertIn("Уточните позицию 2 из 5", self.tg.display.await_args.args[1])
-        self.assertIn("Нейросеть предложила варианты", self.tg.display.await_args.args[1])
-        self.assertEqual(self.msg.answer_photo.await_args.kwargs["caption"], "1. Сад на крыше (2022)")
+        card = self.msg.edit_media.await_args.args[0]
+        self.assertIn("Уточните позицию 2 из 5", card.caption)
+        self.assertIn("Нейросеть предложила варианты", card.caption)
+        self.assertIn("1. Сад на крыше (2022)", card.caption)
+        self.assertNotIn("Лес и море", card.caption)
+        self.msg.answer_photo.assert_not_awaited()
         await self.press("1. Сад на крыше (2022) · фильм")
         self.assertIn("Уточните позицию 3 из 5", self.tg.display.await_args.args[1])
         await self.press("Пропустить")
         self.assertIn("для всего списка", self.tg.display.await_args.args[1])
         self.assertEqual(set(self.buttons()), {"/Movies", "/Mult", "Отмена"})
         await self.press("/Mult")
-        review = self.tg.display.await_args.args[1]
+        review = self.msg.edit_media.await_args.args[0].caption
         for line in ("Лес и море (2024)", "Сад на крыше (2022)", "Не помню название · пропущено",
-                     "повтор позиции 2", "Поющие облака (2001) · уже скачан", "Папка импорта · /Mult"):
+                     "повтор позиции 2", "Папка для новых позиций · /Mult"):
             self.assertIn(line, review)
+        await self.press("›")
+        self.assertIn("Поющие облака (2001) · уже скачан", self.msg.edit_media.await_args.args[0].caption)
         self.assertEqual(self.writes, [])
         await self.tg.process_text(self.msg, self.actor, "да")
         self.ops.prowlarr.grab.assert_not_awaited()
@@ -180,6 +207,57 @@ class MediaListTests(Harness):
         with self.assertRaisesRegex(ServiceError, "уже использовано"):
             await self.tg.handle_callback(self.msg, self.actor, confirmation)
         self.assertEqual(len(self.writes), 2)
+
+    async def test_list_monitors_missing_titles_and_does_not_duplicate_a_queued_movie(self):
+        movies = [{"title": "Лес и море", "year": 2014, "tmdbId": 11, "id": 1011,
+                   "path": "/Movies/Лес и море", "qualityProfileId": 7, "monitored": False},
+                  {"title": "Сад на крыше", "year": 2022, "tmdbId": 22},
+                  {"title": "Поющие облака", "year": 2001, "tmdbId": 44, "id": 1044,
+                   "path": "/Mult/Поющие облака", "qualityProfileId": 7, "monitored": False}]
+        await self.create_bot(movies)
+        radarr = self.ops.arr["movie"]
+        radarr.queue.return_value = {"records": [{"movieId": 1044, "title": "Поющие облака"}]}
+        prowlarr = self.ops.prowlarr.search.side_effect
+        self.ops.prowlarr.search.side_effect = lambda term, **kw: [] if "Сад на крыше" in term else prowlarr(term, **kw)
+        await self.tg.process_text(self.msg, self.actor, "Лес и море\nСад на крыше\nПоющие облака")
+        await self.press("/Mult")
+        review = self.tg.media_card.await_args.args[2]
+        self.assertIn("добавим для мониторинга", review)
+        self.assertIn("уже в очереди · включим мониторинг", review)
+        self.assertIn("/Movies/Лес и море", review)
+        radarr.add.assert_not_awaited()
+        radarr.update_item.assert_not_awaited()
+        radarr.write.assert_not_awaited()
+        token = await self.press("Подтвердить список")
+        self.assertEqual(self.writes, [("Radarr", 22, 7)])
+        self.assertTrue(radarr.add.await_args.kwargs["monitored"])
+        self.assertEqual(self.monitoring_writes, [("Radarr", 1011, None), ("Radarr", 1044, None)])
+        radarr.write.assert_awaited_once()
+        self.assertEqual([step["state"] for step in await self.db.acquisition_steps(token[2:])],
+                         ["submitted", "monitoring", "monitoring"])
+
+    async def test_unavailable_sonarr_seasons_resume_monitoring_after_an_interrupted_add(self):
+        series = {"title": "Маяк у реки", "year": 2023, "tvdbId": 42,
+                  "seasons": [{"seasonNumber": 1}, {"seasonNumber": 2}]}
+        await self.create_bot([], [series])
+        sonarr = self.ops.arr["series"]
+        self.ops.prowlarr.search.side_effect = None
+        self.ops.prowlarr.search.return_value = []
+        await self.tg.route(self.msg, self.actor, "batch", "Мультсериал Маяк у реки")
+        await self.press("/TV")
+        token = self.buttons()["Включить мониторинг"][2:]
+        sonarr.add.assert_not_awaited()
+        await self.db.confirm(self.actor.key, token, 0)
+        steps = await self.db.acquisition_steps(token)
+        await self.db.update_acquisition_step(steps[0], "sending", started=int(time.time()))
+        await sonarr.add(42, 7, 18, monitored=True, season=1)
+
+        await self.ops.guided_jobs.poll(AsyncMock(), self.tg.ai.redact)
+        self.assertEqual(self.writes, [("Sonarr", 42, 18)])
+        self.assertEqual(self.monitoring_writes, [("Sonarr", 142, 2)])
+        self.assertEqual([step["state"] for step in await self.db.acquisition_steps(token)], ["monitoring", "monitoring"])
+        sonarr.write.assert_not_awaited()
+        self.ops.prowlarr.grab.assert_not_awaited()
 
     async def test_close_catalog_option_stays_selectable_when_ai_and_poster_are_unavailable(self):
         movie = {"title": "Снеговик-почтовик", "year": 1955, "tmdbId": 11}

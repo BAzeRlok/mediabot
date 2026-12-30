@@ -26,6 +26,7 @@ from .dialogue import (CORRECTION, FOLLOW_UP, INSTALL_MEDIA, MOVIE_LOOKUP, MOVIE
 from .discovery import (EARLIEST_PREMIERE, PROVIDERS, DiscoveryRequest, PremiereResults, discovery_request,
                         premiere_countries, premiere_day, premiere_keys, premiere_poster, recent_premieres)
 from .media_list import LIST_PROMPT, MediaLists, parse_media_list
+from .media_cards import overview, poster_grid, with_overview
 from .notifications import CATEGORIES, LABELS
 from .security import RateLimit, magnet_link, torrent_file
 from .semantic_search import description_search
@@ -114,6 +115,7 @@ class SearchDraft:
     topic: str = ""
     revision: str = field(default_factory=lambda: secrets.token_urlsafe(7))
     reuse_releases: bool = False
+    monitor_only: bool = False
 
 
 @dataclass
@@ -197,6 +199,48 @@ class Telegram:
     async def initial(self, message, text="Проверяю…"):
         with metrics.stage("telegram_acknowledge", "Telegram"):
             return await message.answer(text, link_preview_options=NO_PREVIEW)
+
+    async def dismiss_card(self, actor, message_id):
+        if message_id:
+            try:
+                await self.bot.delete_message(chat_id=actor.user, message_id=message_id, request_timeout=5)
+            except TelegramAPIError as exc:
+                log.info("media_card_cleanup_failed type=%s", type(exc).__name__)
+
+    async def progress_card(self, msg, text):
+        if not getattr(msg, "photo", None):
+            return await self.display(msg, text)
+        try:
+            return await msg.edit_caption(caption=self.ai.redact.text(text)[:1000], reply_markup=None)
+        except TelegramAPIError as exc:
+            log.info("media_card_progress_failed type=%s", type(exc).__name__)
+
+    async def media_card(self, msg, actor, text, markup=None, posters=()):
+        if msg is not None and posters:
+            caption = self.ai.redact.text(text)[:1000]
+            if len(posters) == 1 and posters[0][0] is None:
+                photo = posters[0][1].model_copy(update={"caption": caption})
+            else:
+                grid = await asyncio.to_thread(poster_grid, [(number, photo.media.data) for number, photo in posters])
+                photo = InputMediaPhoto(media=BufferedInputFile(grid, "posters.jpg"), caption=caption) if grid else None
+            if photo:
+                try:
+                    return await msg.edit_media(photo, reply_markup=markup)
+                except TelegramBadRequest as exc:
+                    if "message is not modified" in str(exc).casefold():
+                        return msg
+                except TelegramAPIError as exc:
+                    log.info("media_card_edit_failed type=%s", type(exc).__name__)
+                try:
+                    shown = await msg.answer_photo(photo.media, caption=caption, reply_markup=markup, disable_notification=True)
+                    await self.dismiss_card(actor, msg.message_id)
+                    return shown
+                except TelegramAPIError as exc:
+                    log.info("media_card_delivery_failed type=%s", type(exc).__name__)
+        shown = await self.display(msg, text, markup)
+        if getattr(msg, "photo", None) and getattr(shown, "message_id", None) != msg.message_id:
+            await self.dismiss_card(actor, msg.message_id)
+        return shown
 
     def option(self, actor, label_, action, value):
         guided = action.startswith("guided-")
@@ -383,11 +427,17 @@ class Telegram:
         return list(found.values())[:4], related
 
     async def movie_choices(self, msg, actor, movies, title):
-        rows = []
-        for movie in movies:
-            if reference := self.ops.media_reference("movie", movie):
-                rows.append([self.option(actor, series_label(movie)[:60], "catalog-movie", reference)])
-        return await self.display(msg, title, keys(rows + [[back()]]))
+        choices = [(movie, reference) for movie in movies if (reference := self.ops.media_reference("movie", movie))]
+        rows = [[self.option(actor, series_label(movie)[:60], "catalog-movie", reference)]
+                for movie, reference in choices]
+        pictures = []
+        if msg is not None and hasattr(msg, "edit_media"):
+            posters = await asyncio.gather(*(self.search_poster("movie", movie) for movie, _ in choices))
+            pictures = [(number, poster) for number, poster in enumerate(posters, 1) if poster]
+        if pictures:
+            lines = [f"{number}. {series_label(movie)}" for number, (movie, _) in enumerate(choices, 1)]
+            title = "\n".join([title, *lines])
+        return await self.media_card(msg, actor, title, keys(rows + [[back()]]), pictures)
 
     def movie_monitor_button(self, actor, movie):
         enabled = bool(movie.get("monitored"))
@@ -425,7 +475,8 @@ class Telegram:
                 label, action = ("Скачать заново", "catalog-redownload") if movie.get("hasFile") else (
                     "Найти релизы", "catalog-releases")
                 rows.insert(0, [self.option(actor, label, action, reference)])
-        shown = await self.display(msg, text, keys(rows))
+        poster = await self.search_poster("movie", movie) if msg is not None and hasattr(msg, "edit_media") else None
+        shown = await self.media_card(msg, actor, with_overview(text, movie), keys(rows), [(None, poster)] if poster else ())
         await self.speak_reply(msg, actor, text, voice=voice)
         return shown
 
@@ -651,6 +702,8 @@ class Telegram:
             "batch_choices": {n: self.pack_release(row) for n, row in draft.batch_choices.items()},
             "choices": draft.choices,
             "can_redownload": draft.can_redownload,
+            "monitor_only": draft.monitor_only,
+            "version_messages": sorted(draft.version_cards.message_ids),
             "topic": draft.topic,
             "revision": draft.revision,
         })
@@ -678,6 +731,8 @@ class Telegram:
         draft.batch_choices = {int(n): self.restore_release(row) for n, row in saved.get("batch_choices", {}).items()}
         draft.choices = tuple(tuple(row) for row in saved.get("choices", ()))
         draft.can_redownload = bool(saved.get("can_redownload"))
+        draft.monitor_only = bool(saved.get("monitor_only"))
+        draft.version_cards.message_ids.update(saved.get("version_messages", ()))
         if draft.proposal:
             expires = await self.ops.db.pending_confirmation(actor.key, draft.proposal)
             if expires is not None:
@@ -760,6 +815,8 @@ class Telegram:
             focus = await self.ops.db.dialogue(actor.key)
             if focus and focus.media and (focus.media.kind, focus.media.external_id) == (reference.kind, reference.external_id):
                 draft.topic = focus.topic
+        if old and draft.version_cards is not old.version_cards:
+            await self.clear_version_cards(actor, old, keep=getattr(msg, "message_id", None))
         self.guides[actor.key] = draft
         await self.activate_guide(actor, draft)
         if old and old.proposal:
@@ -820,9 +877,6 @@ class Telegram:
             await self.ops.db.set_dialogue_media(actor.key, draft.topic, reference)
         if kind == "series":
             await self.ops.db.remember_series(actor.key, item)
-        if getattr(msg, "photo", None):
-            msg = await self.initial(msg)
-            return await self.safe(msg, actor, self.finish_guided(msg, actor, draft, intro=intro, user_text=user_text))
         return await self.finish_guided(msg, actor, draft, intro=intro, user_text=user_text)
 
     async def finish_guided(self, msg, actor, draft, *, intro="", user_text=""):
@@ -857,7 +911,10 @@ class Telegram:
             return await self.show_missing_seasons(msg, actor, draft, item)
         if kind == "series":
             seasons = sorted({s["seasonNumber"] for s in item.get("seasons") or [] if s["seasonNumber"] > 0})
-            if request.season is None and len(seasons) == 1:
+            if request.season is None and not seasons:
+                request = replace(request, monitor_download=True)
+                draft.request = request
+            elif request.season is None and len(seasons) == 1:
                 request = replace(request, season=seasons[0])
                 draft.request = request
                 await self.save_search_context(actor, draft)
@@ -869,13 +926,14 @@ class Telegram:
                 return await self.show_selected(msg, actor, draft,
                                                 f"{item['title']} · напишите номер или перечислите сезоны.{known}",
                                                 keys(rows) if rows else None)
-        await self.display(msg, f"Ищу раздачу для «{item['title']}»…")
+        await self.progress_card(msg, f"Ищу раздачу для «{item['title']}»…")
         result = await self.ops.acquisition.propose(actor, request, kind, item, reuse_releases=draft.reuse_releases)
         if self.guides.get(actor.key) is not draft:
             if result.proposal:
                 await self.ops.db.cancel(actor.key, result.proposal)
             return
         draft.proposal = result.proposal
+        draft.monitor_only = result.preferred is None and result.monitoring is not None
         draft.offer = result.text
         draft.releases = result.releases
         draft.can_redownload = result.can_redownload
@@ -884,7 +942,7 @@ class Telegram:
         if user_text:
             await self.ops.db.remember(actor.key, self.ai.redact.text(user_text), self.ai.redact.text(result.text),
                                        topic=draft.topic)
-        return await self.show_search_result(msg, actor, draft, with_poster=not intro, intro=intro)
+        return await self.show_search_result(msg, actor, draft, intro=intro)
 
     async def show_missing_seasons(self, msg, actor, draft, series, *, notice=""):
         stats = await self.ops.series_file_counts(series)
@@ -932,7 +990,7 @@ class Telegram:
         seasons = draft.request.seasons or draft.missing_seasons
         scope = "сезонов " + ", ".join(map(str, seasons)) if draft.request.seasons else "недостающих сезонов"
         try:
-            await self.display(msg, f"Ищу раздачи {scope} «{series_label(series)}»…")
+            await self.progress_card(msg, f"Ищу раздачи {scope} «{series_label(series)}»…")
             if draft.reuse_releases:
                 results = await self.ops.acquisition.preview_seasons(actor, draft.request, series, seasons, reuse_releases=True)
             else:
@@ -986,7 +1044,7 @@ class Telegram:
             await self.ops.db.cancel(actor.key, previous)
         if self.guides.get(actor.key) is not draft or draft.proposal != previous:
             return
-        draft.proposal, draft.offer = None, "\n".join(lines)
+        draft.proposal, draft.offer, draft.monitor_only = None, "\n".join(lines), False
         if plans:
             proposal = await self.ops.propose(actor, "guided_batch", {"plans": [plan.model_dump() for plan in plans]},
                                               draft.offer)
@@ -1033,63 +1091,57 @@ class Telegram:
         return True
 
     async def show_selected(self, msg, actor, draft, text, markup=None):
-        shown = await self.show_search_poster(msg, actor, draft, text=text, markup=markup)
-        if not shown and self.guides.get(actor.key) is draft:
-            await self.display(msg, text, markup)
+        if not draft.selected:
+            return await self.media_card(msg, actor, text, markup)
+        kind, item = draft.selected
+        title = series_label(item)
+        if title not in text:
+            text = f"«{title}»\n{text}"
+        poster = await self.search_poster(kind, item) if msg is not None and hasattr(msg, "edit_media") else None
+        if self.guides.get(actor.key) is draft:
+            return await self.media_card(msg, actor, with_overview(text, item), markup, [(None, poster)] if poster else ())
 
     async def choose_version(self, msg, actor, draft, *, requested=False):
-        posters = await asyncio.gather(*(self.search_poster(*choice) for choice in draft.choices))
+        posters = await asyncio.gather(*(self.search_poster(*choice) for choice in draft.choices)) if msg is not None else ()
         async with draft.version_cards.lock:
             if self.guides.get(actor.key) is not draft:
                 return
-            if not any(posters):
-                rows = [[self.option(actor, f"{series_label(item)} · {'сериал' if kind == 'series' else 'фильм'}",
-                                     "guided-choice", (draft, (kind, item)))] for kind, item in draft.choices]
-                note = "\nПостеры пока недоступны." if requested else ""
-                text = f"«{draft.request.title}» · выберите версию или напишите год выпуска.{note}"
-                draft.version_cards.remember(await self.display(msg, text, keys(rows)))
-                return
-            for index, (choice, poster) in enumerate(zip(draft.choices, posters, strict=True)):
-                if self.guides.get(actor.key) is not draft:
-                    return
-                kind, item = choice
-                caption = f"{series_label(item)} · {'сериал' if kind == 'series' else 'фильм'}"
-                caption = self.ai.redact.text(caption)[:1000]
-                markup = keys([[self.option(actor, "Выбрать", "guided-choice", (draft, choice))]])
-                if poster:
-                    try:
-                        if index == 0:
-                            card = await msg.edit_media(poster.model_copy(update={"caption": caption}), reply_markup=markup)
-                        else:
-                            card = await msg.answer_photo(poster.media, caption=caption, reply_markup=markup)
-                        draft.version_cards.remember(card)
-                        draft.poster_ids.add(self.poster_identity(*choice))
-                        continue
-                    except TelegramAPIError as exc:
-                        log.info("version_poster_delivery_failed type=%s", type(exc).__name__)
-                if index == 0:
-                    card = await self.display(msg, caption, markup)
-                else:
-                    card = await msg.answer(caption, reply_markup=markup, link_preview_options=NO_PREVIEW)
-                draft.version_cards.remember(card)
+            lines = [f"«{draft.request.title}» · выберите версию или напишите год выпуска."]
+            rows = []
+            for number, (kind, item) in enumerate(draft.choices, 1):
+                label_ = f"{number}. {series_label(item)} · {'сериал' if kind == 'series' else 'фильм'}"
+                rows.append([self.option(actor, label_, "guided-choice", (draft, (kind, item)))])
+                lines.append(label_[:95])
+                if synopsis := overview(item, width=115):
+                    lines.append(synopsis)
+            pictures = [(number, poster) for number, poster in enumerate(posters, 1) if poster]
+            if requested and not pictures:
+                lines.append("Постеры пока недоступны.")
+            card = await self.media_card(msg, actor, "\n".join(lines), keys(rows), pictures)
+            draft.version_cards.remember(card)
+            if isinstance(current := getattr(card, "message_id", None), int):
+                await self.remove_version_cards(actor, draft.version_cards, keep=current)
+            await self.save_search_context(actor, draft)
 
     async def clear_version_cards(self, actor, draft, *, keep):
         cards = draft.version_cards
         async with cards.lock:
             if self.guides.get(actor.key) is not draft:
                 return
-            cards.message_ids.discard(keep)
-            message_ids = sorted(cards.message_ids)
-            for start in range(0, len(message_ids), 100):
-                batch = message_ids[start:start + 100]
-                try:
-                    await self.bot.delete_messages(chat_id=actor.user, message_ids=batch, request_timeout=5)
-                except TelegramAPIError as exc:
-                    log.info("version_card_cleanup_failed type=%s", type(exc).__name__)
-                else:
-                    cards.message_ids.difference_update(batch)
+            await self.remove_version_cards(actor, cards, keep=keep)
 
-    async def show_search_result(self, msg, actor, draft, *, with_poster=False, intro=""):
+    async def remove_version_cards(self, actor, cards, *, keep):
+        message_ids = sorted(cards.message_ids - {keep})
+        for start in range(0, len(message_ids), 100):
+            batch = message_ids[start:start + 100]
+            try:
+                await self.bot.delete_messages(chat_id=actor.user, message_ids=batch, request_timeout=5)
+            except TelegramAPIError as exc:
+                log.info("version_card_cleanup_failed type=%s", type(exc).__name__)
+            else:
+                cards.message_ids.difference_update(batch)
+
+    async def show_search_result(self, msg, actor, draft, *, intro=""):
         metrics.route("guide_result", default=True)
         rows = []
         if draft.proposal:
@@ -1101,7 +1153,8 @@ class Telegram:
                 if selected_offer:
                     return await self.choose_release(msg, actor, draft, selected_offer)
                 return await self.guided(msg, actor, draft.request, draft.selected)
-            label_ = "Подтвердить" if draft.request.monitor_seasons is not None else "Скачать"
+            label_ = "Включить мониторинг" if draft.monitor_only else (
+                "Подтвердить" if draft.request.monitor_seasons is not None else "Скачать")
             rows.append([button(label_, "c:" + draft.proposal), button("Отмена", "x:" + draft.proposal)])
         if draft.request.redownload and draft.request.kind == "movie" and not draft.proposal and not (
                 draft.request.quality or draft.request.preferred_quality):
@@ -1117,17 +1170,17 @@ class Telegram:
             rows.extend([buttons[i:i + 2] for i in range(0, len(buttons), 2)])
         if draft.can_redownload:
             rows.append([self.option(actor, "Скачать заново", "guided-redownload", (draft, None))])
-        if actor.admin and draft.selected and draft.selected[0] == "movie" and draft.selected[1].get("id"):
+        if actor.admin and draft.selected and draft.selected[0] == "movie" and draft.selected[1].get("id") and not draft.monitor_only:
             rows.append([self.movie_monitor_button(actor, draft.selected[1])])
         markup = keys(rows) if rows else None
         text = f"{intro}\n\n{draft.offer}" if intro else draft.offer
-        if with_poster:
+        if draft.selected:
             return await self.show_selected(msg, actor, draft, text, markup)
         return await self.display(msg, text, markup)
 
     async def show_releases(self, msg, actor, draft, page, *, season=None):
         metrics.route("guide_releases", default=True)
-        page_size = 4
+        page_size = 2
         start = page * page_size
         catalog = draft.batch_results[season].releases if season is not None else draft.releases
         releases = catalog[start:start + page_size]
@@ -1152,7 +1205,7 @@ class Telegram:
             buttons = [self.option(actor, f"{verb}{n}", action, (draft, release.offer))
                        for n, release in enumerate(releases, start + 1) if release.offer]
         rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
-        return await self.display(msg, title + "\n\n" + body, keys(rows + [
+        return await self.show_selected(msg, actor, draft, title + "\n\n" + body, keys(rows + [
             nav, [self.option(actor, "‹ Назад к результату", "guided-result", (draft, None))],
         ]))
 
@@ -1170,6 +1223,7 @@ class Telegram:
             await self.ops.db.cancel(actor.key, proposal)
             return
         draft.proposal, draft.offer = proposal, offer.text
+        draft.monitor_only = False
         draft.offer_expires = time.monotonic() + self.ops.c.confirmation_seconds
         if previous:
             await self.ops.db.cancel(actor.key, previous)
@@ -1326,8 +1380,6 @@ class Telegram:
                 await self.save_search_context(actor, draft)
             if action == "guided-choice":
                 return await self.guided(msg, actor, draft.request, selected)
-            if getattr(msg, "photo", None):
-                msg = await self.initial(msg)
             if action == "guided-result":
                 return await self.show_search_result(msg, actor, draft)
             if action == "guided-releases":
@@ -1665,8 +1717,9 @@ class Telegram:
 
     async def save_preferences(self, actor, values):
         prefs = await self.ops.db.update_preferences(actor.key, values)
-        if values.keys() & {"preferred_voiceovers", "audio_preference", "preferred", "min_seeds", "max_movie_gib",
+        if values.keys() & {"preferred_voiceovers", "audio_preference", "preferred", "quality_priority", "min_seeds", "max_movie_gib",
                             "max_episode_gib", "preferred_groups", "avoid_groups"}:
+            await self.media_lists.expire_review(actor)
             draft = await self.current_search_context(actor)
             if draft and draft.request.monitor_seasons is None:
                 if draft.proposal:
@@ -1744,7 +1797,7 @@ class Telegram:
             if draft and draft.proposal == value:
                 await self.clear_search_context(actor)
             await self.ops.db.cancel(actor.key, value)
-            return await self.display(msg, "Подтверждение отменено.", keys([[back()]]))
+            return await self.media_card(msg, actor, "Подтверждение отменено.", keys([[back()]]))
         if action in {"c", "y"}:
             draft = await self.current_search_context(actor)
             guided = draft and draft.proposal == value
@@ -1755,10 +1808,12 @@ class Telegram:
             if not guided and await self.media_lists.show_expired(msg, actor, value):
                 return
             if getattr(msg, "photo", None):
-                msg = await self.initial(msg)
+                photo_message = msg
+                msg = await self.initial(photo_message)
+                await self.dismiss_card(actor, photo_message.message_id)
             await self.display(msg, "Проверяю подтверждение и отправляю запрос…")
             result = await self.ops.approve(actor, value, second=action == "y", message_id=msg.message_id)
-            await self.media_lists.clear(actor, proposal=value)
+            await self.media_lists.clear(actor, proposal=value, keep_message=msg.message_id)
             if "повторить" in result:
                 return await self.confirmation(msg, result)
             if guided and self.guides.get(actor.key) is draft:

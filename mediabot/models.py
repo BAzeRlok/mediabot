@@ -103,7 +103,7 @@ class ReleaseClarification(Model):
     no_hdr: bool | None = None
 
 
-class AcquisitionPlan(Model):
+class AcquisitionTarget(Model):
     kind: Kind
     external_id: Positive
     root_id: Positive
@@ -111,6 +111,14 @@ class AcquisitionPlan(Model):
     profile_id: Positive
     season: Small | None
     item_id: Positive | None
+    media_title: Query | None = None
+
+
+class MonitoringPlan(AcquisitionTarget):
+    monitor_only: Literal[True]
+
+
+class AcquisitionPlan(AcquisitionTarget):
     release_guid: Annotated[str, Field(min_length=1, max_length=2048)]
     indexer: Short
     release_title: Annotated[str, Field(min_length=1, max_length=1024)]
@@ -126,14 +134,16 @@ class AcquisitionPlan(Model):
     import_category: Annotated[str, Field(min_length=1, max_length=220)] | None = None
     info_hash: Hash | None = None
     queue_title: Annotated[str, Field(min_length=1, max_length=1024)] | None = None
-    media_title: Query | None = None
+    monitor: bool = False
+    arr_first: bool = False
 
 
 MAX_ACQUISITION_PLANS = 100
+AcquisitionStep = AcquisitionPlan | MonitoringPlan
 
 
 class AcquisitionBatch(Model):
-    plans: list[AcquisitionPlan] = Field(min_length=1, max_length=MAX_ACQUISITION_PLANS)
+    plans: list[AcquisitionStep] = Field(min_length=1, max_length=MAX_ACQUISITION_PLANS)
 
 
 class MediaAction(Model):
@@ -173,6 +183,7 @@ class Scan(Model):
 
 class Preferences(Model):
     preferred: list[Short] | None = Field(default=None, max_length=15)
+    quality_priority: list[Short] | None = Field(default=None, max_length=15)
     preferred_voiceovers: list[Short] | None = Field(default=None, max_length=15)
     preferred_groups: list[Short] | None = Field(default=None, max_length=15)
     avoid_groups: list[Short] | None = Field(default=None, max_length=15)

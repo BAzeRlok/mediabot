@@ -9,8 +9,10 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 
 from . import metrics, models as m
+from .clients.arr import records
 from .clients.http import ServiceError
 from .clients.prowlarr import LEGACY_IMPORT_CATEGORY, describe_release, preferred_group, release_preference_rejection
+from .quality import HDR_FORMAT, quality_rank, video_range
 from .series import catalog_titles, localized_series_id, series_label, title_key
 from .voiceovers import MEDIA_MARKER, identify_voiceovers, title_voiceovers, voiceover_rank
 
@@ -51,7 +53,6 @@ MONITOR_SEASONS = re.compile(r"(?:пожалуйста[, ]+)?(включи|вк�
                              r"(?:всех сезонов|для всех сезонов|во всех сезонах)(?:\s+(?:сериала\s+)?(.+))?", re.I)
 RESOLUTION = re.compile(r"\b(2160|1440|1080|720|576|480)[pр]?\b|\b([24])\s*[kк]\b", re.I)
 QUALITY_PREFERENCE = re.compile(r"\b(?:желательно|предпочтительно|лучше|по возможности)\b", re.I)
-HDR_FORMAT = re.compile(r"(?<!\w)(?:hdr(?:10\+?|10plus)?|dolby[ ._-]*vision|dovi|dv|hlg)(?!\w)", re.I)
 NO_HDR = re.compile(r"\bбез\s+(?:hdr(?:10\+?)?|dolby[ ._-]*vision|dovi|dv)|\b(?:только\s+)?sdr\b", re.I)
 ALLOW_HDR = re.compile(r"\b(?:с\s+hdr|hdr\s+(?:можно|не важен|подойдёт|подойдет))\b", re.I)
 FORMAT = {
@@ -59,8 +60,9 @@ FORMAT = {
     "AVI": r"(?<!\w)avi(?!\w)", "WebM": r"(?<!\w)webm(?!\w)", "MPEG-TS": r"(?<!\w)(?:m2ts|mpeg-ts)(?!\w)",
     "H.264": r"(?<!\w)(?:[hx][. _-]?264|avc)(?!\w)", "HEVC": r"(?<!\w)(?:[hx][. _-]?265|hevc)(?!\w)",
     "AV1": r"(?<!\w)av1(?!\w)", "VP9": r"(?<!\w)vp9(?!\w)", "MPEG-4": r"(?<!\w)(?:xvid|divx)(?!\w)",
-    "MPEG-2": r"(?<!\w)mpeg[ ._-]?2(?!\w)",
+    "VP8": r"(?<!\w)vp8(?!\w)", "MPEG-2": r"(?<!\w)mpeg[ ._-]?2(?!\w)",
 }
+VIDEO_CONTAINERS = {"MKV", "MP4", "AVI", "WebM", "MPEG-TS"}
 RU = r"(?<!\w)(?:rus|russian|рус(?:ский|ская|ское)?)(?!\w)"
 OTHER_AUDIO = re.compile(r"\b(?:eng|english|англ\w*|ukr|ukrainian|украинск\w*)\b", re.I)
 ORIGINAL_AUDIO = re.compile(r"(?<!\w)(?:original(?:[ ._-]+audio)?|оригинал(?:ьн\w*(?:[ ._-]+(?:звук|дорожк\w*))?)?)(?!\w)", re.I)
@@ -78,7 +80,7 @@ AUDIO_TYPES = {
     "одноголосый перевод": r"\bодноголос\w*\b",
 }
 SUBTITLES = r"(?:субтитр\w*|subtitles?|subs?)(?:\s*[:=–—-]?\s*)"
-ARCHIVE = re.compile(r"(?<!\w)(?:bdmv|video_ts|dvd[59]|iso|rar)(?!\w)", re.I)
+ARCHIVE = re.compile(r"(?<!\w)(?:bdmv|video_ts|dvd[59]|iso|rar|zip|7z)(?!\w)", re.I)
 PACK = re.compile(r"(?:\bs(\d{1,2})\b|\b(?:сезон|season)\s*(\d{1,2})\b|\b(\d{1,2})\s+сезон\b)", re.I)
 PACK_RANGE = re.compile(r"\bs(?P<season>\d{1,2})[ ._-]*e0{0,2}1\s*[-–—]\s*"
                         r"(?:s(?P<last_season>\d{1,2})[ ._-]*)?e?(?P<last>\d{1,3})\b"
@@ -89,6 +91,7 @@ COLLECTION = re.compile(r"\b(?:сборник|коллекция|collection)\b|(
 UNKNOWN_QUALITY = "Unknown is not wanted in profile"
 MINIMUM_SEEDERS = re.compile(r"Not enough seeders: \d+\. Minimum seeders: (\d+)", re.I)
 ALREADY_DOWNLOADED = "Уже скачан."
+ALREADY_QUEUED = "Уже в очереди загрузки."
 RELEASE_CACHE_SECONDS = 45
 SONARR_HEAD_START_SECONDS = 1.5
 
@@ -115,12 +118,13 @@ class Request:
     redownload: bool = False
     preferred_quality: str = ""
     no_hdr: bool = False
+    monitor_download: bool = False
 
 
 @dataclass(frozen=True)
 class ReleaseOffer:
     text: str
-    plan: m.AcquisitionPlan
+    plan: m.AcquisitionStep
 
 
 @dataclass(frozen=True)
@@ -132,6 +136,7 @@ class ReleaseMetadata:
     named_voiceovers: tuple[str, ...]
     original: str = ""
     audio_types: tuple[str, ...] = ()
+    dynamic_range: str = ""
 
     @property
     def audio_summary(self):
@@ -162,6 +167,7 @@ class ReleaseDetail:
     status: str
     offer: ReleaseOffer | None = None
     source: str = ""
+    dynamic_range: str = ""
 
 
 @dataclass(frozen=True)
@@ -171,6 +177,7 @@ class SearchResult:
     proposal: str | None = None
     preferred: ReleaseOffer | None = None
     can_redownload: bool = False
+    monitoring: ReleaseOffer | None = None
 
 
 @dataclass(frozen=True)
@@ -182,6 +189,7 @@ class SearchInputs:
     preferences: dict
     prowlarr_import: tuple[str, str] | None = None
     sonarr_gate: asyncio.Lock | None = None
+    queue: tuple[dict, ...] = ()
 
 
 def resolution_name(match):
@@ -491,7 +499,7 @@ def release_metadata(row, *, topic=""):
     if isinstance(tags, str):
         tags = [tags]
     languages = [str(tag.get("name") or "") if isinstance(tag, dict) else str(tag) for tag in tags]
-    labelled, video_heights = [], []
+    labelled, video_heights, video_sections = [], [], []
     for description in descriptions:
         release_notes = MEDIA_SECTION.split(description, maxsplit=1)[0]
         labelled.extend(re.split(SUBTITLES, line, maxsplit=1, flags=re.I)[0] for line in AUDIO_LINE.findall(release_notes))
@@ -502,6 +510,7 @@ def release_metadata(row, *, topic=""):
                 labelled.append(" | ".join(labels + AUDIO_TRACK_TITLE.findall(content)))
             elif section.casefold() in {"video", "видео"}:
                 video_heights.extend(VIDEO_HEIGHT.findall(content))
+                video_sections.append(content)
 
     audio_labels = [line for line in labelled if not OTHER_AUDIO.search(line) or re.search(RU, line, re.I)]
     audio_text = " | ".join(audio_labels)
@@ -536,7 +545,9 @@ def release_metadata(row, *, topic=""):
                 else "по названию релиза" if ORIGINAL_AUDIO.search(title_audio) else "")
     audio_types = tuple(name for name, pattern in AUDIO_TYPES.items()
                         if re.search(pattern, audio_text, re.I))
-    return ReleaseMetadata(audio, " / ".join(video), quality, voiceovers, named_voiceovers, original, audio_types)
+    dynamic_range = video_range(title) or video_range(" ".join([format_text, *video_sections]))
+    return ReleaseMetadata(audio, " / ".join(video), quality, voiceovers, named_voiceovers, original, audio_types,
+                           dynamic_range)
 
 
 def arr_quality_name(row):
@@ -548,6 +559,16 @@ def arr_quality_name(row):
 def disc_or_archive(row):
     return (arr_quality_name(row) == "DVD-R" or
             bool(ARCHIVE.search(" ".join(str(row.get(key) or "") for key in ("title", "container")))))
+
+
+def jellyfin_format(row, proof=None):
+    if disc_or_archive(row):
+        return False
+    codec = str(row.get("videoCodec") or "").strip()
+    if codec.casefold() not in {"", "unknown", "n/a"} and not any(
+            re.search(pattern, codec, re.I) for name, pattern in FORMAT.items() if name not in VIDEO_CONTAINERS):
+        return False
+    return bool((proof or release_metadata(row)).video)
 
 
 def evidence(row):
@@ -607,7 +628,7 @@ def release_detail(row, proof, excluded, chosen, service, offer=None, seed_warni
     else:
         status = excluded or ("Вариант для загрузки" if offer else "Загрузка недоступна")
     return ReleaseDetail(row["title"], row["indexer"], row["size"], row.get("seeders"),
-                         proof.audio_summary, proof.video, proof.quality, status, offer, service)
+                         proof.audio_summary, proof.video, proof.quality, status, offer, service, proof.dynamic_range)
 
 
 def merge_release_results(result, previous):
@@ -633,11 +654,36 @@ def quality_score(wanted, actual):
     return -abs(int(wanted[:-1]) - int(actual[:-1])) if re.fullmatch(r"\d+p", actual) else -10_000
 
 
-def preferred_quality_found(result, wanted):
-    return result.preferred is not None and (not wanted or result.releases[0].quality == wanted)
+def quality_rules_for(request, preferences):
+    resolution = request.quality or request.preferred_quality
+    return [rule for rule in preferences.get("quality_priority") or []
+            if (not resolution or rule.partition(" ")[0] == resolution) and (not request.no_hdr or not rule.endswith(" HDR"))]
 
 
-def combine_search_results(primary, fallback, wanted):
+def monitoring_needed(kind, existing, season):
+    if existing is None or existing.get("monitored") is False:
+        return True
+    return kind == "series" and any(row.get("monitored") is False and row.get("seasonNumber", 0) > 0
+                                    and (season is None or row["seasonNumber"] == season)
+                                    for row in existing.get("seasons") or [])
+
+
+def target_queued(kind, existing, season, queue):
+    if not existing:
+        return False
+    field = "movieId" if kind == "movie" else "seriesId"
+    return any(row.get(field) == existing["id"] and (season is None or row.get("seasonNumber") == season
+               or (row.get("episode") or {}).get("seasonNumber") == season) for row in queue)
+
+
+def preferred_quality_found(result, wanted, rules=()):
+    if not result.preferred:
+        return False
+    release = result.releases[0]
+    return (not wanted or release.quality == wanted) and quality_rank(rules, release.quality, release.dynamic_range) == len(rules)
+
+
+def combine_search_results(primary, fallback, wanted, rules=()):
     if isinstance(fallback, ServiceError):
         if isinstance(primary, ServiceError) or not primary.releases:
             raise fallback
@@ -647,8 +693,10 @@ def combine_search_results(primary, fallback, wanted):
 
     def rank(result):
         if result.preferred:
-            return 2, quality_score(wanted, result.releases[0].quality)
-        return int(any(row.offer for row in result.releases)), 0
+            release = result.releases[0]
+            return (2, quality_score(wanted, release.quality), quality_rank(rules, release.quality, release.dynamic_range),
+                    not result.preferred.plan.manual_quality)
+        return int(any(row.offer for row in result.releases)), 0, 0, False
 
     if rank(primary) >= rank(fallback) and primary.releases:
         return merge_release_results(primary, fallback.releases)
@@ -754,12 +802,13 @@ class Acquisition:
         return profile
 
     async def propose(self, actor, request, kind, media, *, reuse_releases=False):
-        result = await self.preview(actor, request, kind, media, reuse_releases=reuse_releases)
-        if result.preferred is None:
+        result = await self.preview(actor, request, kind, media, reuse_releases=reuse_releases, monitor_missing=True)
+        offer = result.preferred or result.monitoring
+        if offer is None:
             return result
-        return replace(result, proposal=await self.confirm(actor, result.preferred))
+        return replace(result, proposal=await self.confirm(actor, offer))
 
-    async def search_inputs(self, actor, kind, *, batch=False):
+    async def search_inputs(self, actor, kind, *, batch=False, check_queue=False):
         if not (actor.telegram and actor.admin):
             raise ServiceError("Бот", "подтверждать загрузки может администратор")
         service = self.ops.arr[kind]
@@ -767,7 +816,19 @@ class Acquisition:
                     self.ops.db.preferences(actor.key)]
         if batch and self.ops.c.prowlarr.url:
             requests.append(self.prowlarr_category(kind))
-        return SearchInputs(*await asyncio.gather(*requests), sonarr_gate=asyncio.Lock() if batch else None)
+        if check_queue:
+            requests.append(self.read_queue(service))
+        data = await asyncio.gather(*requests)
+        queue = data.pop() if check_queue else ()
+        return SearchInputs(*data, sonarr_gate=asyncio.Lock() if batch else None, queue=queue)
+
+    @staticmethod
+    async def read_queue(service):
+        try:
+            async with asyncio.timeout(6):
+                return tuple(records(await service.queue(page_size=250, include_unknown=True)))
+        except (ServiceError, TimeoutError):
+            return ()
 
     async def prowlarr_category(self, kind):
         try:
@@ -818,7 +879,7 @@ class Acquisition:
 
         return await self.cached_read(self.release_cache, (service.kind, item_id, season), fetch, reuse=reuse)
 
-    async def season_sources(self, sonarr, prowlarr, request):
+    async def season_sources(self, sonarr, prowlarr, request, rules=()):
         async def read(fetch):
             try:
                 return await fetch()
@@ -829,7 +890,8 @@ class Acquisition:
             return task.result() if task.done() else None
 
         def found(value):
-            return isinstance(value, SearchResult) and preferred_quality_found(value, request.preferred_quality)
+            return (isinstance(value, SearchResult) and preferred_quality_found(value, request.preferred_quality, rules)
+                    and not value.preferred.plan.manual_quality)
 
         primary = asyncio.create_task(read(sonarr))
         tasks = [primary]
@@ -845,44 +907,82 @@ class Acquisition:
                 first, second = result(primary), result(backup)
                 if found(first):
                     return merge_release_results(first, second.releases) if isinstance(second, SearchResult) else first
-                if found(second) and not (request.quality or request.preferred_quality):
+                if found(second) and not (request.quality or request.preferred_quality or rules):
                     return merge_release_results(second, first.releases) if isinstance(first, SearchResult) else second
-            return combine_search_results(first, second, request.preferred_quality)
+            return combine_search_results(first, second, request.preferred_quality, rules)
         finally:
             for task in tasks:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def preview(self, actor, request, kind, media, *, inputs=None, reuse_releases=False):
+    def monitoring_offer(self, request, kind, media, inputs, existing, root, text):
+        service = self.ops.arr[kind]
+        profile = self.profile(request, inputs.profiles, existing, request.quality or request.preferred_quality)
+        path = existing["path"] if existing else root["path"]
+        note = "Включить мониторинг" if existing else "Добавить и включить мониторинг"
+        season = f" · сезон {request.season}" if request.season is not None else ""
+        offer = f"{text}\n{note} в {service.kind}{season}.\nИмпорт в {path} · профиль {profile['name']}."
+        return ReleaseOffer(offer, m.MonitoringPlan(kind=kind, external_id=media[service.external], root_id=root["id"],
+                            root_path=root["path"], profile_id=profile["id"], season=request.season,
+                            item_id=existing["id"] if existing else None, monitor_only=True))
+
+    async def preview(self, actor, request, kind, media, *, inputs=None, reuse_releases=False, monitor_missing=False):
         metrics.route("release_preview", default=True)
-        inputs = inputs or await self.search_inputs(actor, kind)
+        inputs = inputs or await self.search_inputs(actor, kind, check_queue=request.monitor_download)
         service = self.ops.arr[kind]
         external = media[service.external]
         existing = next((r for r in inputs.collection if r.get(service.external) == external), None)
+        if monitor_missing and existing and not request.redownload and monitoring_needed(kind, existing, request.season):
+            request = replace(request, monitor_download=True)
+            inputs = replace(inputs, queue=await self.read_queue(service))
         root = self.destination(request, kind, media, inputs.roots, existing)
         if request.redownload and (existing is None or kind == "series" and request.season is None):
             prompt = ("выберите фильм, добавленный в Radarr" if kind == "movie"
                       else "выберите сезон уже добавленного сериала")
             raise ServiceError(service.kind, prompt)
+        can_monitor = not request.redownload and monitoring_needed(kind, existing, request.season)
+
+        def watch(result, *, only_if_requested=False):
+            if not can_monitor or not (request.monitor_download or monitor_missing and not only_if_requested):
+                return result
+            offer = self.monitoring_offer(request, kind, media, inputs, existing, root, result.text)
+            return replace(result, text=offer.text, monitoring=offer)
+
         if existing:
             if kind == "movie" and existing.get("hasFile") and not request.redownload:
                 quality = arr_quality_name(existing.get("movieFile") or {})
                 current = f"\nТекущее качество · {quality}" if quality else ""
-                return SearchResult(f"«{series_label(media)}» уже есть в {existing['path']}.{current}", can_redownload=True)
+                result = SearchResult(f"«{series_label(media)}» уже есть в {existing['path']}.{current}", can_redownload=True)
+                return watch(result, only_if_requested=True)
             if (kind == "series" and not request.redownload
                     and await self.ops.series_season_complete(existing, request.season)):
-                return SearchResult(f"Сезон {request.season} «{series_label(media)}» уже скачан.", can_redownload=True)
+                result = SearchResult(f"Сезон {request.season} «{series_label(media)}» уже скачан.", can_redownload=True)
+                return watch(result, only_if_requested=True)
+            if not request.redownload and target_queued(kind, existing, request.season, inputs.queue):
+                return watch(SearchResult(ALREADY_QUEUED))
+        if kind == "series" and request.season is None and request.monitor_download:
+            return watch(SearchResult("В Sonarr пока нет данных о сезонах."))
+        try:
+            result = await self.find_releases(request, kind, media, inputs, service, existing, root, reuse_releases)
+        except ServiceError as exc:
+            if not can_monitor or not (monitor_missing or request.monitor_download):
+                raise
+            result = SearchResult(str(exc))
+        return result if result.preferred else watch(result)
+
+    async def find_releases(self, request, kind, media, inputs, service, existing, root, reuse_releases):
         available = {same_indexer(r["name"]) for r in inputs.indexers if r.get("enableInteractiveSearch") is True
                      and r.get("protocol") == "torrent"}
+        rules = quality_rules_for(request, inputs.preferences)
         term = media["title"]
         if kind == "series":
             term += f" S{request.season:02d}"
         elif media.get("year"):
             term += f" {media['year']}"
-        async def evaluate(rows, fallback_query=None):
+        async def evaluate(rows, fallback_query=None, backup_query=None):
             return await self.evaluate_releases(request, kind, media, inputs, service, existing, root,
-                                                available, rows, fallback_query)
+                                                available, rows, fallback_query, backup_query)
 
         async def arr_result():
             rows = await self.search_arr(service, existing["id"], request.season, available, gate=inputs.sonarr_gate,
@@ -903,15 +1003,16 @@ class Acquisition:
             return await prowlarr_result()
         if existing and self.ops.c.prowlarr.url:
             if kind == "series":
-                if (reuse_releases and not (request.quality or request.preferred_quality)
+                if (reuse_releases and not (request.quality or request.preferred_quality or rules)
                         and self.cached_value(self.release_cache, ("Prowlarr", term)) is not None
                         and self.cached_value(self.release_cache, (service.kind, existing["id"], request.season)) is None):
                     result = await prowlarr_result()
                     if result.preferred:
                         return result
-                return await self.season_sources(arr_result, prowlarr_result, request)
+                return await self.season_sources(arr_result, prowlarr_result, request, rules)
             primary = await arr_result()
-            if preferred_quality_found(primary, request.preferred_quality) or (
+            if (preferred_quality_found(primary, request.preferred_quality, rules)
+                    and (request.redownload or not primary.preferred.plan.manual_quality)) or (
                     request.redownload and not (request.quality or request.preferred_quality)
                     and any(row.offer for row in primary.releases)):
                 return primary
@@ -919,16 +1020,24 @@ class Acquisition:
                 fallback = await prowlarr_result()
             except ServiceError as exc:
                 fallback = exc
-            return combine_search_results(primary, fallback, request.preferred_quality)
-        if not available:
-            raise ServiceError(service.kind, "нет торрентовых индексаторов для поиска")
+            return combine_search_results(primary, fallback, request.preferred_quality, rules)
         if existing:
+            if not available:
+                raise ServiceError(service.kind, "нет торрентовых индексаторов для поиска")
             return await arr_result()
         # Inspect the indexer results before creating a catalogue entry.
+        if not self.ops.c.prowlarr.url and not available:
+            raise ServiceError(service.kind, "нет торрентовых индексаторов для поиска")
         rows = await self.search_prowlarr(term, reuse=reuse_releases)
         if not rows and term != media["title"]:
-            rows = await self.search_prowlarr(media["title"], reuse=reuse_releases)
-        return await evaluate(rows)
+            term = media["title"]
+            rows = await self.search_prowlarr(term, reuse=reuse_releases)
+        if not available:
+            return await evaluate(rows, fallback_query=term)
+        primary = await evaluate(rows, backup_query=term)
+        if primary.preferred or not any(row.get("indexerId") for row in rows):
+            return primary
+        return combine_search_results(primary, await evaluate(rows, fallback_query=term), request.preferred_quality, rules)
 
     async def queued_releases(self):
         torrents = await self.ops.qb.list() if self.ops.c.qb_url else []
@@ -936,14 +1045,17 @@ class Acquisition:
         titles = {torrent["name"].casefold() for torrent in torrents if torrent.get("name")}
         return hashes, titles
 
-    async def evaluate_releases(self, request, kind, media, inputs, service, existing, root, available, rows, fallback_query):
+    async def evaluate_releases(self, request, kind, media, inputs, service, existing, root, available, rows, fallback_query,
+                                backup_query=None):
         eligible = []
         prefs = {"audio_preference": "ru", **inputs.preferences}
         minimum = max(1, prefs.get("min_seeds") or 0)
         episode_count = (season_episode_total(existing or media, request.season) or 0) if kind == "series" else None
         import_category, client_error = "", ""
-        if fallback_query and rows:
-            import_category, client_error = inputs.prowlarr_import or await self.prowlarr_category(kind)
+        if rows and (fallback_query or backup_query and any(row.get("indexerId") for row in rows)):
+            import_category, import_error = inputs.prowlarr_import or await self.prowlarr_category(kind)
+            if fallback_query:
+                client_error = import_error
         queued_hashes, queued_titles = set(), set()
         if request.redownload and rows and self.ops.c.qb_url:
             try:
@@ -976,10 +1088,6 @@ class Acquisition:
             topic = topics.get(id(row), "")
             if topic:
                 proof = release_metadata(row, topic=topic)
-            if kind == "series" and not proof.video:
-                sources = describe_release(row).get("источник_по_названию", [])
-                if sources and proof.quality:
-                    proof = replace(proof, video=f"{sources[0]} (кодек не указан)")
             seeders = row.get("seeders")
             seed_limit = max(minimum, seed_rejection_minimum(row))
             seed_warning = ""
@@ -1017,8 +1125,8 @@ class Acquisition:
                     if seed_warning:
                         seed_warning += " "
                     seed_warning += "Русская озвучка не подтверждена."
-                if not excluded and not proof.video:
-                    excluded = "Не хватает сведений о формате видео"
+                if not excluded and not jellyfin_format(row, proof):
+                    excluded = "Не хватает сведений о формате видео для Jellyfin"
             checked.append((row, proof, excluded, seed_warning))
         verified = [(row, proof, warning) for row, proof, excluded, warning in checked if not excluded]
         approved = [(row, proof, warning) for row, proof, warning in verified if not rejected(row)]
@@ -1066,6 +1174,11 @@ class Acquisition:
                 note += (f"Ручная загрузка · {service.kind} отклонил качество в профиле.\n" if existing else
                          f"Ручная загрузка возможна, если {service.kind} отклонит только качество.\n")
                 note += "Если автоимпорт отклонит файл, потребуется ручной импорт.\n"
+            backup = bool(backup_query and import_category and row.get("indexerId"))
+            if backup:
+                note += f"При отказе {service.kind} бот проверит отправку через Prowlarr в «{import_category}».\n"
+            if request.monitor_download and monitoring_needed(kind, existing, request.season):
+                note += "После подтверждения будет включён мониторинг.\n"
             if request.preferred_quality and quality != request.preferred_quality:
                 note += f"Предпочтительное разрешение — {request.preferred_quality}.\n"
             if request.redownload:
@@ -1077,7 +1190,8 @@ class Acquisition:
                 audio += f"\nСовпадение с приоритетом озвучек — №{index + 1} {voiceovers[index]}"
             elif voiceovers and (proof.voiceovers or proof.named_voiceovers):
                 audio += "\nПо списку приоритетов — без совпадений"
-            title = (f"«{series_label(media)}»{season}\n{quality or 'качество не указано'} · {proof.video} · {size_text}\n"
+            picture = " ".join(filter(None, (quality, proof.dynamic_range))) or "качество не указано"
+            title = (f"«{series_label(media)}»{season}\n{picture} · {proof.video} · {size_text}\n"
                      f"{audio}\nИмпорт в {folder} · профиль {profile['name']}\n"
                      f"Релиз {row['title'][:210]}\n{note}"
                      + (seed_warning + "\n" if seed_warning else "") + "\nСкачать?")
@@ -1090,8 +1204,10 @@ class Acquisition:
                                      manual_seeds=row.get("seeders") is None or row["seeders"] < max(minimum, seed_rejection_minimum(row)),
                                      redownload=request.redownload,
                                      quality=request.quality or None, no_hdr=request.no_hdr,
-                                     prowlarr_indexer_id=row.get("indexerId") if fallback_query else None,
-                                     prowlarr_query=fallback_query, import_category=import_category or None,
+                                     prowlarr_indexer_id=row.get("indexerId") if fallback_query or backup else None,
+                                     prowlarr_query=fallback_query or (backup_query if backup else None),
+                                     import_category=import_category if fallback_query or backup else None,
+                                     arr_first=backup, monitor=request.monitor_download,
                                      queue_title=queue_title or None,
                                      info_hash=info_hash if isinstance(info_hash, str)
                                      and re.fullmatch(r"[a-fA-F0-9]{40}(?:[a-fA-F0-9]{24})?", info_hash) else None)
@@ -1105,16 +1221,18 @@ class Acquisition:
             except ServiceError as exc:
                 blocked[id(row)] = str(exc)
 
-        quality_rank = {"1080p": 5, "1440p": 4, "720p": 4, "2160p": 3, "576p": 2, "480p": 2, "SD": 1}
+        default_rank = {"1080p": 5, "1440p": 4, "720p": 4, "2160p": 3, "576p": 2, "480p": 2, "SD": 1}
+        rules = quality_rules_for(request, prefs)
         preferences = [term.casefold() for term in prefs.get("preferred") or []]
 
         def rank(pick):
             row, proof, _ = pick
             metadata = f"{row['title']} {proof.video} {proof.quality}".casefold()
             return (quality_score(request.preferred_quality, proof.quality),
+                    quality_rank(rules, proof.quality, proof.dynamic_range),
                     voiceover_rank(voiceovers, proof.voiceovers + proof.named_voiceovers),
                     sum(term in metadata for term in preferences) + 2 * preferred_group(row, prefs),
-                    quality_rank.get(proof.quality, 0),
+                    default_rank.get(proof.quality, 0),
                     proof.audio == "по метаданным", row.get("seeders") or 0)
 
         choose_quality = kind == "movie" and request.redownload and not (request.quality or request.preferred_quality)
@@ -1172,21 +1290,26 @@ class Acquisition:
         if isinstance(free, int) and free < pending_size:
             raise ServiceError("Sonarr", "на диске недостаточно места для всех выбранных сезонов")
 
-    async def validate_media_list(self, plans, pending_size):
+    async def validate_media_list(self, plans):
         targets = {(plan.kind, plan.external_id, plan.season) for plan in plans}
-        folders = {PurePosixPath(plan.root_path) for plan in plans}
-        if len(targets) != len(plans) or len(folders) != 1 or any(
-                plan.redownload or (plan.kind == "series") != (plan.season is not None) for plan in plans):
+        new_folders = {PurePosixPath(plan.root_path) for plan in plans if plan.item_id is None}
+        downloads = [plan for plan in plans if isinstance(plan, m.AcquisitionPlan)]
+        if len(targets) != len(plans) or len(new_folders) > 1 or any(
+                plan.redownload or (plan.kind == "series") != (plan.season is not None) for plan in downloads):
             raise ServiceError("Список", "проверьте позиции и выбранный каталог импорта")
         kinds = sorted({plan.kind for plan in plans})
         roots = await asyncio.gather(*(self.ops.arr[kind].roots() for kind in kinds))
         available = {(kind, row["id"], row["path"]): row for kind, rows in zip(kinds, roots, strict=True)
                      for row in rows if row.get("accessible") is not False}
+        sizes = {}
+        for plan in downloads:
+            path = PurePosixPath(plan.root_path)
+            sizes[path] = sizes.get(path, 0) + plan.size
         for key in {(plan.kind, plan.root_id, plan.root_path) for plan in plans}:
             if key not in available:
                 raise ServiceError("Каталог", "выбранная папка недоступна. Повторите подбор")
             free = available[key].get("freeSpace")
-            if isinstance(free, int) and free < pending_size:
+            if isinstance(free, int) and free < sizes.get(PurePosixPath(key[2]), 0):
                 raise ServiceError("Каталог", "на диске недостаточно места для всего списка")
 
     async def confirm(self, actor, offer):
@@ -1194,31 +1317,70 @@ class Acquisition:
         return result["подтверждение"]
 
     async def verify_release_filters(self, plan, row, service):
-        if not (plan.quality or plan.no_hdr):
-            return
         description = str(row.get("description") or "")
         topic = ""
-        if (plan.no_hdr or plan.quality and release_metadata(row).quality != plan.quality) and (address := public_topic(row)):
+        proof = release_metadata(row)
+        if (not proof.video or plan.no_hdr or plan.quality and proof.quality != plan.quality) and (address := public_topic(row)):
             async with httpx.AsyncClient(timeout=6, follow_redirects=False, trust_env=False) as http:
                 topic = await topic_description(http, address)
+            proof = release_metadata(row, topic=topic)
+        if not jellyfin_format(row, proof):
+            raise ServiceError(service, "формат подтверждённой раздачи не подходит для Jellyfin или неизвестен")
         if (plan.no_hdr and HDR_FORMAT.search(" ".join((row["title"], description, topic))) or
-                plan.quality and release_metadata(row, topic=topic).quality != plan.quality):
+                plan.quality and proof.quality != plan.quality):
             raise ServiceError(service, "параметры подтверждённой раздачи изменились. Повторите поиск")
+
+    async def execution_target(self, plan, *, accept_existing):
+        service = self.ops.arr[plan.kind]
+        collection, roots, profiles = await asyncio.gather(service.collection(), service.roots(), service.profiles())
+        existing = next((r for r in collection if r.get(service.external) == plan.external_id), None)
+        root = next((r for r in roots if r["id"] == plan.root_id and r["path"] == plan.root_path
+                     and r.get("accessible") is not False), None)
+        if not root or not any(p["id"] == plan.profile_id for p in profiles):
+            raise ServiceError(service.kind, "каталог или профиль изменились. Повторите поиск")
+        if (existing["id"] if existing else None) != plan.item_id and not (accept_existing and plan.item_id is None):
+            raise ServiceError(service.kind, "состояние каталога изменилось. Повторите поиск")
+        if existing and (existing.get("qualityProfileId") != plan.profile_id or
+                         not PurePosixPath(existing.get("path") or "/").is_relative_to(plan.root_path)):
+            raise ServiceError(service.kind, "расположение или профиль изменились. Повторите поиск")
+        return service, existing, root
+
+    @staticmethod
+    async def prepare_catalog_entry(service, plan, existing, *, monitor):
+        if existing is None:
+            existing = await service.add(plan.external_id, plan.profile_id, plan.root_id, monitored=monitor, season=plan.season)
+        if not PurePosixPath(existing.get("path") or "/").is_relative_to(plan.root_path):
+            raise ServiceError(service.kind, "путь записи отличается от согласованной папки")
+        return existing
+
+    @staticmethod
+    async def enable_monitoring(service, plan, existing):
+        if monitoring_needed(plan.kind, existing, plan.season):
+            await service.update_item(existing["id"], monitored=True, season=plan.season,
+                                      all_seasons=plan.kind == "series" and plan.season is None)
+
+    async def execute_monitoring(self, plan):
+        async with self.lock:
+            service, existing, _ = await self.execution_target(plan, accept_existing=True)
+            if existing:
+                await self.enable_monitoring(service, plan, existing)
+            else:
+                await self.prepare_catalog_entry(service, plan, None, monitor=True)
+            return f"Мониторинг включён в {service.kind}."
+
+    async def send_prowlarr(self, plan, existing):
+        expected = plan.import_category or LEGACY_IMPORT_CATEGORY[plan.kind]
+        client = await self.ops.import_client(plan.kind, expected)
+        return await self.execute_prowlarr(plan, existing, *client)
 
     async def execute(self, plan, *, accept_existing=False):
         async with self.lock:
-            service = self.ops.arr[plan.kind]
-            collection, roots, profiles = await asyncio.gather(service.collection(), service.roots(), service.profiles())
-            existing = next((r for r in collection if r.get(service.external) == plan.external_id), None)
-            root = next((r for r in roots if r["id"] == plan.root_id and r["path"] == plan.root_path
-                         and r.get("accessible") is not False), None)
-            if not root or not any(p["id"] == plan.profile_id for p in profiles):
-                raise ServiceError(service.kind, "каталог, место или профиль изменились. Повторите поиск")
+            service, existing, root = await self.execution_target(plan, accept_existing=accept_existing)
             free = root.get("freeSpace")
             if isinstance(free, int) and free < plan.size:
                 raise ServiceError(service.kind, "на диске недостаточно места")
-            if (existing["id"] if existing else None) != plan.item_id and not (accept_existing and plan.item_id is None):
-                raise ServiceError(service.kind, "состояние каталога изменилось. Повторите поиск")
+            if existing and plan.monitor:
+                await self.enable_monitoring(service, plan, existing)
             if existing and plan.kind == "movie" and existing.get("hasFile") and not plan.redownload:
                 if accept_existing:
                     return ALREADY_DOWNLOADED
@@ -1226,19 +1388,10 @@ class Acquisition:
             if (existing and plan.kind == "series" and plan.season is not None and not plan.redownload
                     and await self.ops.series_season_complete(existing, plan.season)):
                 return ALREADY_DOWNLOADED
-            if existing and (existing.get("qualityProfileId") != plan.profile_id or
-                             not PurePosixPath(existing.get("path") or "/").is_relative_to(plan.root_path)):
-                raise ServiceError(service.kind, "расположение или профиль изменились. Повторите поиск")
-            prowlarr_client = None
-            if plan.prowlarr_query and plan.prowlarr_indexer_id:
-                expected = plan.import_category or LEGACY_IMPORT_CATEGORY[plan.kind]
-                prowlarr_client = await self.ops.import_client(plan.kind, expected)
-            if not existing:
-                existing = await service.add(plan.external_id, plan.profile_id, plan.root_id,
-                                             monitored=False, season=plan.season)
-            if not PurePosixPath(existing.get("path") or "/").is_relative_to(plan.root_path):
-                raise ServiceError(service.kind, "путь записи отличается от согласованной папки")
-            if accept_existing and self.ops.c.qb_url:
+            if existing and plan.monitor and target_queued(plan.kind, existing, plan.season, await self.read_queue(service)):
+                return ALREADY_QUEUED
+            existing = await self.prepare_catalog_entry(service, plan, existing, monitor=plan.monitor)
+            if (accept_existing or plan.monitor) and self.ops.c.qb_url:
                 try:
                     hashes, titles = await self.queued_releases()
                 except ServiceError:
@@ -1246,13 +1399,15 @@ class Acquisition:
                 else:
                     row = {"infoHash": plan.info_hash, "title": plan.release_title}
                     if already_queued(row, hashes, titles, existing, plan.kind, plan.season):
-                        return "Раздача уже в очереди загрузки."
-            if prowlarr_client:
-                return await self.execute_prowlarr(plan, existing, *prowlarr_client)
+                        return ALREADY_QUEUED
+            if plan.prowlarr_query and plan.prowlarr_indexer_id and not plan.arr_first:
+                return await self.send_prowlarr(plan, existing)
             added = "Позиция добавлена без автопоиска. " if plan.item_id is None else ""
             try:
                 rows = await service.acquisition_releases(existing["id"], plan.season)
             except ServiceError as exc:
+                if plan.arr_first:
+                    return await self.send_prowlarr(plan, existing)
                 raise ServiceError(service.kind, added + "Не удалось повторно найти подтверждённый релиз", exc.status) from None
             matches = [r for r in rows if r.get("title") == plan.release_title and r.get("size") == plan.size
                        and same_indexer(r.get("indexer") or "") == same_indexer(plan.indexer)
@@ -1263,11 +1418,20 @@ class Acquisition:
                             or PACK_RANGE.search(r["title"]) and matching_release(r, existing, plan.kind, plan.season))]
             exact = [r for r in matches if r["guid"] == plan.release_guid]
             matches = exact or matches
+            if not matches and plan.arr_first:
+                return await self.send_prowlarr(plan, existing)
             if len(matches) != 1:
                 raise ServiceError(service.kind, added + "Подтверждённый релиз недоступен или отклонён профилем")
             row = matches[0]
-            await self.verify_release_filters(plan, row, service.kind)
+            try:
+                await self.verify_release_filters(plan, row, service.kind)
+            except ServiceError:
+                if plan.arr_first:
+                    return await self.send_prowlarr(plan, existing)
+                raise
             replace_movie = plan.redownload and plan.kind == "movie" and existing.get("hasFile")
+            if plan.arr_first and profile_quality_rejection(row, replace_movie=replace_movie):
+                return await self.send_prowlarr(plan, existing)
             manual_quality = plan.manual_quality and profile_quality_rejection(row, replace_movie=replace_movie) and (
                 row["guid"] == plan.release_guid or plan.item_id is None and plan.release_topic
                 and public_topic(row) == plan.release_topic)

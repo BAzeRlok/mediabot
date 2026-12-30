@@ -1,9 +1,11 @@
 import re
 
-from .models import Preferences
 from .cloud_voice import priority as voice_priority
+from .models import Preferences
+from .quality import QUALITY_PRESETS, quality_rules
 from .telegram_ui import back, button, keys
 from .voiceovers import NAMES, voiceover_preferences
+
 
 OPTIONS = {
     "min_seeds": ("Минимум сидов", "Введите минимальное число сидов, например 3. Ноль сбрасывает настройку."),
@@ -13,6 +15,7 @@ OPTIONS = {
     "weekly_hour": ("Недельная сводка", "Введите час понедельника от 0 до 23 или «выкл»."),
     "quiet": ("Тихие часы", "Введите часы через дефис, например 23–8. Одинаковые часы отключают ограничение."),
     "preferred": ("Качество и кодеки", "Введите предпочтения через запятую, например 1080p, H.264. «Сброс» очищает список."),
+    "quality_priority": ("Приоритет качества", "Выберите качества по порядку или введите их через запятую. Например, 2К HDR, 2К SDR, 1080p. «Сброс» очищает порядок."),
     "preferred_voiceovers": ("Приоритет озвучек", "Введите до 15 озвучек по порядку через запятую, например RHS, ТВ-3, TVShows. «Сброс» очищает список."),
     "preferred_groups": ("Любимые релиз-группы", "Введите названия через запятую или «сброс»."),
     "avoid_groups": ("Исключённые релиз-группы", "Введите названия через запятую или «сброс»."),
@@ -37,12 +40,13 @@ VIDEO_HELP = (
     "MPEG-4 — XviD и DivX, часто в AVI",
     "MPEG-2 — DVD-Video и старые записи",
 )
-VIDEO = ("preferred", "max_movie_gib", "max_episode_gib")
+VIDEO = ("quality_priority", "preferred", "max_movie_gib", "max_episode_gib")
 ADVANCED = ("min_seeds", "preferred_groups", "avoid_groups")
 SCHEDULE = ("quiet", "daily_hour", "weekly_hour")
 FAVORITES = ("favorite_genres", "favorite_actors")
-LISTS = {"preferred", "preferred_voiceovers", "preferred_groups", "avoid_groups", "favorite_genres", "favorite_actors"}
+LISTS = {"quality_priority", "preferred", "preferred_voiceovers", "preferred_groups", "avoid_groups", "favorite_genres", "favorite_actors"}
 PRESETS = {"preferred": ("2160p", "1080p", "720p", "576p", "480p", "H.264", "HEVC", "AV1", "VP9", "MPEG-4", "MPEG-2"),
+           "quality_priority": QUALITY_PRESETS,
            "preferred_voiceovers": tuple(NAMES)[:10]}
 SPEECH_LANGUAGES = {"ru": "Русский", "en": "English"}
 VOICEOVER_LIST_REQUEST = re.compile(r"(?:какие(?: озвучки)?(?: есть| доступны)?|какие (?:есть|доступны) озвучки|"
@@ -175,7 +179,7 @@ def setting_button(field, prefs):
 
 def preset_screen(field, prefs):
     selected = prefs.get(field) or []
-    separator = " → " if field == "preferred_voiceovers" else ", "
+    separator = " → " if field in {"preferred_voiceovers", "quality_priority"} else ", "
     title = OPTIONS[field][0] + "\n\n" + (separator.join(selected) or "Не задано")
     values = PRESETS[field]
     choices = [button(("✓ " if item in selected else "") + item, f"s:pick:{field}:{index}")
@@ -213,6 +217,8 @@ def preference_input(field, value):
         values = [] if text.casefold() == "сброс" else [s.strip() for s in text.split(",") if s.strip()]
         if field == "preferred_voiceovers":
             values = voiceover_preferences(values)
+        if field == "quality_priority":
+            values = quality_rules(values)
         return Preferences.model_validate({field: values}).model_dump(exclude_unset=True)
     if field == "quiet":
         match = re.fullmatch(r"(\d{1,2})(?::00)?\s*[-–—]\s*(\d{1,2})(?::00)?", text)

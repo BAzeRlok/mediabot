@@ -6,17 +6,19 @@ from collections import Counter
 from datetime import datetime
 
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+from pydantic import TypeAdapter
 
-from .acquisition import ALREADY_DOWNLOADED, SubmissionUncertain
+from .acquisition import ALREADY_DOWNLOADED, ALREADY_QUEUED, SubmissionUncertain
 from .clients.arr import records
 from .clients.http import ServiceError
 from .clients.prowlarr import LEGACY_IMPORT_CATEGORY
-from .models import AcquisitionPlan
+from .models import AcquisitionStep, MonitoringPlan
 
 log = logging.getLogger(__name__)
-FINISHED = {"already", "failed", "imported"}
+FINISHED = {"already", "failed", "imported", "monitoring", "queued"}
 WAITING = "Ожидает отправки."
 UNCERTAIN = "Отправка прервалась. Проверяю очередь. Для новой попытки потребуется подтверждение."
+PLAN_ADAPTER = TypeAdapter(AcquisitionStep)
 
 
 def names(plan):
@@ -28,7 +30,7 @@ def row_id(row):
 
 
 def plan_steps(rows):
-    return [(step, AcquisitionPlan.model_validate_json(step["plan"])) for step in rows]
+    return [(step, PLAN_ADAPTER.validate_json(step["plan"])) for step in rows]
 
 
 def step_label(plan):
@@ -39,7 +41,10 @@ def step_label(plan):
 def list_status(steps):
     states = Counter(step["state"] for step, _ in steps)
     imported = states["already"] + states["imported"]
-    lines = [f"Загрузка списка · в очереди {states['submitted']} · скачано {imported} · ошибок {states['failed']}"]
+    queued = states["submitted"] + states["queued"]
+    lines = [f"Загрузка списка · в очереди {queued} · скачано {imported} · ошибок {states['failed']}"]
+    if states["monitoring"]:
+        lines.append(f"Поставлено на мониторинг · {states['monitoring']}")
     if waiting := states["pending"] + states["sending"] + states["uncertain"]:
         lines.append(f"Ожидают отправки или проверки · {waiting}")
     length = sum(map(len, lines)) + len(lines)
@@ -128,9 +133,11 @@ class GuidedJobs:
         steps = plan_steps(await self.db.acquisition_steps(token))
         pending = [(step, plan) for step, plan in steps if step["state"] == "pending"]
         if (media_list or len(steps) > 1) and pending:
-            validate = self.ops.acquisition.validate_media_list if media_list else self.ops.acquisition.validate_batch
             try:
-                await validate([plan for _, plan in steps], sum(plan.size for _, plan in pending))
+                if media_list:
+                    await self.ops.acquisition.validate_media_list([plan for _, plan in pending])
+                else:
+                    await self.ops.acquisition.validate_batch([plan for _, plan in steps], sum(plan.size for _, plan in pending))
             except ServiceError as exc:
                 for step, _ in pending:
                     await self.db.update_acquisition_step(step, "failed", str(exc))
@@ -138,7 +145,8 @@ class GuidedJobs:
                     raise
                 pending = []
         for step, plan in pending:
-            if recovery is not None:
+            monitoring = isinstance(plan, MonitoringPlan)
+            if recovery is not None and not monitoring:
                 queues, _, torrents = recovery
                 queue = queues.get(plan.kind)
                 if queue is None:
@@ -150,8 +158,11 @@ class GuidedJobs:
                     continue
             await self.db.update_acquisition_step(step, "sending", started=int(time.time()))
             try:
-                options = {"accept_existing": True} if media_list else {}
-                message = await self.ops.acquisition.execute(plan, **options)
+                if monitoring:
+                    message = await self.ops.acquisition.execute_monitoring(plan)
+                else:
+                    options = {"accept_existing": True} if media_list else {}
+                    message = await self.ops.acquisition.execute(plan, **options)
             except SubmissionUncertain as exc:
                 await self.db.update_acquisition_step(step, "uncertain", str(exc))
                 if recovery is None and len(steps) == 1 and not media_list:
@@ -161,7 +172,8 @@ class GuidedJobs:
                 if recovery is None and len(steps) == 1 and not media_list:
                     raise
             else:
-                state = "already" if message == ALREADY_DOWNLOADED else "submitted"
+                state = "monitoring" if monitoring else {ALREADY_DOWNLOADED: "already", ALREADY_QUEUED: "queued"}.get(
+                    message, "submitted")
                 await self.db.update_acquisition_step(step, state, message)
         rows = plan_steps(await self.db.acquisition_steps(token))
         if media_list:
@@ -247,21 +259,32 @@ class GuidedJobs:
         async with self.lock:
             jobs = await self.db.active_acquisitions()
             entries = [(job, plan_steps(await self.db.acquisition_steps(job["id"]))) for job in jobs]
-            kinds = {plan.kind for _, steps in entries for step, plan in steps if step["state"] not in FINISHED}
+            kinds = {plan.kind for _, steps in entries for step, plan in steps
+                     if step["state"] not in FINISHED and not isinstance(plan, MonitoringPlan)}
             if not entries:
                 return
             snapshot = await self.read_status(kinds) if kinds else ({}, {}, [])
             for job, steps in entries:
                 user = int(job["actor"].removeprefix("tg:"))
                 actor = self.ops.actor(user)
+                resume = False
                 for step, plan in steps:
-                    if step["state"] == "pending" and (not actor or not actor.admin):
+                    state = step["state"]
+                    if state in FINISHED:
+                        continue
+                    if (state == "pending" or isinstance(plan, MonitoringPlan)) and (not actor or not actor.admin):
                         await self.db.update_acquisition_step(step, "failed", "Право на загрузку отозвано.")
-                    elif step["state"] not in FINISHED | {"pending"}:
+                    elif isinstance(plan, MonitoringPlan):
+                        if state != "pending":
+                            await self.db.update_acquisition_step(step, "pending")
+                        resume = True
+                    elif state == "pending":
+                        resume = True
+                    else:
                         state, note, download_id = await self.check_step(step, plan, snapshot)
                         if (state, note, download_id) != (step["state"], step["note"], step["download_id"]):
                             await self.db.update_acquisition_step(step, state, note, download_id=download_id)
-                if actor and actor.admin and any(step["state"] == "pending" for step, _ in steps):
+                if resume:
                     await self.send_pending(job["id"], recovery=snapshot, media_list=job["operation"] == "guided_list")
                 await self.db.finish_recovered_acquisition(job["id"])
                 await self.show_status(bot, redact, job, actor)

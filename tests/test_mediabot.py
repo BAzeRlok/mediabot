@@ -1,19 +1,27 @@
 import asyncio
+import io
 import json
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, call, patch
 
 import httpx
+from PIL import Image
 
 from mediabot import models as m
-from mediabot.acquisition import (UNKNOWN_QUALITY, Request, SearchResult, evidence, public_topic, refine, release_metadata,
+from mediabot.acquisition import (UNKNOWN_QUALITY, Request, SearchResult, evidence, jellyfin_format, public_topic, refine, release_metadata,
                                   request_from_text, season_pack)
 from mediabot.assistant import Assistant
 from mediabot.clients.http import ServiceError
 from mediabot.config import Endpoint
 from mediabot.telegram import Telegram
 from test_core import Harness
+
+
+def poster_bytes(color="steelblue"):
+    output = io.BytesIO()
+    Image.new("RGB", (40, 60), color).save(output, format="JPEG")
+    return output.getvalue()
 
 
 class GuidedDownloadTests(Harness):
@@ -33,7 +41,7 @@ class GuidedDownloadTests(Harness):
             route = req.url.path.rsplit("/", 1)[-1]
             if req.url.host == "image.tmdb.org":
                 if poster:
-                    return httpx.Response(200, headers={"Content-Type": "image/jpeg"}, content=b"test poster")
+                    return httpx.Response(200, headers={"Content-Type": "image/jpeg"}, content=poster_bytes())
                 return httpx.Response(404)
             if req.method == "POST":
                 data = json.loads(req.content)
@@ -115,22 +123,25 @@ class GuidedDownloadTests(Harness):
             await self.tg.handle_callback(msg, actor, choice.callback_data)
         self.assertEqual(len(self.writes), 2)
 
-    async def test_poster_shown_once_for_selected_title(self):
+    async def test_poster_and_description_stay_on_the_download_card(self):
         _, actor = await self.set_up_download(poster=True)
         self.movie["remotePoster"] = "https://image.tmdb.org/t/p/w500/poster.jpg"
-        msg = SimpleNamespace(edit_media=AsyncMock())
+        self.movie["overview"] = "Сказка о царевне и заколдованном царевиче."
+        msg = SimpleNamespace(edit_media=AsyncMock(), answer_photo=AsyncMock())
         await self.tg.process_text(msg, actor, "Царевна лягушка советский мультфильм 1954")
         markup = msg.edit_media.await_args.kwargs["reply_markup"]
         await self.tg.handle_callback(msg, actor, markup.inline_keyboard[1][0].callback_data)
-        back_to_result = self.tg.display.await_args.args[2].inline_keyboard[-1][0]
+        back_to_result = msg.edit_media.await_args.kwargs["reply_markup"].inline_keyboard[-1][0]
         await self.tg.handle_callback(msg, actor, back_to_result.callback_data)
         await self.tg.process_text(msg, actor, "Нужно скачать")
         await self.tg.process_text(msg, actor, "1080p")
-        msg.edit_media.assert_awaited_once()
+        self.assertGreaterEqual(msg.edit_media.await_count, 4)
+        msg.answer_photo.assert_not_awaited()
         poster = msg.edit_media.await_args.args[0]
         self.assertIn("Царевна-лягушка (1954)", poster.caption)
         self.assertIn("Скачать?", poster.caption)
-        self.assertEqual(poster.media.data, b"test poster")
+        self.assertIn("Сказка о царевне", poster.caption)
+        self.assertEqual(poster.media.data, poster_bytes())
         self.assertEqual(self.writes, [])
 
     async def test_unavailable_poster_preserves_download_confirmation(self):
@@ -157,30 +168,29 @@ class GuidedDownloadTests(Harness):
                               answer_photo=AsyncMock(side_effect=[SimpleNamespace(message_id=12), SimpleNamespace(message_id=14)]))
         await self.tg.process_text(msg, actor, "Конек горбунок")
         msg.edit_media.assert_awaited_once()
-        msg.answer_photo.assert_awaited_once()
+        msg.answer_photo.assert_not_awaited()
         self.assertIn("1947", msg.edit_media.await_args.args[0].caption)
-        self.assertIn("1975", msg.answer_photo.await_args.kwargs["caption"])
+        self.assertIn("1975", msg.edit_media.await_args.args[0].caption)
         ops.acquisition.propose.assert_not_awaited()
 
         await self.tg.process_text(msg, actor, "Покажи постеры")
         self.assertEqual(msg.edit_media.await_count, 2)
-        self.assertEqual(msg.answer_photo.await_count, 2)
+        msg.answer_photo.assert_not_awaited()
         ops.acquisition.lookup.assert_awaited_once()
         self.tg.ai.ask.assert_not_awaited()
         markup = msg.edit_media.await_args.kwargs["reply_markup"]
-        second = msg.answer_photo.await_args.kwargs["reply_markup"]
-        self.assertEqual(markup.inline_keyboard[0][0].text, "Выбрать")
-        self.assertEqual(second.inline_keyboard[0][0].text, "Выбрать")
-        progress = SimpleNamespace(message_id=15)
-        photo_message = SimpleNamespace(photo=[1], answer=AsyncMock(return_value=progress))
+        self.assertIn("1947", markup.inline_keyboard[0][0].text)
+        self.assertIn("1975", markup.inline_keyboard[1][0].text)
+        photo_message = SimpleNamespace(message_id=13, photo=[1], edit_caption=AsyncMock(), edit_media=AsyncMock())
         await self.tg.handle_callback(photo_message, actor, markup.inline_keyboard[0][0].callback_data)
-        self.tg.bot.delete_messages.assert_awaited_once_with(chat_id=actor.user, message_ids=[11, 12, 13, 14], request_timeout=5)
+        self.tg.bot.delete_messages.assert_awaited_once_with(chat_id=actor.user, message_ids=[11], request_timeout=5)
         self.assertEqual(ops.acquisition.propose.await_args.args[3]["year"], 1947)
-        self.assertIs(self.tg.display.await_args.args[0], progress)
+        self.assertIn("1947", photo_message.edit_media.await_args.args[0].caption)
+        self.assertNotIn("1975", photo_message.edit_media.await_args.args[0].caption)
         self.assertEqual(msg.edit_media.await_count, 2)
         self.assertEqual(self.writes, [])
 
-    async def test_year_selection_clears_cards_even_if_the_last_poster_is_still_sending(self):
+    async def test_year_selection_clears_card_even_if_its_posters_are_still_sending(self):
         ops, actor = await self.set_up_download(poster=True)
         choices = [("movie", {"title": "Конёк-Горбунок", "year": year, "tmdbId": year,
                               "remotePoster": f"https://image.tmdb.org/t/p/w500/{year}.jpg"})
@@ -193,7 +203,7 @@ class GuidedDownloadTests(Harness):
                 return [choices[1]], []
             return choices, []
 
-        async def send_last_poster(*args, **kwargs):
+        async def send_card(*args, **kwargs):
             sending.set()
             await finish_sending.wait()
             return SimpleNamespace(message_id=22)
@@ -201,8 +211,7 @@ class GuidedDownloadTests(Harness):
         ops.acquisition.lookup = AsyncMock(side_effect=lookup)
         ops.acquisition.propose = AsyncMock(return_value=SearchResult("Раздач пока нет."))
         self.tg.bot.delete_messages = AsyncMock(return_value=True)
-        cards = SimpleNamespace(edit_media=AsyncMock(return_value=SimpleNamespace(message_id=21)),
-                                answer_photo=AsyncMock(side_effect=send_last_poster))
+        cards = SimpleNamespace(edit_media=AsyncMock(side_effect=send_card))
         progress = SimpleNamespace(message_id=23)
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(self.tg.process_text(cards, actor, "Конек горбунок"))
@@ -212,7 +221,7 @@ class GuidedDownloadTests(Harness):
             self.tg.bot.delete_messages.assert_not_awaited()
             finish_sending.set()
 
-        self.tg.bot.delete_messages.assert_awaited_once_with(chat_id=actor.user, message_ids=[21, 22], request_timeout=5)
+        self.tg.bot.delete_messages.assert_awaited_once_with(chat_id=actor.user, message_ids=[22], request_timeout=5)
         self.assertEqual(ops.acquisition.propose.await_args.args[3]["year"], 1975)
         self.assertIs(self.tg.display.await_args.args[0], progress)
 
@@ -225,8 +234,9 @@ class GuidedDownloadTests(Harness):
         msg = SimpleNamespace(edit_media=AsyncMock(), answer=AsyncMock())
         await self.tg.process_text(msg, actor, "Конек горбунок")
         self.assertIn("1947", msg.edit_media.await_args.args[0].caption)
-        self.assertIn("1975", msg.answer.await_args.args[0])
-        self.assertEqual(msg.answer.await_args.kwargs["reply_markup"].inline_keyboard[0][0].text, "Выбрать")
+        self.assertIn("1975", msg.edit_media.await_args.args[0].caption)
+        self.assertIn("1975", msg.edit_media.await_args.kwargs["reply_markup"].inline_keyboard[1][0].text)
+        msg.answer.assert_not_awaited()
 
     async def test_poster_reply_without_search_does_not_use_model(self):
         _, actor = await self.set_up_download()
@@ -243,6 +253,61 @@ class GuidedDownloadTests(Harness):
             await ops.approve(actor, proposal.proposal)
         self.assertEqual([route for route, _ in self.writes], ["movie"])
 
+    async def test_profile_refusal_uses_the_confirmed_prowlarr_release_and_import_category(self):
+        ops, actor = await self.set_up_download()
+        self.release["indexerId"] = 8
+        ops.import_client = AsyncMock(return_value=("radarr", 4))
+        ops.prowlarr.grab = AsyncMock()
+        ops.arr["movie"].acquisition_releases = AsyncMock(return_value=[self.release | {"guid": "arr-guid",
+            "approved": False, "rejections": [UNKNOWN_QUALITY]}])
+        request = request_from_text("скачай фильм Царевна-лягушка 1954")
+        result = await ops.acquisition.propose(actor, request, "movie", self.movie)
+        self.assertTrue(result.preferred.plan.arr_first)
+        self.assertIn("Prowlarr", result.text)
+        self.assertEqual(self.writes, [])
+        ops.prowlarr.grab.assert_not_awaited()
+        await ops.approve(actor, result.proposal)
+        ops.import_client.assert_awaited_with("movie", "radarr")
+        ops.prowlarr.grab.assert_awaited_once_with(8, "preview-guid", client_id=4)
+        self.assertEqual([route for route, _ in self.writes], ["movie"])
+
+    async def test_format_gate_blocks_archives_on_prowlarr_at_confirmation(self):
+        ops, actor = await self.set_up_download()
+        self.release.update(title="Царевна-лягушка (1954) 1080p RUS", container="mkv", indexerId=8)
+        ops.import_client = AsyncMock(return_value=("radarr", 4))
+        ops.prowlarr.grab = AsyncMock()
+        ops.arr["movie"].acquisition_releases = AsyncMock(return_value=[])
+        request = request_from_text("скачай фильм Царевна-лягушка 1954")
+        result = await ops.acquisition.propose(actor, request, "movie", self.movie)
+        self.assertTrue(result.preferred.plan.arr_first)
+        self.release["container"] = "zip"
+        with self.assertRaisesRegex(ServiceError, "изменилась или недоступна"):
+            await ops.approve(actor, result.proposal)
+        ops.prowlarr.grab.assert_not_awaited()
+        self.assertEqual([route for route, _ in self.writes], ["movie"])
+
+    def test_jellyfin_format_rejects_an_explicit_unrecognised_codec(self):
+        self.assertTrue(jellyfin_format({"title": "Фильм 1080p MKV", "videoCodec": "H.264"}))
+        self.assertFalse(jellyfin_format({"title": "Фильм 1080p MKV", "videoCodec": "Unsupported"}))
+        self.assertFalse(jellyfin_format({"title": "Фильм 1080p WEB-DL"}))
+
+    async def test_ordered_hdr_and_sdr_settings_rank_releases_across_sources(self):
+        ops, actor = await self.set_up_download(existing=True)
+        msg = SimpleNamespace(message_id=55)
+        await self.tg.handle_callback(msg, actor, "s:edit:quality_priority")
+        await self.tg.process_text(msg, actor, "2к SDR, 2к HDR, 1080p")
+        self.assertEqual((await self.db.preferences(actor.key))["quality_priority"], ["1440p SDR", "1440p HDR", "1080p"])
+        hdr = self.release | {"title": "Царевна-лягушка (1954) 2K HDR HEVC MKV RUS", "guid": "hdr", "indexerId": 8}
+        sdr = hdr | {"title": hdr["title"].replace("HDR", "SDR"), "guid": "sdr"}
+        unknown = hdr | {"title": hdr["title"].replace(" HDR", ""), "guid": "unknown"}
+        ops.arr["movie"].acquisition_releases = AsyncMock(return_value=[hdr])
+        ops.prowlarr.search = AsyncMock(return_value=[unknown, sdr])
+        ops.import_client = AsyncMock(return_value=("radarr", 4))
+        result = await ops.acquisition.preview(actor, Request(self.movie["title"], "movie"), "movie", self.movie)
+        self.assertEqual(result.preferred.plan.release_guid, "sdr")
+        self.assertEqual(result.releases[0].dynamic_range, "SDR")
+        self.assertIn("1440p SDR", result.text)
+
     async def test_telegram_correction_uses_the_previous_title(self):
         ops, actor = await self.set_up_download()
         series = {"title": "Bass X Machina", "year": 2026, "tvdbId": 67, "seasons": [{"seasonNumber": 1}]}
@@ -255,7 +320,7 @@ class GuidedDownloadTests(Harness):
         corrected = ops.acquisition.lookup.await_args.args[0]
         self.assertEqual((corrected.title, corrected.kind), ("Bass X Machina", "series"))
         self.assertEqual(ops.acquisition.propose.await_args.args[1].season, 1)
-        self.assertEqual(self.tg.display.await_args.args[1], "Раздач пока нет.")
+        self.assertEqual(self.tg.display.await_args.args[1], "«Bass X Machina (2026)»\nРаздач пока нет.")
 
     async def test_short_year_and_download_follow_up_keep_the_title(self):
         ops, actor = await self.set_up_download()
@@ -507,7 +572,7 @@ class GuidedDownloadTests(Harness):
         ops.prowlarr.grab = AsyncMock()
 
         def release(season, suffix, guid):
-            return {"title": f"{series['title']} S{season}E1-8 of 8 {suffix}", "guid": guid, "indexer": "Tracker",
+            return {"title": f"{series['title']} S{season}E1-8 of 8 {suffix} MKV", "guid": guid, "indexer": "Tracker",
                     "indexerId": 8, "size": 10**9, "seeders": 5, "protocol": "torrent"}
 
         full_one = release(1, "WEB-DL 1080p RHS", "one")
@@ -827,7 +892,7 @@ class GuidedDownloadTests(Harness):
 
         async def evaluate_sources(*args):
             result = await evaluate(*args)
-            if args[-1] and cancelled.is_set():
+            if args[9] and cancelled.is_set():
                 backup_checked.set()
             return result
 
@@ -979,8 +1044,8 @@ class GuidedDownloadTests(Harness):
     async def test_prowlarr_renames_only_new_torrent_with_sonarr_verified_series_and_season(self):
         ops, _ = await self.set_up_download()
         media = {"id": 132, "tvdbId": 77398, "title": "The X-Files", "year": 1993}
-        old = "Секретные материалы / The X-Files [S11] (2018) WEBRip 720p-Jaskier"
-        new = "The X-Files S11 WEBRip 720p-Jaskier"
+        old = "Секретные материалы / The X-Files [S11] (2018) WEBRip 720p MKV-Jaskier"
+        new = "The X-Files S11 WEBRip 720p MKV-Jaskier"
         ops.arr["series"].get = AsyncMock(side_effect=[{}, {"series": media, "parsedEpisodeInfo": {"seasonNumber": 11}}])
         ops.prowlarr.grab = AsyncMock()
         ops.prowlarr.search = AsyncMock(return_value=[{"guid": "guid", "indexerId": 8, "title": old, "size": 1,

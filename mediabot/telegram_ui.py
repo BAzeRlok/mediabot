@@ -102,8 +102,9 @@ def release_summary(release, number):
     seeds = release.seeds if release.seeds is not None else "—"
     audio = release.audio or "Озвучка не указана"
     source = f" · поиск через {release.source}" if release.source else ""
+    picture = " ".join(filter(None, (release.quality, release.dynamic_range))) or "качество не указано"
     return "\n".join((f"{number}. {release.title[:200]}",
-                      f"{release.quality or 'качество не указано'} · {release.video or 'формат не указан'} · {disk_size(release.size)}",
+                      f"{picture} · {release.video or 'формат не указан'} · {disk_size(release.size)}",
                       f"{release.indexer} · сиды {seeds}{source}", audio, release.status))
 
 
