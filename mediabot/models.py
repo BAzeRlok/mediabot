@@ -126,10 +126,14 @@ class AcquisitionPlan(Model):
     import_category: Annotated[str, Field(min_length=1, max_length=220)] | None = None
     info_hash: Hash | None = None
     queue_title: Annotated[str, Field(min_length=1, max_length=1024)] | None = None
+    media_title: Query | None = None
+
+
+MAX_ACQUISITION_PLANS = 100
 
 
 class AcquisitionBatch(Model):
-    plans: list[AcquisitionPlan] = Field(min_length=1, max_length=100)
+    plans: list[AcquisitionPlan] = Field(min_length=1, max_length=MAX_ACQUISITION_PLANS)
 
 
 class MediaAction(Model):

@@ -31,7 +31,8 @@ KIND = re.compile(r"^(?:(?:советский|российский)\s+)?(мул�
 ROOT = re.compile(r"(?:\s+и\s+(?:положи|сохрани|помести|закинь)(?:\s+(?:его|её|их))?)?"
                   r"\s+в\s+(?:(?:каталог|папку|директорию)\s+)?(?P<root>/[\w/ .-]+|мультфильмы|мультики|фильмы|сериалы)\s*$", re.I)
 NAMED_ROOT = re.compile(r"\s+в\s+(?:каталог|папку|директорию)\s+(.+)$", re.I)
-YEAR = re.compile(r"(?:\s+|\s*\()((?:19|20)\d{2})\)?\s*$")
+ROOT_ALIASES = {"мультфильмы": "mult", "мультики": "mult", "фильмы": "movies", "сериалы": "tv"}
+YEAR = re.compile(r"(?:\s+|\s*\()((?:19|20)\d{2})(?:\s*г(?:од(?:а)?)?\.?)?\)?\s*$", re.I)
 ANIMATED_SUFFIX = re.compile(r"\s+(?:советский\s+)?мультфильм\s*$", re.I)
 YEAR_REPLY = re.compile(r"((?:18|19|20)\d{2}|\d{2})(?:\s*(г(?:од(?:а|у|е)?)?\.?))?", re.I)
 DOWNLOAD_REPLY = re.compile(r"(?:(?:нужно|надо|хочу|давай|попробуй)\s+)?(?:скачай|скачать|скачаем|загрузи|загрузить)"
@@ -705,11 +706,10 @@ class Acquisition:
     @staticmethod
     def destination(request, kind, media, roots, existing):
         roots = [r for r in roots if r.get("accessible") is not False]
-        aliases = {"мультфильмы": "mult", "мультики": "mult", "фильмы": "movies", "сериалы": "tv"}
         wanted = request.root.casefold().rstrip("/")
         if wanted:
             matches = [r for r in roots if r["path"].casefold().rstrip("/") == wanted
-                       or PurePosixPath(r["path"]).name.casefold() == aliases.get(wanted, wanted)]
+                       or PurePosixPath(r["path"]).name.casefold() == ROOT_ALIASES.get(wanted, wanted)]
         elif existing:
             path = PurePosixPath(existing.get("path") or "/")
             matches = sorted((r for r in roots if path.is_relative_to(r["path"])),
@@ -1172,6 +1172,23 @@ class Acquisition:
         if isinstance(free, int) and free < pending_size:
             raise ServiceError("Sonarr", "на диске недостаточно места для всех выбранных сезонов")
 
+    async def validate_media_list(self, plans, pending_size):
+        targets = {(plan.kind, plan.external_id, plan.season) for plan in plans}
+        folders = {PurePosixPath(plan.root_path) for plan in plans}
+        if len(targets) != len(plans) or len(folders) != 1 or any(
+                plan.redownload or (plan.kind == "series") != (plan.season is not None) for plan in plans):
+            raise ServiceError("Список", "проверьте позиции и выбранный каталог импорта")
+        kinds = sorted({plan.kind for plan in plans})
+        roots = await asyncio.gather(*(self.ops.arr[kind].roots() for kind in kinds))
+        available = {(kind, row["id"], row["path"]): row for kind, rows in zip(kinds, roots, strict=True)
+                     for row in rows if row.get("accessible") is not False}
+        for key in {(plan.kind, plan.root_id, plan.root_path) for plan in plans}:
+            if key not in available:
+                raise ServiceError("Каталог", "выбранная папка недоступна. Повторите подбор")
+            free = available[key].get("freeSpace")
+            if isinstance(free, int) and free < pending_size:
+                raise ServiceError("Каталог", "на диске недостаточно места для всего списка")
+
     async def confirm(self, actor, offer):
         result = await self.ops.propose(actor, "guided_download", offer.plan.model_dump(), offer.text)
         return result["подтверждение"]
@@ -1188,7 +1205,7 @@ class Acquisition:
                 plan.quality and release_metadata(row, topic=topic).quality != plan.quality):
             raise ServiceError(service, "параметры подтверждённой раздачи изменились. Повторите поиск")
 
-    async def execute(self, plan):
+    async def execute(self, plan, *, accept_existing=False):
         async with self.lock:
             service = self.ops.arr[plan.kind]
             collection, roots, profiles = await asyncio.gather(service.collection(), service.roots(), service.profiles())
@@ -1200,9 +1217,11 @@ class Acquisition:
             free = root.get("freeSpace")
             if isinstance(free, int) and free < plan.size:
                 raise ServiceError(service.kind, "на диске недостаточно места")
-            if (existing["id"] if existing else None) != plan.item_id:
+            if (existing["id"] if existing else None) != plan.item_id and not (accept_existing and plan.item_id is None):
                 raise ServiceError(service.kind, "состояние каталога изменилось. Повторите поиск")
             if existing and plan.kind == "movie" and existing.get("hasFile") and not plan.redownload:
+                if accept_existing:
+                    return ALREADY_DOWNLOADED
                 raise ServiceError(service.kind, "файл уже импортирован")
             if (existing and plan.kind == "series" and plan.season is not None and not plan.redownload
                     and await self.ops.series_season_complete(existing, plan.season)):
@@ -1219,6 +1238,15 @@ class Acquisition:
                                              monitored=False, season=plan.season)
             if not PurePosixPath(existing.get("path") or "/").is_relative_to(plan.root_path):
                 raise ServiceError(service.kind, "путь записи отличается от согласованной папки")
+            if accept_existing and self.ops.c.qb_url:
+                try:
+                    hashes, titles = await self.queued_releases()
+                except ServiceError:
+                    pass
+                else:
+                    row = {"infoHash": plan.info_hash, "title": plan.release_title}
+                    if already_queued(row, hashes, titles, existing, plan.kind, plan.season):
+                        return "Раздача уже в очереди загрузки."
             if prowlarr_client:
                 return await self.execute_prowlarr(plan, existing, *prowlarr_client)
             added = "Позиция добавлена без автопоиска. " if plan.item_id is None else ""

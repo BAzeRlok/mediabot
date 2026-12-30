@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import time
+from collections import Counter
 from datetime import datetime
 
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
@@ -28,6 +29,28 @@ def row_id(row):
 
 def plan_steps(rows):
     return [(step, AcquisitionPlan.model_validate_json(step["plan"])) for step in rows]
+
+
+def step_label(plan):
+    season = f"Сезон {plan.season}" if plan.season is not None else ""
+    return " · ".join(filter(None, (plan.media_title, season))) or "Загрузка"
+
+
+def list_status(steps):
+    states = Counter(step["state"] for step, _ in steps)
+    imported = states["already"] + states["imported"]
+    lines = [f"Загрузка списка · в очереди {states['submitted']} · скачано {imported} · ошибок {states['failed']}"]
+    if waiting := states["pending"] + states["sending"] + states["uncertain"]:
+        lines.append(f"Ожидают отправки или проверки · {waiting}")
+    length = sum(map(len, lines)) + len(lines)
+    for index, (step, plan) in enumerate(steps):
+        line = f"{step_label(plan)} · {step['note'] or WAITING}"
+        length += len(line) + 1
+        if length > 3600:
+            lines.append(f"Ещё {len(steps) - index} позиций. Очередь доступна в /downloads.")
+            break
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def started_by(row, step):
@@ -97,17 +120,17 @@ class GuidedJobs:
     def db(self):
         return self.ops.db
 
-    async def submit(self, token):
+    async def submit(self, token, *, media_list=False):
         async with self.lock:
-            return await self.send_pending(token)
+            return await self.send_pending(token, media_list=media_list)
 
-    async def send_pending(self, token, *, recovery=None):
+    async def send_pending(self, token, *, recovery=None, media_list=False):
         steps = plan_steps(await self.db.acquisition_steps(token))
         pending = [(step, plan) for step, plan in steps if step["state"] == "pending"]
-        if len(steps) > 1 and pending:
+        if (media_list or len(steps) > 1) and pending:
+            validate = self.ops.acquisition.validate_media_list if media_list else self.ops.acquisition.validate_batch
             try:
-                await self.ops.acquisition.validate_batch([plan for _, plan in steps],
-                                                          sum(plan.size for _, plan in pending))
+                await validate([plan for _, plan in steps], sum(plan.size for _, plan in pending))
             except ServiceError as exc:
                 for step, _ in pending:
                     await self.db.update_acquisition_step(step, "failed", str(exc))
@@ -127,19 +150,22 @@ class GuidedJobs:
                     continue
             await self.db.update_acquisition_step(step, "sending", started=int(time.time()))
             try:
-                message = await self.ops.acquisition.execute(plan)
+                options = {"accept_existing": True} if media_list else {}
+                message = await self.ops.acquisition.execute(plan, **options)
             except SubmissionUncertain as exc:
                 await self.db.update_acquisition_step(step, "uncertain", str(exc))
-                if recovery is None and len(steps) == 1:
+                if recovery is None and len(steps) == 1 and not media_list:
                     raise
             except ServiceError as exc:
                 await self.db.update_acquisition_step(step, "failed", str(exc))
-                if recovery is None and len(steps) == 1:
+                if recovery is None and len(steps) == 1 and not media_list:
                     raise
             else:
                 state = "already" if message == ALREADY_DOWNLOADED else "submitted"
                 await self.db.update_acquisition_step(step, state, message)
         rows = plan_steps(await self.db.acquisition_steps(token))
+        if media_list:
+            return list_status(rows)
         return "\n".join(f"Сезон {plan.season} — {step['note'] or WAITING}" if len(rows) > 1
                          else step["note"] or WAITING for step, plan in rows)
 
@@ -191,8 +217,10 @@ class GuidedJobs:
                     pass
         if imports and plan.season is not None:
             imported = {row["episodeId"] for row in imports if row.get("episodeId")}
+            series_ids = {row["seriesId"] for row in imports if row.get("seriesId")}
+            item_id = plan.item_id or (next(iter(series_ids)) if len(series_ids) == 1 else None)
             try:
-                media = await self.ops.arr["series"].item(plan.item_id) if plan.item_id else {}
+                media = await self.ops.arr["series"].item(item_id) if item_id else {}
             except ServiceError:
                 media = {}
             total = next(((row.get("statistics") or {}).get("totalEpisodeCount") for row in media.get("seasons", [])
@@ -234,7 +262,7 @@ class GuidedJobs:
                         if (state, note, download_id) != (step["state"], step["note"], step["download_id"]):
                             await self.db.update_acquisition_step(step, state, note, download_id=download_id)
                 if actor and actor.admin and any(step["state"] == "pending" for step, _ in steps):
-                    await self.send_pending(job["id"], recovery=snapshot)
+                    await self.send_pending(job["id"], recovery=snapshot, media_list=job["operation"] == "guided_list")
                 await self.db.finish_recovered_acquisition(job["id"])
                 await self.show_status(bot, redact, job, actor)
 
@@ -245,11 +273,12 @@ class GuidedJobs:
             if done:
                 await self.db.mark_acquisition_shown(job["id"], "", done)
             return
-        lines = [job["title"]]
-        for step, plan in steps:
-            label = f"Сезон {plan.season}" if plan.season is not None else "Загрузка"
-            lines.append(f"{label} · {step['note'] or WAITING}")
-        text = redact.text("\n".join(lines))[:3800]
+        if job["operation"] == "guided_list":
+            text = list_status(steps)
+        else:
+            lines = [f"{step_label(plan)} · {step['note'] or WAITING}" for step, plan in steps]
+            text = "\n".join([job["title"], *lines])
+        text = redact.text(text)[:3800]
         if text != job["shown"]:
             try:
                 await bot.edit_message_text(chat_id=actor.user, message_id=job["message_id"], text=text)

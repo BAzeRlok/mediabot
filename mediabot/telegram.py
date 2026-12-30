@@ -25,6 +25,7 @@ from .dialogue import (CORRECTION, FOLLOW_UP, INSTALL_MEDIA, MOVIE_LOOKUP, MOVIE
                        WINDOWS, WINDOWS_DOWNLOAD, MediaReference, sequel_title)
 from .discovery import (EARLIEST_PREMIERE, PROVIDERS, DiscoveryRequest, PremiereResults, discovery_request,
                         premiere_countries, premiere_day, premiere_keys, premiere_poster, recent_premieres)
+from .media_list import LIST_PROMPT, MediaLists, media_list_titles
 from .notifications import CATEGORIES, LABELS
 from .security import RateLimit, magnet_link, torrent_file
 from .semantic_search import description_search
@@ -72,6 +73,7 @@ HELP = """Отправьте название, голосовое сообщен
 /movie Интерстеллар — поиск фильма
 /series Чернобыль — поиск сериала
 /search Dune — найти фильм или сериал для загрузки
+/batch — загрузить список, по одному названию на строку
 /releases Dune — ручной поиск по индексаторам
 /downloads, /speed, /disk, /status — состояние сервера
 /movies, /tv, /missing, /calendar — коллекции и календарь
@@ -162,6 +164,7 @@ class Telegram:
         self.rate = RateLimit()
         self.waiting = {}
         self.guides = {}
+        self.media_lists = MediaLists(self)
         self.premiere_pagers = {}
         self.guard = Guard(ops, self.rate)
         self.dp.message.outer_middleware(self.guard)
@@ -175,7 +178,7 @@ class Telegram:
     async def start(self):
         try:
             await self.bot.set_my_commands([BotCommand(command=k, description=COMMANDS[k]) for k in
-                                            ("start", "search", "downloads", "disk", "settings", "help", "cancel")])
+                                            ("start", "search", "batch", "downloads", "disk", "settings", "help", "cancel")])
         except Exception as exc:
             log.info("telegram_commands type=%s", type(exc).__name__)
         await self.dp.start_polling(self.bot, handle_signals=False, close_bot_session=False,
@@ -201,10 +204,10 @@ class Telegram:
         return button(label_, f"g:{value[0].revision}:{token}" if guided else "u:" + token)
 
     async def command(self, message: Message, actor):
-        command, _, value = message.text[1:].partition(" ")
+        command, *args = message.text[1:].split(maxsplit=1) or [""]
         target = command.partition("@")[0].lower()
         msg = await self.initial(message)
-        await self.safe(msg, actor, self.route(msg, actor, target, value.strip()))
+        await self.safe(msg, actor, self.route(msg, actor, target, args[0].strip() if args else ""))
 
     async def safe(self, message, actor, coro):
         try:
@@ -238,14 +241,24 @@ class Telegram:
             return await self.display(msg, "Напишите запрос или пришлите голосовое сообщение. "
                                       "Например, «Что появилось в медиатеке за неделю?»", keys([[back()]]))
         if target == "cancel":
+            await self.media_lists.clear(actor)
             await self.clear_search_context(actor, clear_focus=True)
             await self.ops.db.cancel(actor.key)
             return await self.display(msg, "Ожидающие подтверждения отменены.", menu())
         if target == "reset":
+            await self.media_lists.clear(actor)
             await self.clear_search_context(actor)
             self.premiere_pagers.pop(actor.key, None)
             await self.ops.db.reset(actor.key)
             return await self.display(msg, "История диалога очищена.", menu())
+        if target == "batch":
+            if value:
+                return await self.media_lists.start(msg, actor, media_list_titles(value, explicit=True))
+            if actor.admin:
+                self.waiting[actor.key] = ("batch", time.monotonic() + 180)
+            else:
+                return await self.display(msg, "Загрузку списка может подтвердить администратор Telegram.")
+            return await self.display(msg, LIST_PROMPT)
         if target in SEARCH:
             if value:
                 return await self.search(msg, actor, target, value)
@@ -271,11 +284,15 @@ class Telegram:
             tool, args, title, kind = DIRECT[target]
             action = ("query", (tool, args, title, kind, target))
             return await self.query(msg, actor, action[1])
+        if await self.media_lists.text(msg, actor, f"/{target} {value}".strip(), folder_only=True):
+            return
         return await self.display(msg, "Команда недоступна. /help покажет список команд.", menu())
 
     async def search(self, msg, actor, target, value):
         if is_availability_question(value):
             return await self.ask_text(msg, actor, value)
+        if target == "search" and (items := media_list_titles(value)) is not None:
+            return await self.media_lists.start(msg, actor, items)
         if target == "search" and (DOWNLOAD_COMMAND.match(value.strip()) or redownload_from_text(value)):
             return await self.process_text(msg, actor, value)
         if request := discovery_request(value, target):
@@ -1681,7 +1698,7 @@ class Telegram:
 
     async def handle_callback(self, msg, actor, data):
         action, _, value = data.partition(":")
-        metrics.route("callback_" + action if action in {"m", "s", "n", "l", "a", "u", "g", "p", "d", "x", "x2", "c", "y"}
+        metrics.route("callback_" + action if action in {"m", "s", "n", "l", "a", "u", "g", "b", "p", "d", "x", "x2", "c", "y"}
                       else "callback")
         if action == "m":
             return await self.route(msg, actor, value)
@@ -1689,6 +1706,8 @@ class Telegram:
             return await self.change_setting(msg, actor, value)
         if action == "n":
             return await self.notifications(msg, actor, value)
+        if action == "b":
+            return await self.media_lists.callback(msg, actor, value)
         if action == "l" and value in LIBRARY_MODES:
             kind = "jelly-history" if value == "history" else "jelly"
             return await self.query(msg, actor, ("library", {"mode": value}, LIBRARY_MODES[value], kind, ""))
@@ -1733,16 +1752,20 @@ class Telegram:
                 metrics.route("confirm_download" if draft.request.monitor_seasons is None else "confirm_monitoring")
             if guided and draft.offer_expires <= time.monotonic():
                 return await self.show_search_result(msg, actor, draft)
+            if not guided and await self.media_lists.show_expired(msg, actor, value):
+                return
             if getattr(msg, "photo", None):
                 msg = await self.initial(msg)
             await self.display(msg, "Проверяю подтверждение и отправляю запрос…")
             result = await self.ops.approve(actor, value, second=action == "y", message_id=msg.message_id)
+            await self.media_lists.clear(actor, proposal=value)
             if "повторить" in result:
                 return await self.confirmation(msg, result)
             if guided and self.guides.get(actor.key) is draft:
                 await self.clear_search_context(actor)
             if result.get("отслеживание"):
-                return await self.display(msg, render(result["принято"]) +
+                accepted = result["принято"]
+                return await self.display(msg, (accepted if isinstance(accepted, str) else render(accepted)) +
                                           "\n\nЭтапы загрузки и импорта появятся здесь.")
             if guided:
                 if draft.request.monitor_seasons is not None:
@@ -1829,6 +1852,12 @@ class Telegram:
             hosts = magnet_link(raw_magnet)
             return await self.show_upload(msg, actor, {"magnet": raw_magnet}, "magnet-ссылка", hosts)
         self.waiting.pop(actor.key, None)
+        if (items := media_list_titles(text, explicit=target == "batch")) is not None:
+            metrics.route("guided_list")
+            return await self.media_lists.start(msg, actor, items)
+        if await self.media_lists.text(msg, actor, text):
+            metrics.route("guided_list")
+            return
         answer = " ".join(text.strip(" .!?").casefold().split())
         dialogue = await self.ops.db.dialogue(actor.key)
         reference = dialogue.media if dialogue else None

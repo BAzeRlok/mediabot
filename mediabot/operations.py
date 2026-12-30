@@ -18,7 +18,7 @@ from .clients.jellyfin import Jellyfin, played_at
 from .clients.prowlarr import Prowlarr, filter_releases, qb_client_categories
 from .clients.qb import QBittorrent
 from .cloud_voice import CloudVoice
-from .db import ACQUISITION_OPERATIONS
+from .db import ACQUISITION_BATCH_OPERATIONS, ACQUISITION_OPERATIONS
 from .dialogue import MediaReference
 from .discovery import PROVIDERS, movie_release_day
 from .guided_jobs import GuidedJobs
@@ -555,7 +555,7 @@ class Operations:
     async def propose(self, actor, operation, args, title, physical=False):
         if not (actor.admin and actor.telegram):
             raise ServiceError("Бот", "действие доступно администратору Telegram")
-        if operation == "guided_batch":
+        if operation in ACQUISITION_BATCH_OPERATIONS:
             args = m.AcquisitionBatch.model_validate(args).model_dump()
         elif operation == "guided_download":
             args = m.AcquisitionPlan.model_validate(args).model_dump()
@@ -735,7 +735,7 @@ class Operations:
         outcome = "unknown"
         try:
             if row["operation"] in ACQUISITION_OPERATIONS:
-                result = await self.guided_jobs.submit(token)
+                result = await self.guided_jobs.submit(token, media_list=row["operation"] == "guided_list")
                 outcome = "accepted"
                 return {"принято": result, "отслеживание": bool(message_id)}
             track = await self.tracking_target(row["operation"], args) if message_id else None

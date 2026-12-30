@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS proposals (
 CREATE INDEX IF NOT EXISTS proposals_actor ON proposals(actor, expires);
 CREATE TABLE IF NOT EXISTS preferences (actor TEXT PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS search_context (actor TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS media_lists (actor TEXT PRIMARY KEY, data TEXT NOT NULL, expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS dialogue (actor TEXT PRIMARY KEY, topic TEXT NOT NULL, mode TEXT NOT NULL, media TEXT);
 CREATE TABLE IF NOT EXISTS snapshots (kind TEXT PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS outbox (
@@ -46,7 +47,8 @@ CREATE TABLE IF NOT EXISTS acquisition_steps (
     note TEXT NOT NULL DEFAULT '', started INTEGER, download_id TEXT, PRIMARY KEY(job_id, position)
 );
 """
-ACQUISITION_OPERATIONS = {"guided_download", "guided_batch"}
+ACQUISITION_BATCH_OPERATIONS = {"guided_batch", "guided_list"}
+ACQUISITION_OPERATIONS = ACQUISITION_BATCH_OPERATIONS | {"guided_download"}
 
 
 def encode(value):
@@ -102,6 +104,7 @@ class Database:
     async def reset(self, actor):
         async with self.lock:
             await self.clear_search_context(actor)
+            await self.clear_media_list(actor)
             await self.conn.execute("DELETE FROM dialogue WHERE actor=?", (actor,))
             await self.conn.execute("DELETE FROM turns WHERE actor=?", (actor,))
             await self.conn.execute("DELETE FROM series_context WHERE actor=?", (actor,))
@@ -141,7 +144,7 @@ class Database:
                 row = await cursor.fetchone()
             if row and row["phase"] == 2 and row["operation"] in ACQUISITION_OPERATIONS:
                 data = json.loads(row["args"])
-                plans = data["plans"] if row["operation"] == "guided_batch" else [data]
+                plans = data["plans"] if row["operation"] in ACQUISITION_BATCH_OPERATIONS else [data]
                 await conn.execute("""
                     INSERT INTO acquisition_jobs(id,actor,message_id,title,expires) VALUES (?,?,?,?,?)
                 """, (token, actor, message_id, row["title"].partition("\n")[0][:220], now + 3 * 86400))
@@ -163,7 +166,8 @@ class Database:
 
     async def active_acquisitions(self):
         return [dict(row) for row in await self.rows("""
-            SELECT * FROM acquisition_jobs WHERE active=1 AND expires>? ORDER BY rowid LIMIT 48
+            SELECT job.*, proposal.operation FROM acquisition_jobs job LEFT JOIN proposals proposal ON proposal.id=job.id
+            WHERE job.active=1 AND job.expires>? ORDER BY job.rowid LIMIT 48
         """, (int(time.time()),))]
 
     async def mark_acquisition_shown(self, job_id, text, done):
@@ -201,6 +205,18 @@ class Database:
 
     async def clear_search_context(self, actor):
         await self.conn.execute("DELETE FROM search_context WHERE actor=?", (actor,))
+
+    async def media_list(self, actor):
+        rows = await self.rows("SELECT data FROM media_lists WHERE actor=? AND expires>?", (actor, int(time.time())))
+        return rows[0]["data"] if rows else None
+
+    async def save_media_list(self, actor, data, expires):
+        await self.conn.execute("""
+            INSERT INTO media_lists VALUES (?,?,?) ON CONFLICT(actor) DO UPDATE SET data=excluded.data,expires=excluded.expires
+        """, (actor, encode(data), expires))
+
+    async def clear_media_list(self, actor):
+        await self.conn.execute("DELETE FROM media_lists WHERE actor=?", (actor,))
 
     async def dialogue(self, actor):
         rows = await self.rows("SELECT topic,mode,media FROM dialogue WHERE actor=?", (actor,))
@@ -287,6 +303,7 @@ class Database:
         now = int(time.time())
         async with self.lock:
             for sql, cutoff in (
+                ("DELETE FROM media_lists WHERE expires<?", now),
                 ("DELETE FROM acquisition_steps WHERE job_id IN (SELECT id FROM acquisition_jobs WHERE expires<?)", now),
                 ("DELETE FROM acquisition_jobs WHERE expires<?", now),
                 ("UPDATE proposals SET args=NULL WHERE expires<? AND args IS NOT NULL", now),
