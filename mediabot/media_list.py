@@ -4,7 +4,7 @@ import re
 import secrets
 import time
 from collections import defaultdict
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 from textwrap import shorten
 
@@ -27,9 +27,10 @@ log = logging.getLogger(__name__)
 LIST_PROMPT = "Пришлите список одним сообщением, по одному названию на строку. Год можно указать в скобках."
 LIST_HEADER = re.compile(
     r"(?:(?:скачай(?:те)?|загрузи(?:те)?|добавь(?:те)?(?: и скачай(?:те)?)?|найди и скачай)(?: мне)?\s+)?"
-    r"(?:(?:весь|все|эти|следующие)\s+)?"
-    r"(?:список(?:\s+(?:мультиков|мультфильмов|мультсериалов|фильмов|сериалов))?|"
-    r"мультики|мультфильмы|мультсериалы|фильмы|сериалы)\s*(?::\s*(.*))?", re.I)
+    r"(?:вот\s+)?(?:(?:весь|все|эти|следующие)\s+)?"
+    r"(?P<subject>список(?:\s+(?:мультиков|мультфильмов|мультсериалов|фильмов|сериалов))?|"
+    r"мультики|мультфильмы|мультсериалы|фильмы|сериалы)"
+    r"(?:\s*[,.;!?—–-]\s*вот\s+(?:список|они))?\s*(?::\s*(?P<titles>.*))?", re.I)
 LIST_ITEM = re.compile(r"^(?:(?:\d{1,3}[.)]|[-–—•*])\s*)")
 INLINE_MARKER = re.compile(r'«[^»]*»|“[^”]*”|"[^"]*"|\([^()]*\)|[,;]')
 QUESTION = re.compile(r"^(?:почему|сколько|какие|где|когда|можно ли|как|что|стоит ли)\s", re.I)
@@ -40,6 +41,14 @@ YEAR_NUMBER = r"(?:18[89]\d|(?:19|20|21)\d{2}|2200)"
 YEAR_SUFFIX = r"(?:\s*г(?:од(?:а)?)?\.?)?"
 YEAR = re.compile(rf"(?:\s+|\s*\()({YEAR_NUMBER}){YEAR_SUFFIX}\)?$", re.I)
 YEAR_REPLY = re.compile(rf"({YEAR_NUMBER}){YEAR_SUFFIX}", re.I)
+YEAR_RANGE = re.compile(rf"(?:\s+|\s*\()({YEAR_NUMBER})\s*[-–—]\s*({YEAR_NUMBER}){YEAR_SUFFIX}\)?$", re.I)
+PART_TITLE = re.compile(r"(.+?)\s*\(\s*(?:выпуск|часть)\s+(\d{1,2})\s*\)", re.I)
+
+
+@dataclass(frozen=True)
+class MediaListInput:
+    titles: tuple[str, ...]
+    animated: bool = False
 
 
 def inline_titles(text):
@@ -58,14 +67,16 @@ def year_only(text):
     return int(match[1]) if match else None
 
 
-def media_list_titles(text, *, explicit=False):
+def parse_media_list(text, *, explicit=False):
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines:
-        return () if explicit else None
+        return MediaListInput(()) if explicit else None
+    animated = False
     if header := LIST_HEADER.fullmatch(lines[0]):
-        intro = header[1] or ""
+        intro = header["titles"] or ""
+        animated = "мульт" in header["subject"].casefold()
         lines = [*inline_titles(intro), *lines[1:]]
-        explicit = explicit or bool(header[1]) or len(lines) > 1
+        explicit = explicit or header["titles"] is not None or len(lines) > 1
     elif len(lines) == 1:
         if not explicit:
             return None
@@ -77,7 +88,7 @@ def media_list_titles(text, *, explicit=False):
         lines[0] = lines[0][prefix.end():]
     items = []
     for line in lines:
-        item = LIST_ITEM.sub("", line).strip()
+        item = LIST_ITEM.sub("", line).strip().rstrip(" ;,.")
         if not item:
             continue
         year = year_only(item)
@@ -89,21 +100,21 @@ def media_list_titles(text, *, explicit=False):
                          or any(not LIST_ITEM.match(line) and (line.startswith("/") or FOLLOW_UP.match(line)
                                 or QUESTION.match(line) and line.endswith("?")) for line in lines)):
         return None
-    return tuple(items)
+    return MediaListInput(tuple(items), animated)
 
 
-def media_request(query):
-    query = " ".join(query.split())
+def media_request(query, *, animated=False):
+    query = " ".join(query.split()).rstrip(" ;,.")
     kind_match = KIND.match(query)
     kind = None
     if kind_match:
         kind = "series" if kind_match[1].casefold().endswith("сериал") else "movie"
         query = query[kind_match.end():]
     title, year = title_and_year(query)
-    if year is None and (match := YEAR.search(title)):
+    if year is None and (match := YEAR_RANGE.search(title) or YEAR.search(title)):
         title, year = title[:match.start()], int(match[1])
     return Request(title.strip(' ,«»"“”'), kind, year,
-                   animated=bool(kind_match and kind_match[1].casefold().startswith("мульт")))
+                   animated=animated or bool(kind_match and kind_match[1].casefold().startswith("мульт")))
 
 
 def media_label(media):
@@ -121,6 +132,7 @@ class ListEntry(m.Model):
 
 class ListDraft(m.Model):
     entries: list[ListEntry]
+    animated: bool = False
     revision: str = Field(default_factory=lambda: secrets.token_urlsafe(7))
     folders: list[str] = Field(default_factory=list)
     folder_note: str = ""
@@ -188,9 +200,10 @@ class MediaLists:
         finally:
             self.reads.pop(actor.key, None)
 
-    async def start(self, msg, actor, items):
+    async def start(self, msg, actor, parsed):
         if not (actor.telegram and actor.admin):
             raise ServiceError("Список", "подтверждать загрузки может администратор Telegram")
+        items = parsed.titles
         if not items:
             return await self.tg.display(msg, LIST_PROMPT)
         if len(items) > m.MAX_ACQUISITION_PLANS:
@@ -202,10 +215,11 @@ class MediaLists:
             await self.discard(actor, await self.load(actor))
             await self.tg.display(msg, f"Проверяю список в Radarr и Sonarr · {len(items)} поз.")
             queries = dict.fromkeys(items)
-            results = await self.read_many(actor, (self.resolve(query) for query in queries))
+            results = await self.read_many(actor, (self.resolve_entries(query, animated=parsed.animated) for query in queries))
             if results is not None:
                 by_query = dict(zip(queries, results, strict=True))
-                draft = ListDraft(entries=[by_query[query].model_copy() for query in items])
+                draft = ListDraft(entries=[entry.model_copy() for query in items for entry in by_query[query]],
+                                  animated=parsed.animated)
                 return await self.advance(msg, actor, draft)
 
     def references(self, rows):
@@ -236,8 +250,45 @@ class MediaLists:
                     break
         return matches
 
-    async def resolve(self, query, *, year=None):
-        request = media_request(query)
+    async def movie_parts(self, request, first_year, last_year):
+        service = self.ops.arr["movie"]
+        if not service.endpoint.url:
+            return []
+        try:
+            async with self.slots:
+                rows = await service.lookup(request.title)
+        except ServiceError:
+            return []
+        title = title_key(request.title)
+        matches = {}
+        for row in rows:
+            release_year = row.get("year")
+            if not isinstance(release_year, int) or not first_year <= release_year <= last_year:
+                continue
+            if request.animated and row.get("genres") and "animation" not in {str(g).casefold() for g in row["genres"]}:
+                continue
+            part = next((match for alias in catalog_titles(row) if (match := PART_TITLE.fullmatch(alias))
+                         and title_key(match[1]) == title), None)
+            if part and (ref := self.ops.media_reference("movie", row)):
+                matches.setdefault(int(part[2]), {})[ref.external_id] = ref
+        numbers = sorted(matches)
+        if len(numbers) < 2 or numbers != list(range(1, numbers[-1] + 1)) or any(len(refs) != 1 for refs in matches.values()):
+            return []
+        refs = [next(iter(matches[number].values())) for number in numbers]
+        if refs[0].year != first_year or refs[-1].year != last_year:
+            return []
+        return [ListEntry(query=media_label(ref), selected=ref) for ref in refs]
+
+    async def resolve_entries(self, query, *, year=None, animated=False):
+        request = media_request(query, animated=animated)
+        span = YEAR_RANGE.search(title_and_year(query.rstrip(" ;,."))[0])
+        if span and year is None and request.kind != "series":
+            first, last = map(int, span.groups())
+            if first < last and (parts := await self.movie_parts(request, first, last)):
+                return parts
+        return [await self.resolve(query, request, year=year)]
+
+    async def resolve(self, query, request, *, year=None):
         if year is not None:
             request = replace(request, year=year)
         entry = ListEntry(query=query)
@@ -337,7 +388,9 @@ class MediaLists:
         cancel = self.choice(draft, "Отмена", "cancel")
         if pending := draft.unresolved():
             index, item = pending
+            resolved = sum(item.selected is not None for item in draft.entries)
             text = f"Уточните позицию {index + 1} из {len(draft.entries)} · «{item.query}»."
+            text += f"\nРаспознано позиций · {resolved} из {len(draft.entries)}."
             if item.note:
                 text += "\n" + item.note
             text += "\nВыберите вариант или напишите название точнее, можно с годом." if item.choices else (
@@ -421,10 +474,11 @@ class MediaLists:
                     item.choices = matches
                 else:
                     await self.tg.display(msg, f"Проверяю уточнение к позиции {index + 1}…")
-                    result = await self.read_many(actor, [self.resolve(item.query if year else text.strip(), year=year)])
+                    result = await self.read_many(actor, [self.resolve_entries(item.query if year else text.strip(),
+                                                                               year=year, animated=draft.animated)])
                     if result is None:
                         return True
-                    draft.entries[index] = result[0]
+                    draft.entries[index:index + 1] = result[0]
             await self.advance(msg, actor, draft)
             return True
 
@@ -435,8 +489,10 @@ class MediaLists:
         index = int(number)
         async with self.locks[actor.key]:
             draft = await self.load(actor)
-            if not draft or revision != draft.revision or index < 0:
+            if not draft or index < 0:
                 raise ServiceError("Список", "кнопка устарела. Используйте последнее сообщение со списком")
+            if revision != draft.revision:
+                return await self.show(msg, draft, with_posters=True)
             if action == "cancel":
                 await self.discard(actor, draft)
                 return await self.tg.display(msg, "Загрузка списка отменена.")

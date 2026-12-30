@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 from mediabot.assistant import Assistant
 from mediabot.clients.http import ServiceError
 from mediabot.config import Endpoint
-from mediabot.media_list import MediaLists, media_list_titles, media_request
+from mediabot.media_list import MediaListInput, MediaLists, media_request, parse_media_list
 from mediabot.telegram import Telegram
 
 from test_core import Harness
@@ -17,21 +17,29 @@ from test_core import Harness
 
 class ListInputTests(TestCase):
     def test_list_formats_do_not_consume_single_downloads_or_season_numbers(self):
-        self.assertEqual(media_list_titles("Лес и море\nСад на крыше"), ("Лес и море", "Сад на крыше"))
-        self.assertEqual(media_list_titles("Скачай эти мультики:\n1. Лес и море\n• Сад на крыше (2022)"),
-                         ("Лес и море", "Сад на крыше (2022)"))
-        self.assertEqual(media_list_titles("Мультфильмы: «Лес, море», «Сад на крыше» (2022)"),
-                         ("«Лес, море»", "«Сад на крыше» (2022)"))
-        self.assertIsNone(media_list_titles("Скачай Лес и море\nв 1080p"))
-        self.assertIsNone(media_list_titles("1\n2\n3"))
-        self.assertIsNone(media_list_titles("Лес и море"))
+        self.assertEqual(parse_media_list("Лес и море\nСад на крыше"), MediaListInput(("Лес и море", "Сад на крыше")))
+        self.assertEqual(parse_media_list("Скачай эти мультики:\n1. Лес и море\n• Сад на крыше (2022)"),
+                         MediaListInput(("Лес и море", "Сад на крыше (2022)"), animated=True))
+        self.assertEqual(parse_media_list("Мультфильмы: «Лес, море», «Сад на крыше» (2022)"),
+                         MediaListInput(("«Лес, море»", "«Сад на крыше» (2022)"), animated=True))
+        self.assertIsNone(parse_media_list("Скачай Лес и море\nв 1080p"))
+        self.assertIsNone(parse_media_list("1\n2\n3"))
+        self.assertIsNone(parse_media_list("Лес и море"))
 
     def test_year_on_next_line_belongs_to_the_title(self):
         reply = "Снеговик-почтовик\n1955 г."
-        self.assertIsNone(media_list_titles(reply))
+        self.assertIsNone(parse_media_list(reply))
         self.assertEqual((media_request(reply).title, media_request(reply).year), ("Снеговик-почтовик", 1955))
-        self.assertEqual(media_list_titles(f"Скачай мультфильмы:\n{reply}\nСад на крыше\n(2022)"),
-                         ("Снеговик-почтовик (1955)", "Сад на крыше (2022)"))
+        self.assertEqual(parse_media_list(f"Скачай мультфильмы:\n{reply}\nСад на крыше\n(2022)"),
+                         MediaListInput(("Снеговик-почтовик (1955)", "Сад на крыше (2022)"), animated=True))
+
+    def test_pasted_header_quotes_and_semicolons_keep_the_release_year(self):
+        parsed = parse_media_list("Скачай список мультфильмов, вот список:\n«Снеговик-почтовик» (1955);\n"
+                                  "«Двенадцать месяцев» (1956);\n«Возвращение блудного попугая» (1984–1988)")
+        self.assertEqual(parsed, MediaListInput(("«Снеговик-почтовик» (1955)", "«Двенадцать месяцев» (1956)",
+                                                 "«Возвращение блудного попугая» (1984–1988)"), animated=True))
+        request = media_request("«Двенадцать месяцев» (1956);")
+        self.assertEqual((request.title, request.year), ("Двенадцать месяцев", 1956))
 
 
 class MediaListTests(Harness):
@@ -195,6 +203,44 @@ class MediaListTests(Harness):
         await self.press("1. Снеговик-почтовик (1955) · фильм")
         self.assertIn("/Mult", self.buttons())
         self.assertEqual(self.writes, [])
+
+    async def test_pasted_cartoon_list_matches_years_and_expands_catalogued_parts(self):
+        parts = [{"title": f"Возвращение блудного попугая (выпуск {number})", "year": year, "tmdbId": external,
+                  "genres": ["Animation"]} for number, year, external in ((1, 1984, 17), (2, 1987, 18), (3, 1988, 19))]
+        movies = [{"title": "Двенадцать месяцев", "year": 1956, "tmdbId": 11, "genres": ["Animation"]},
+                  {"title": "Двенадцать месяцев", "year": 1973, "tmdbId": 12, "genres": ["Family"]},
+                  {"title": "Вовка в тридевятом царстве", "year": 1965, "tmdbId": 13, "genres": ["Animation"]},
+                  {"title": "Вовка в тридевятом царстве", "year": 2028, "tmdbId": 14, "genres": ["Family"]}, *parts]
+        await self.create_bot(movies)
+        radarr = self.ops.arr["movie"]
+        lookup = radarr.lookup.side_effect
+
+        async def lookup_parts(term, **kwargs):
+            if term == "Возвращение блудного попугая":
+                return parts
+            return await lookup(term, **kwargs)
+
+        radarr.lookup.side_effect = lookup_parts
+        await self.tg.process_text(self.msg, self.actor, "Скачай список мультфильмов, вот список:\n"
+                                   "«Двенадцать месяцев» (1956);\nВовка в тридевятом царстве;\n"
+                                   "«Возвращение блудного попугая» (1984–1988)")
+        draft = await self.tg.media_lists.load(self.actor)
+        self.assertEqual([item.selected.external_id for item in draft.entries], [11, 13, 17, 18, 19])
+        self.assertIn("/Mult", self.buttons())
+        self.tg.ai.complete.assert_not_awaited()
+        self.assertEqual(self.writes, [])
+
+    async def test_stale_skip_shows_the_current_title_without_skipping_it(self):
+        await self.create_bot([{"title": "Лес и море", "year": 2014, "tmdbId": 11},
+                               {"title": "Лес и море", "year": 2024, "tmdbId": 33},
+                               {"title": "Сад на крыше", "year": 2022, "tmdbId": 22}])
+        await self.tg.process_text(self.msg, self.actor, "Лес и море\nСад на крыше")
+        old_button = self.buttons()["Пропустить"]
+        saved = await self.tg.media_lists.load(self.actor)
+        await self.tg.media_lists.save(self.actor, saved)
+        await self.tg.handle_callback(self.msg, self.actor, old_button)
+        self.assertIn("Уточните позицию 1 из 2", self.tg.display.await_args.args[1])
+        self.assertFalse((await self.tg.media_lists.load(self.actor)).entries[0].skipped)
 
     async def test_mixed_list_uses_a_shared_folder_and_adds_a_new_series_only_once(self):
         await self.create_bot([{"title": "Сад на крыше", "year": 2022, "tmdbId": 22}],

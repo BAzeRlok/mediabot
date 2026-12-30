@@ -25,7 +25,7 @@ from .dialogue import (CORRECTION, FOLLOW_UP, INSTALL_MEDIA, MOVIE_LOOKUP, MOVIE
                        WINDOWS, WINDOWS_DOWNLOAD, MediaReference, sequel_title)
 from .discovery import (EARLIEST_PREMIERE, PROVIDERS, DiscoveryRequest, PremiereResults, discovery_request,
                         premiere_countries, premiere_day, premiere_keys, premiere_poster, recent_premieres)
-from .media_list import LIST_PROMPT, MediaLists, media_list_titles
+from .media_list import LIST_PROMPT, MediaLists, parse_media_list
 from .notifications import CATEGORIES, LABELS
 from .security import RateLimit, magnet_link, torrent_file
 from .semantic_search import description_search
@@ -253,7 +253,7 @@ class Telegram:
             return await self.display(msg, "История диалога очищена.", menu())
         if target == "batch":
             if value:
-                return await self.media_lists.start(msg, actor, media_list_titles(value, explicit=True))
+                return await self.media_lists.start(msg, actor, parse_media_list(value, explicit=True))
             if actor.admin:
                 self.waiting[actor.key] = ("batch", time.monotonic() + 180)
             else:
@@ -291,8 +291,8 @@ class Telegram:
     async def search(self, msg, actor, target, value):
         if is_availability_question(value):
             return await self.ask_text(msg, actor, value)
-        if target == "search" and (items := media_list_titles(value)) is not None:
-            return await self.media_lists.start(msg, actor, items)
+        if target == "search" and (parsed := parse_media_list(value)) is not None:
+            return await self.media_lists.start(msg, actor, parsed)
         if target == "search" and (DOWNLOAD_COMMAND.match(value.strip()) or redownload_from_text(value)):
             return await self.process_text(msg, actor, value)
         if request := discovery_request(value, target):
@@ -1852,9 +1852,9 @@ class Telegram:
             hosts = magnet_link(raw_magnet)
             return await self.show_upload(msg, actor, {"magnet": raw_magnet}, "magnet-ссылка", hosts)
         self.waiting.pop(actor.key, None)
-        if (items := media_list_titles(text, explicit=target == "batch")) is not None:
+        if (parsed := parse_media_list(text, explicit=target == "batch")) is not None:
             metrics.route("guided_list")
-            return await self.media_lists.start(msg, actor, items)
+            return await self.media_lists.start(msg, actor, parsed)
         if await self.media_lists.text(msg, actor, text):
             metrics.route("guided_list")
             return
